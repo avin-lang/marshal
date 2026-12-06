@@ -119,9 +119,9 @@ private window(pids: Vector[long], ms: long) -> (long, long)
   val wall = (time.monotonic() - w0).toMillis
   (marshal.busyCores(t0, t1, ncpu), marshal.coresOver((c1 - c0) * 10, wall))
 
-// One try at the burn test with `n` burners: the machine's busy cores without them and with them,
-// and the cores they used, in hundredths.
-private burnTry(n: int) -> (long, long, long)
+// One try at the burn test with `n` burners: the machine's busy cores without them before, with them,
+// and without them after, and the cores they used, in hundredths.
+private burnTry(n: int) -> (long, long, long, long)
   val (baseline, _) = window([], 1000)
   val burners = (1 .. n).map(_ -> burner(4)).toVector
   threads.sleep(millis(300))
@@ -129,7 +129,8 @@ private burnTry(n: int) -> (long, long, long)
   for b in burners
     b.kill()
     val _ = b.waitFor()
-  (baseline, busy, used)
+  val (after, _) = window([], 1000)
+  (baseline, busy, used, after)
 
 @test(
   "burning 2 and then 4 cores, the ticks read the machine that much busier than before, and no less than the burners used"
@@ -140,29 +141,29 @@ ticksMeasureBurn()
     if long(n + 2) > ncpu then continue
     // other work on the machine comes and goes: a try whose change is within half a core passes,
     // and three tries are given
-    val seen = Buffer[(long, long, long)]()
+    val seen = Buffer[(long, long, long, long)]()
     var passed = false
     for _ in 1 .. 3
-      val (baseline, busy, used) = burnTry(n)
-      seen += (baseline, busy, used)
+      val (baseline, busy, used, after) = burnTry(n)
+      seen += (baseline, busy, used, after)
       // whatever else runs: the machine is never read below what the burners alone used, or above
       // all of its processors
       assert(busy + 50 >= used, s"$n burners: machine $busy below the burners' $used")
       assert(busy <= ncpu * 100 + 5, s"$n burners: machine $busy above $ncpu cores")
       // on a quiet machine, the burners got their cores, and the machine reads that much busier; on
       // a busy one, other work moves by more than the half core this allows, so the try says nothing
-      if !quietFor(baseline, n, ncpu) then continue
+      if !quietFor(baseline, after, n, ncpu) then continue
       if used >= long(n) * 100 - 50 && (busy - baseline - long(n) * 100).abs <= 50
         passed = true
         break
-    // a machine that was never quiet in any try says nothing of them
-    val quiet = seen.exists(s -> quietFor(s.0, n, ncpu))
-    assert(passed || !quiet, s"$n burners: (baseline, busy, used) $seen")
+    // a machine that was never quiet through any try says nothing of them
+    val quiet = seen.exists(s -> quietFor(s.0, s.3, n, ncpu))
+    assert(passed || !quiet, s"$n burners: (baseline, busy, used, after) $seen")
 
-// Whether a try's baseline leaves the burners' change readable: the machine was at most a quarter
-// busy before them, and they had room.
-private quietFor(baseline: long, n: int, ncpu: long) -> bool =
-  baseline <= ncpu * 25 && baseline + long(n) * 100 + 100 <= ncpu * 100
+// Whether a try's burners change was readable: the machine was at most a quarter busy both before
+// and after them, so no other work stayed through the try, and they had room.
+private quietFor(before: long, after: long, n: int, ncpu: long) -> bool =
+  before <= ncpu * 25 && after <= ncpu * 25 && (after - before).abs <= 50 && before + long(n) * 100 + 100 <= ncpu * 100
 
 @test("a process's own time by rusage is ps's time= to within 5%, and its reaped children's count apart")
 rusageMatchesPs()
