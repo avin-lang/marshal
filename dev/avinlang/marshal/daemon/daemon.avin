@@ -47,6 +47,8 @@ import dev.avinlang.marshal.protocol.{
 }
 
 import dev.avinlang.marshal.protocol.{Submitted, Ended, Found, Listing, Status, Done, Killed, Failed, Hi}
+import dev.avinlang.marshal.protocol.{Amend, Rerun, Polite, Kinds}
+import dev.avinlang.marshal.ledger
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Evict}
 
@@ -118,6 +120,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // a `stop --wait` or `restart --wait` waiting for its moment, with the reply it owes
   var stopWhenIdle: Option[Channel[Reply]] = None
   var restartWhenClear: Option[(string, Channel[Reply])] = None
+  // polite mode as the user last set it by hand (amend.avin)
+  var polite: Option[marshal.PoliteSetting] = None
 
   settings() -> learn.Settings = learn.Settings(config.defaultMem, config.budget)
 
@@ -256,6 +260,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           )
         )
     Hello -> reply.send(Hi(reportedVersion(), process.pid()))
+    Amend(id, level, mem, deadlineMs, add, label, after, afterAny) -> reply.send(
+      amendJob(self, id, level, mem, deadlineMs, add, label, after, afterAny)
+    )
+    Rerun(id) -> reply.send(rerunJob(self, id))
+    Polite(fraction) -> reply.send(setPolite(self, fraction))
+    Kinds(owner) -> reply.send(Done(ledger.kindsText(learned, owner, settings())))
 
   // The jobs not ended, then the most recently ended.
   listed() -> Vector[JobView]
@@ -285,7 +295,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       nominations,
       running.length,
       queued.length,
-      diskFree
+      diskFree,
+      politeNow(self).map(marshal.politeText).getOrElse(""),
+      budgetNow(self)
     )
 
   pressureName() -> string = schedReading().pressure match
@@ -328,6 +340,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       learn.Reservation(spec.mem, "given")
     else learn.reservation(learned, key, settings())
     val dl = deadlines.deadline(spec.deadlineMs, learn.durations(learned, key), config.defaultDeadlineMs)
+    val note = submissionNote(self, owner, spec.kind, key, resv)
     val id = nextId
     nextId += 1
     val t = now()
@@ -338,7 +351,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.eligibleSince = t
     jobs(id) = j
     record("submitted", j)
-    Submitted(viewOf(j))
+    Submitted(viewOf(j), note)
 
   // ---- starting, stopping, ending ----
 
@@ -626,7 +639,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   pass()
     settleWaiting()
     val t = now()
-    val cfg = sched.Config(config.budget, config.memFloor, config.killFloor)
+    val cfg = sched.Config(budgetNow(self), config.memFloor, config.killFloor)
     val r = schedReading()
     val res = standing()
     val queued = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, holdsAll())).toVector
@@ -667,18 +680,22 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     for sj in sched.passOrder(waiting, res.map(v -> sched.Reservation(v.owner, v.since)))
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
-      val why = whyOf(
-        sj,
-        j.state,
-        if j.state == "waiting" then firstAfter else None,
-        holdsAll(),
-        r,
-        running,
-        noms,
-        nominations.find(n -> n.id == sj.id),
+      val why = politeWhy(
+        self,
         cfg,
-        blocker,
-        res.map(v -> v.owner)
+        whyOf(
+          sj,
+          j.state,
+          if j.state == "waiting" then firstAfter else None,
+          holdsAll(),
+          r,
+          running,
+          noms,
+          nominations.find(n -> n.id == sj.id),
+          cfg,
+          blocker,
+          res.map(v -> v.owner)
+        )
       )
       if why != j.why
         j.why = why
@@ -721,7 +738,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       reservation,
       evictAfter,
       nominations,
-      jobs.values.toVector.sortBy(j -> j.id)
+      jobs.values.toVector.sortBy(j -> j.id),
+      polite
     )
     marshal.writeAtomic(home + "/" + StateFileName, json.encode(state) + "\n") match
       Ok(_) -> ()
@@ -746,6 +764,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     reservation = s.reservation
     evictAfter = s.evictAfter
     nominations = s.nominations
+    polite = s.polite
     val t = now()
     val mine = resumed && s.pid == process.pid()
     for j in s.jobs

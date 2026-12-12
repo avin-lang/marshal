@@ -1,0 +1,269 @@
+module tests
+
+// What marshal reports from its records, without a daemon: `marshal kinds` and the new-kind line
+// from what is learned, `history` and `stats` from event lines, the conditions of `events` and `wait
+// --until`, what `clean` chooses, and polite mode's saved setting.
+import avin.time
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.PoliteSetting
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.learn.{KeyRecord, Learned, Settings}
+import dev.avinlang.marshal.ledger
+import dev.avinlang.marshal.ledger.{Filter, Matching, IsIdle, JobsEnded, FromJob, FromTime, Query}
+
+val lgS: Settings = Settings(8 * G, 64 * G)
+
+// What sysl has learned: a steady compiler-gate, a gate whose peaks spread from 1G to 21G with a
+// subcategory of its own, and another owner's train.
+lgLearned() -> Learned = Map(
+  ("sysl/compiler-gate", KeyRecord([20 * G, 20 * G, 20 * G], [], [360000, 360000, 360000], 3)),
+  ("sysl/gate", KeyRecord([G, G, G, 21 * G, G, G], [], [60000, 60000, 60000], 6)),
+  ("sysl/gate/full", KeyRecord([21 * G], [], [600000], 1)),
+  ("fettle/train", KeyRecord([16 * G], [], [1500000], 1))
+)
+
+@test(
+  "kinds: each kind with its reservation, typical duration, runs and spread; subcategories indented; the spread flag"
+)
+kindsListing()
+  val text = ledger.kindsText(lgLearned(), "sysl", lgS)
+  val lines = text.lines.toVector
+  assertEq(lines(0).split(" ").filter(w -> w.nonEmpty).toVector, ["KIND", "RESV", "TYPICAL", "RUNS", "SPREAD"])
+  assert(lines(1).startsWith("compiler-gate"), text)
+  assert(lines(1).contains("25G") && lines(1).contains("~6m") && lines(1).contains(" 3 "), text)
+  assert(lines(2).startsWith("gate "), text)
+  assert(lines(2).contains("1G–21G"), text)
+  assert(lines(3).startsWith("  gate/full"), text)
+  assert(lines(3).contains("~10m"), text)
+  assertEq(lines(4), "kind gate varies 1G–21G: split it (gate/…)?")
+  assertEq(lines.length, 5)
+  assert(!text.contains("train"), "another owner's kind is not listed")
+  // every owner's: names carry the owner
+  val all = ledger.kindsText(lgLearned(), "", lgS)
+  assert(all.contains("fettle/train") && all.contains("  sysl/gate/full"), all)
+  assert(all.contains("kind sysl/gate varies 1G–21G: split it (gate/…)?"), all)
+  assertEq(ledger.kindsText(lgLearned(), "nobody", lgS), "marshal: owner nobody has learned no kind yet")
+
+@test("kinds: a subcategory whose own peaks spread is told its reservation follows the high end")
+kindsSubcategorySpread()
+  val l: Learned = Map(("o/g", KeyRecord([G])), ("o/g/x", KeyRecord([G, G, G, 9 * G, G])))
+  assert(ledger.kindsText(l, "o", lgS).contains("kind g/x varies 1G–9G: its reservation follows the high end"))
+
+@test("the new-kind line names the kind, the owner, the reservation and the owner's known kinds")
+newKindLineNamesKnownKinds()
+  val note = ledger.submissionNote(lgLearned(), "sysl", "ip3-group", "sysl/ip3-group", false, 8 * G, "default", lgS)
+  assertEq(
+    note,
+    "marshal: new kind \"ip3-group\" for owner sysl (reserving 8G until learned); known: compiler-gate 25G ~6m, gate 26G ~1m"
+  )
+  // a kind already seen says nothing
+  assertEq(
+    ledger.submissionNote(lgLearned(), "sysl", "compiler-gate", "sysl/compiler-gate", true, 8 * G, "learned", lgS),
+    ""
+  )
+  // an owner with nothing learned
+  assert(
+    ledger.submissionNote(Map(), "new", "k", "new/k", false, 8 * G, "default", lgS).endsWith("; no kind known yet")
+  )
+  // a new subcategory starts from its parent's high end, and its parent's spread is flagged
+  val sub = ledger.submissionNote(
+    lgLearned(),
+    "sysl",
+    "gate/one-file",
+    "sysl/gate/one-file",
+    false,
+    27 * G,
+    "parent",
+    lgS
+  )
+  assert(sub.contains("reserving 27G, its parent's high end, until learned"), sub)
+  assert(sub.endsWith("\nmarshal: kind gate varies 1G–21G: split it (gate/…)?"), sub)
+  // a known kind that spreads is flagged on every submission
+  assertEq(
+    ledger.submissionNote(lgLearned(), "sysl", "gate", "sysl/gate", true, 27 * G, "learned", lgS),
+    "marshal: kind gate varies 1G–21G: split it (gate/…)?"
+  )
+  // a job without a kind is told nothing
+  assertEq(ledger.submissionNote(lgLearned(), "sysl", "", "a\u0000b\n/p", false, 8 * G, "default", lgS), "")
+
+@test("a typical duration reads in seconds, minutes, or hours and minutes")
+shortDurations()
+  assertEq(ledger.shortDuration(40000), "40s")
+  assertEq(ledger.shortDuration(360000), "6m")
+  assertEq(ledger.shortDuration(5100000), "1h25m")
+  assertEq(ledger.shortDuration(3600000), "1h")
+  assertEq(ledger.shortDuration(3900000), "1h05m")
+
+// An event line of job `id` as the daemon writes one.
+lgEvent(
+    id: long,
+    event: string,
+    state: string,
+    outcome: string = "",
+    code: long = 0,
+    kind: string = "",
+    level: string = "normal",
+    runMs: long = 0,
+    peak: long = 0,
+    endedAt: long = 0,
+    label: string = ""
+) -> string = Json.obj(
+  ("ts", Json.num(endedAt)),
+  ("event", Json.str(event)),
+  ("id", Json.num(id)),
+  ("level", Json.str(level)),
+  ("state", Json.str(state)),
+  ("owner", Json.str("sysl")),
+  ("kind", Json.str(kind)),
+  ("label", Json.str(label)),
+  ("argv", Json.Arr([Json.str("make"), Json.str("test")])),
+  ("learnKey", Json.str(if kind.isEmpty then "make\u0000test\n/p" else s"sysl/$kind")),
+  ("peak", Json.num(peak)),
+  ("endedAt", Json.num(endedAt)),
+  ("outcome", Json.str(outcome)),
+  ("code", Json.num(code)),
+  ("run_ms", Json.num(runMs))
+).render
+
+lgLedger() -> ledger.Ledger
+  val l = ledger.Ledger()
+  l.add(lgEvent(1, "submitted", "queued", kind = "gate"))
+  l.add(lgEvent(1, "finished", "ended", "exit", 0, "gate", runMs = 60000, peak = 2 * G, endedAt = 1000))
+  l.add(lgEvent(2, "finished", "ended", "exit", 3, "gate", "urgent", 120000, 4 * G, 2000, "fix x"))
+  l.add(lgEvent(3, "timeout", "ended", "timeout", 0, "", runMs = 30000, endedAt = 3000))
+  l.add(lgEvent(4, "killed", "ended", "killed", 0, "gate", endedAt = 4000))
+  l.add("not json")
+  l
+
+@test("history: ended jobs newest first, filtered by owner, kind, level, label, time and failure")
+historyFromEvents()
+  val l = lgLedger()
+  assertEq(l.unreadable, 1)
+  val ends = l.ends.toVector
+  assertEq(ledger.selectEnded(ends, Query(), 20).map(e -> e.id), [long(4), long(3), long(2), long(1)])
+  assertEq(ledger.selectEnded(ends, Query(), 2).map(e -> e.id), [long(4), long(3)])
+  assertEq(ledger.selectEnded(ends, Query(kind = "gate"), 20).map(e -> e.id), [long(4), long(2), long(1)])
+  assertEq(ledger.selectEnded(ends, Query(level = "urgent"), 20).map(e -> e.id), [long(2)])
+  assertEq(ledger.selectEnded(ends, Query(label = "fix"), 20).map(e -> e.id), [long(2)])
+  assertEq(ledger.selectEnded(ends, Query(failed = true), 20).map(e -> e.id), [long(4), long(3), long(2)])
+  assertEq(ledger.selectEnded(ends, Query(since = Some(2500)), 20).map(e -> e.id), [long(4), long(3)])
+  assertEq(ledger.selectEnded(ends, Query(owner = "other"), 20), [])
+  val e2 = ends.find(e -> e.id == 2).get
+  assertEq((e2.how, e2.exit), ("failed", 3))
+  assertEq(ends.find(e -> e.id == 3).get.exit, 124)
+  val text = ledger.historyListing(ledger.selectEnded(ends, Query(), 20), time.utc)
+  assert(text.startsWith("ID"), text)
+  assert(text.contains("LEVEL") && text.contains("PEAK") && text.contains("LABEL"), text)
+  assert(text.contains("fix x"), text)
+  assertEq(ledger.historyListing([], time.utc), "marshal: no ended jobs match")
+  val j = ledger.historyJson(ledger.selectEnded(ends, Query(), 20), 1)
+  assertEq(j("jobs")(0)("id").asLong, Some(long(4)))
+  assertEq(j("unreadable").asLong, Some(long(1)))
+
+@test("stats: one row per learning key, owner/kind or the command, with runs, share ok and percentiles")
+statsFromEvents()
+  val rows = ledger.keyStats(lgLedger().ends.toVector, Query())
+  assertEq(rows.map(r -> r.name), ["sysl/gate", "make test"])
+  val gate = rows(0)
+  assertEq((gate.count, gate.ok, gate.timeouts), (3, 1, 0))
+  assertEq(gate.max, Some(long(120000)))
+  assertEq(gate.peakMax, Some(4 * G))
+  assertEq(rows(1).timeouts, 1)
+  assertEq(ledger.keyStats(lgLedger().ends.toVector, Query(level = "urgent")).map(r -> r.count), [1])
+  val text = ledger.statsListing(rows)
+  assert(text.contains("sysl/gate") && text.contains("make test") && text.contains("33%"), text)
+  assertEq(ledger.statsJson(rows, 0)("keys")(0)("learn_key").asString, Some("sysl/gate"))
+
+@test("--since reads a time ago or a local date, and refuses anything else")
+sinceParsing()
+  val now: long = 10 * 86400000
+  assertEq(ledger.parseSince("2h", now, time.utc), Some(now - 7200000))
+  assertEq(ledger.parseSince("1w", now, time.utc), Some(now - 604800000))
+  assertEq(ledger.parseSince("1970-01-02", now, time.utc), Some(long(86400000)))
+  assertEq(ledger.parseSince("1970-01-02T01:00Z", now, time.utc), Some(long(90000000)))
+  for bad in ["", "2x", "h", "1970-13-01", "yesterday"] do assertEq(ledger.parseSince(bad, now, time.utc), None)
+
+@test("conditions: idle and job= for wait, any for events; names, endings and kind=, level=, outcome=, label=")
+conditionParsing()
+  assertEq(ledger.parseCondition("idle", true), Ok(IsIdle))
+  assert(ledger.parseCondition("idle", false).isErr)
+  assertEq(ledger.parseCondition("job=3,4", true), Ok(JobsEnded([long(3), long(4)])))
+  assert(ledger.parseCondition("job=x", true).isErr)
+  assert(ledger.parseCondition("any", true).isErr)
+  assertEq(ledger.parseCondition("any", false), Ok(Matching(Filter())))
+  assertEq(
+    ledger.parseCondition("ended:kind=gate,level=critical", true),
+    Ok(Matching(Filter([], true, false, false, Some("gate"), Some("critical"))))
+  )
+  assertEq(
+    ledger.parseCondition("critical-done:label=train 2, a", true),
+    Ok(Matching(Filter([], true, false, true, None, None, None, Some("train 2, a"))))
+  )
+  for name in ["preempted", "requeued", "evicted", "oom", "amended"]
+    assertEq(ledger.parseCondition(name, true), Ok(Matching(Filter([name]))))
+  assert(ledger.parseCondition("landing-done", true).isErr, "0.5's name is not a condition")
+  assert(ledger.parseCondition("ended:level=high", true).isErr)
+  assert(ledger.parseCondition("started:outcome=ok", true).isErr)
+  assert(ledger.parseCondition("ended:outcome=great", true).isErr)
+  assert(ledger.parseCondition("ended:colour=red", true).isErr)
+
+@test("an event passes a filter by its name, its ending, its kind, level, outcome and label")
+eventFiltering()
+  val ev = (line: string) -> json.parse(line).ok.get
+  val failedGate = ev(lgEvent(2, "finished", "ended", "exit", 3, "gate", "urgent", label = "fix x"))
+  val started = ev(lgEvent(5, "started", "running", kind = "gate", level = "critical"))
+  val f = (text: string) -> ledger.parseCondition(text, false).ok.get match
+    Matching(x) -> x
+    _ -> fail("not a filter")
+  assert(ledger.eventMatches(f("ended"), failedGate))
+  assert(!ledger.eventMatches(f("ended"), started))
+  assert(ledger.eventMatches(f("failed"), failedGate))
+  assert(ledger.eventMatches(f("ended:outcome=failed"), failedGate))
+  assert(!ledger.eventMatches(f("ended:outcome=ok"), failedGate))
+  assert(ledger.eventMatches(f("any:level=critical"), started))
+  assert(!ledger.eventMatches(f("any:level=critical"), failedGate))
+  assert(ledger.eventMatches(f("started:kind=gate"), started))
+  assert(!ledger.eventMatches(f("started:kind=other"), started))
+  assert(ledger.eventMatches(f("finished:label=fix"), failedGate))
+  assert(!ledger.eventMatches(f("critical-done"), failedGate))
+
+@test("--since of events is a job id, a time ago or @milliseconds")
+eventSince()
+  assertEq(ledger.parseEventSince("12", 100000), Ok(FromJob(12)))
+  assertEq(ledger.parseEventSince("@5", 100000), Ok(FromTime(5)))
+  assertEq(ledger.parseEventSince("10s", 100000), Ok(FromTime(90000)))
+  assert(ledger.parseEventSince("soon", 100000).isErr)
+  val e = json.parse(lgEvent(12, "started", "running", endedAt = 50)).ok.get
+  assert(ledger.pastSince(FromJob(12), e, false))
+  assert(!ledger.pastSince(FromJob(13), e, false))
+  assert(ledger.pastSince(FromJob(13), e, true))
+  assert(!ledger.pastSince(FromTime(51), e, false))
+
+@test("clean chooses only ended jobs' logs, never a job not ended or one newer than the state")
+cleanChooses()
+  // (id, bytes, written at)
+  val logs = [
+    (long(1), long(10), long(1000)),
+    (long(2), long(20), long(5000)),
+    (long(3), long(30), long(9000)),
+    (long(9), long(5), long(9000))
+  ]
+  val ids = (xs: Vector[(long, long, long)]) -> xs.map(x -> x.0)
+  // job 2 runs, job 9 is past the state's next id
+  assertEq(ids(ledger.chooseLogs(logs, [long(2)], 5, 10000, 0, -1)), [long(1), long(3)])
+  assertEq(ids(ledger.chooseLogs(logs, [long(2)], 5, 10000, 2000, -1)), [long(1), long(3)].filter(i -> i == 1))
+  assertEq(ids(ledger.chooseLogs(logs, [], 5, 10000, 0, 1)), [long(1), long(2)])
+  assertEq(
+    ledger.openJobs(
+      "{\"nextId\": 7, \"jobs\": [{\"id\": 3, \"state\": \"running\"}, {\"id\": 4, \"state\": \"ended\"}]}"
+    ),
+    Some(([long(3)], long(7)))
+  )
+  assertEq(ledger.openJobs("not json"), None)
+
+@test("polite mode's setting by hand survives the saved state's codec")
+politeSettingCodec()
+  val s = PoliteSetting(0.5, "20408#0")
+  assertEq(json.decode[PoliteSetting](json.encode(s)).ok, Some(s))

@@ -1,0 +1,388 @@
+module dev.avinlang.marshal.ledger
+
+// Accounting: what `marshal history` and `marshal stats` print, read from the event log
+// (`events.v7.jsonl`) a line at a time, so a log of any size streams through and is never held
+// whole. A job's ending event (the one written with the job `ended`) carries the job as `ls --json`
+// shows it, with `learn_key` and `run_ms`; the last one a job has stands.
+import avin.collections.mutable.{Map as MutableMap}
+import avin.fs
+import avin.time
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.learn
+
+// One job the log saw end.
+// - `how`: `ok` (exit 0), `failed` (any other exit), `signal`, `killed`, `timeout` (its deadline),
+//   `quiet` (its quiet timeout), `evicted`, `oom`, `cancelled` (a job it waited for failed) or `lost`.
+// - `exit`: the status `wait` exits with for it.
+// - `runMs`: how long its last run ran, 0 for one that never started; `endedAt` wall clock ms.
+// - `peak`: the most memory its process tree held, 0 where not measured.
+// - `learnKey`: the key it learned under, "" for an external job.
+data EndedJob(
+    id: long,
+    level: string,
+    owner: string,
+    kind: string,
+    label: string,
+    argv: Vector[string],
+    learnKey: string,
+    how: string,
+    exit: int,
+    runMs: long,
+    endedAt: long,
+    peak: long
+)
+
+// The word an outcome and its code are listed under.
+howWord(outcome: string, code: long) -> string = outcome match
+  "exit" -> if code == 0 then "ok" else "failed"
+  other -> other
+
+// The status `wait` exits with for `outcome` and `code` (protocol.exitCode's rule).
+exitOf(outcome: string, code: long) -> int = outcome match
+  "exit" -> int(code)
+  "signal" -> 128 + int(code)
+  "timeout" | "quiet" -> 124
+  "evicted" | "oom" -> 137
+  "killed" -> 143
+  "lost" -> 125
+  "cancelled" -> 126
+  _ -> 2
+
+private str(ev: Json, key: string) -> string = ev.get(key).flatMap(v -> v.asString).getOrElse("")
+
+private num(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong).getOrElse(0)
+
+// The job event `line` ends, None for a line that is not an ending event; `bad` for one that is not
+// an event at all.
+endingOf(line: string) -> Result[Option[EndedJob], string]
+  if line.trim.isEmpty then return Ok(None)
+  val ev = json.parse(line).mapErr(e -> e.toString())?
+  if ev.get("event").flatMap(v -> v.asString).isEmpty || ev.get("id").flatMap(v -> v.asLong).isEmpty then return Err(
+    "not an event"
+  )
+  if str(ev, "state") != "ended" then return Ok(None)
+  val outcome = str(ev, "outcome")
+  val code = num(ev, "code")
+  val argv = ev.get("argv").flatMap(v -> v.asVector).getOrElse([]).flatMap(a -> a.asString.toList)
+  Ok(
+    Some(
+      EndedJob(
+        num(ev, "id"),
+        str(ev, "level"),
+        str(ev, "owner"),
+        str(ev, "kind"),
+        str(ev, "label"),
+        argv,
+        str(ev, "learnKey"),
+        howWord(outcome, code),
+        exitOf(outcome, code),
+        num(ev, "run_ms"),
+        num(ev, "endedAt"),
+        if ev.get("external").flatMap(v -> v.asBool).getOrElse(false) then 0 else num(ev, "peak")
+      )
+    )
+  )
+
+// Every job the lines `next` gives saw end, each with its last ending, in the order they first
+// ended, and how many lines were not events.
+class Ledger()
+  val ends = Buffer[EndedJob]()
+  val position = MutableMap[long, int]()
+  var unreadable = 0
+
+  add(line: string)
+    endingOf(line) match
+      Err(_) -> unreadable += 1
+      Ok(None) -> ()
+      Ok(Some(e)) -> position.get(e.id) match
+        Some(p) -> ends(p) = e
+        None ->
+          position(e.id) = ends.length
+          ends += e
+
+// The ledger of the event log `file`; an absent log is an empty ledger.
+readLedger(file: string) -> Ledger
+  val l = Ledger()
+  for f in fs.open(file).ok.toList
+    loop
+      f.readLine() match
+        Ok(Some(line)) -> l.add(line)
+        _ -> break
+    val _ = f.close()
+  l
+
+// Which ended jobs a query asks for: each field narrows, "" or None for any. A `label` matches the
+// jobs whose label contains it, case as written; `failed` keeps the jobs that did not exit 0.
+data Query(
+    owner: string = "",
+    kind: string = "",
+    level: string = "",
+    label: string = "",
+    since: Option[long] = None,
+    failed: bool = false
+)
+
+matches(q: Query, e: EndedJob) -> bool =
+  (q.owner.isEmpty || e.owner == q.owner) && (q.kind.isEmpty || e.kind == q.kind) && (
+    q.level.isEmpty || e.level == q.level
+  ) && (q.label.isEmpty || e.label.contains(q.label)) && q.since.forall(t -> e.endedAt >= t) && (
+    !q.failed || e.how != "ok"
+  )
+
+// The jobs `history` lists: those that match, newest first, at most `limit`.
+selectEnded(ends: Vector[EndedJob], q: Query, limit: int) -> Vector[EndedJob] =
+  ends.filter(e -> matches(q, e)).sortWith(
+    (a, b) -> if a.endedAt != b.endedAt then (
+      if a.endedAt > b.endedAt then -1 else 1
+    ) elif a.id != b.id then (if a.id > b.id then -1 else 1) else 0
+  ).take(limit)
+
+// The value at percentile `p` of `xs` (not empty), by nearest rank: always a value that occurred.
+percentile(xs: Vector[long], p: int) -> long
+  val s = xs.sorted
+  val n = s.length
+  val rank = (p * n + 99) / 100
+  s(if rank < 1 then 0 else rank - 1)
+
+// What a stats row is named: `owner/kind`, or the command for a job without a kind.
+statsName(e: EndedJob) -> string = if e.kind.nonEmpty then s"${e.owner}/${e.kind}" else e.argv.mkString(" ")
+
+// The group a job's stats go in: its learning key, or for an external job (which learns under none)
+// its command.
+private groupOf(e: EndedJob) -> string = if e.learnKey.nonEmpty then e.learnKey else "\u0001" + e.argv.mkString(
+  "\u0000"
+)
+
+// One row of `stats`: a learning key and what its jobs did. Durations and peaks are None where no
+// job has one.
+data KeyStats(
+    name: string,
+    key: string,
+    count: int,
+    ok: int,
+    timeouts: int,
+    p50: Option[long],
+    p90: Option[long],
+    max: Option[long],
+    peakP50: Option[long],
+    peakMax: Option[long]
+)
+
+private someIfAny(
+    xs: Vector[long],
+    f: (Vector[long]) -> long
+) -> Option[long] = if xs.isEmpty then None else Some(f(xs))
+
+// The statistics of each learning key among the jobs that match, in the order keys first ended.
+keyStats(ends: Vector[EndedJob], q: Query) -> Vector[KeyStats]
+  val order = Buffer[string]()
+  val groups = MutableMap[string, Buffer[EndedJob]]()
+  for e in ends.filter(e -> matches(q, e))
+    val g = groupOf(e)
+    groups.get(g) match
+      Some(b) -> b += e
+      None ->
+        order += g
+        val b = Buffer[EndedJob]()
+        b += e
+        groups(g) = b
+  order.toVector.map(g ->
+    val es = groups(g).toVector
+    val timed = es.filter(e -> e.runMs > 0).map(e -> e.runMs)
+    val peaks = es.filter(e -> e.peak > 0).map(e -> e.peak)
+    KeyStats(
+      statsName(es(0)),
+      es(0).learnKey,
+      es.length,
+      es.filter(e -> e.how == "ok").length,
+      es.filter(e -> e.how == "timeout").length,
+      someIfAny(timed, xs -> percentile(xs, 50)),
+      someIfAny(timed, xs -> percentile(xs, 90)),
+      someIfAny(timed, xs -> xs.max),
+      someIfAny(peaks, xs -> percentile(xs, 50)),
+      someIfAny(peaks, xs -> xs.max)
+    ))
+
+// --- time ---
+
+// A wall clock time as the listings show it: `2026-11-07 14:03:22`, as the clocks of `zone` read it.
+formatWhen(ms: long, zone: time.Zone) -> string = time.epochMillis(ms).atZone(zone).format("YYYY-MM-DD hh:mm:ss")
+
+private isDigits(text: string) -> bool = text.nonEmpty && text.chars.forall(c -> '0' <= c <= '9')
+
+private daysIn(year: long, month: long) -> long
+  if month == 2 then (if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) then 29 else 28)
+  elif month == 4 || month == 6 || month == 9 || month == 11 then 30
+  else 31
+
+// The instant, in milliseconds, at which the clocks of `zone` read `wallMs` (the reading counted as
+// if it were UTC). A reading that occurs twice, as the clocks go back, is its first occurrence; one
+// that never occurs, as they go forward, is read with the offset in force before the change.
+private instantOfReading(wallMs: long, zone: time.Zone) -> long
+  val offsetAt = (ms: long) -> time.epochMillis(ms).atZone(zone).offset.toMillis
+  val before = offsetAt(wallMs - 86400000)
+  val after = offsetAt(wallMs + 86400000)
+  val fits = [before, after].filter(o -> offsetAt(wallMs - o) == o).map(o -> wallMs - o)
+  if fits.isEmpty then wallMs - before else fits.min
+
+// The offset an ISO 8601 suffix writes, in milliseconds: `Z`, `+hh:mm` or `-hh:mm`. None otherwise.
+private parseOffset(text: string) -> Option[long]
+  if text == "Z" then return Some(0)
+  val cs = text.chars.toVector
+  if cs.length != 6 || cs(3) != ':' then return None
+  val sign: long = cs(0) match
+    '+' -> 1
+    '-' -> -1
+    _ -> 0
+  val (h, m) = (text.slice(1, 3), text.slice(4, 6))
+  if sign == 0 || !isDigits(h) || !isDigits(m) then return None
+  if h.toLong() > 23 || m.toLong() > 59 then return None
+  Some(sign * (h.toLong() * 60 + m.toLong()) * 60000)
+
+// The cutoff `--since` writes, in wall clock milliseconds, given the time `nowMs`: a length of time
+// back from now (a whole number and `s`, `m`, `h`, `d` or `w`), or a date, `YYYY-MM-DD` (its
+// midnight) or `YYYY-MM-DDTHH:MM`, read on the clocks of `zone`. A date and minute may end in `Z` or
+// an offset (`+02:00`), and is then that instant whatever `zone` is. None for anything else.
+parseSince(text: string, nowMs: long, zone: time.Zone) -> Option[long]
+  if text.isEmpty then return None
+  val scale: long = text.last match
+    's' -> 1000
+    'm' -> 60000
+    'h' -> 3600000
+    'd' -> 86400000
+    'w' -> 604800000
+    _ -> 0
+  if scale > 0
+    val digits = text.dropRight(1)
+    if !isDigits(digits) then return None
+    return digits.toLongOption() match
+      Some(n) if 0 < n <= nowMs / scale -> Some(nowMs - n * scale)
+      _ -> None
+  val parts = text.split("T")
+  if parts.length > 2 then return None
+  val ymd = parts(0).split("-")
+  if ymd.length != 3 || ymd(0).charCount != 4 || ymd(1).charCount != 2 || ymd(2).charCount != 2 then return None
+  if !ymd.forall(isDigits) then return None
+  val (y, mo, d) = (ymd(0).toLong(), ymd(1).toLong(), ymd(2).toLong())
+  if !(1 <= mo <= 12) || !(1 <= d <= daysIn(y, mo)) then return None
+  var h: long = 0
+  var mi: long = 0
+  var offset: Option[long] = None
+  if parts.length == 2
+    var clock = parts(1)
+    val cut = if clock.endsWith("Z") then clock.charCount - 1 elif clock.charCount > 5 then 5 else clock.charCount
+    val suffix = clock.drop(cut)
+    clock = clock.take(cut)
+    if suffix.nonEmpty
+      parseOffset(suffix) match
+        Some(o) -> offset = Some(o)
+        None -> return None
+    val hm = clock.split(":")
+    if hm.length != 2 || hm(0).charCount != 2 || hm(1).charCount != 2 || !hm.forall(isDigits) then return None
+    (h, mi) = (hm(0).toLong(), hm(1).toLong())
+    if h > 23 || mi > 59 then return None
+  val wall = time.Zoned(
+    time.dateTime(int(y), int(mo), int(d), int(h), int(mi)),
+    time.minutes(0),
+    time.utc
+  ).toInstant.epochMillis
+  offset match
+    Some(o) -> Some(wall - o)
+    None -> Some(instantOfReading(wall, zone))
+
+// --- printing ---
+
+private dash(v: Option[long], f: (long) -> string) -> string = v.map(f).getOrElse("-")
+
+// The table `history` prints, its times on the clocks of `zone`, or a line saying nothing matched.
+historyListing(jobs: Vector[EndedJob], zone: time.Zone) -> string
+  if jobs.isEmpty then return "marshal: no ended jobs match"
+  table(
+    ["ID", "LEVEL", "OWNER", "KIND", "OUTCOME", "EXIT", "DURATION", "PEAK", "ENDED", "LABEL"],
+    jobs.map(
+      e -> [
+        e.id.toString(),
+        e.level,
+        if e.owner.isEmpty then "-" else e.owner,
+        if e.kind.isEmpty then "-" else e.kind,
+        e.how,
+        e.exit.toString(),
+        if e.runMs > 0 then marshal.formatMillis(e.runMs) else "-",
+        if e.peak > 0 then marshal.roundSize(e.peak) else "-",
+        formatWhen(e.endedAt, zone),
+        e.label
+      ]
+    )
+  )
+
+// The table `stats` prints, or a line saying nothing matched.
+statsListing(rows: Vector[KeyStats]) -> string
+  if rows.isEmpty then return "marshal: no ended jobs match"
+  table(
+    ["RUNS", "OK", "P50", "P90", "MAX", "TIMEOUTS", "PEAK P50", "PEAK MAX", "KEY"],
+    rows.map(
+      r -> [
+        r.count.toString(),
+        s"${r.ok * 100 / r.count}%",
+        dash(r.p50, marshal.formatMillis),
+        dash(r.p90, marshal.formatMillis),
+        dash(r.max, marshal.formatMillis),
+        r.timeouts.toString(),
+        dash(r.peakP50, marshal.roundSize),
+        dash(r.peakMax, marshal.roundSize),
+        r.name
+      ]
+    )
+  )
+
+private optNum(v: Option[long]) -> Json = v.map(n -> Json.num(n)).getOrElse(Json.Null)
+
+// `history --json`: one object, `jobs` newest first, and how many log lines were not events.
+historyJson(jobs: Vector[EndedJob], unreadable: int) -> Json = Json.obj(
+  (
+    "jobs",
+    Json.Arr(
+      jobs.map(
+        e -> Json.obj(
+          ("id", Json.num(e.id)),
+          ("level", Json.str(e.level)),
+          ("owner", Json.str(e.owner)),
+          ("kind", Json.str(e.kind)),
+          ("label", Json.str(e.label)),
+          ("outcome", Json.str(e.how)),
+          ("exit", Json.num(e.exit)),
+          ("run_ms", Json.num(e.runMs)),
+          ("ended_at", Json.num(e.endedAt)),
+          ("peak", optNum(if e.peak > 0 then Some(e.peak) else None))
+        )
+      )
+    )
+  ),
+  ("unreadable", Json.num(unreadable))
+)
+
+// `stats --json`: one object, `keys` with a member per learning key, and how many lines were not events.
+statsJson(rows: Vector[KeyStats], unreadable: int) -> Json = Json.obj(
+  (
+    "keys",
+    Json.Arr(
+      rows.map(
+        r -> Json.obj(
+          ("name", Json.str(r.name)),
+          ("learn_key", Json.str(r.key)),
+          ("count", Json.num(r.count)),
+          ("ok", Json.num(r.ok)),
+          ("timeouts", Json.num(r.timeouts)),
+          ("p50_ms", optNum(r.p50)),
+          ("p90_ms", optNum(r.p90)),
+          ("max_ms", optNum(r.max)),
+          ("peak_p50", optNum(r.peakP50)),
+          ("peak_max", optNum(r.peakMax))
+        )
+      )
+    )
+  ),
+  ("unreadable", Json.num(unreadable))
+)

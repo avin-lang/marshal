@@ -1,0 +1,62 @@
+module dev.avinlang.marshal.ledger
+
+// What `marshal clean` removes from marshal's home: the logs of ended jobs (`jobs/<id>.log`), and the
+// `runs/`, `steps/` and `typed/` directories marshal 0.5 left behind. A log is never removed while
+// its job has not ended: the daemon's saved state (`state.v7.json`) names every job it holds, and a
+// log whose id is at or past the state's next id belongs to a job submitted since it was written.
+import avin.fs
+import dev.avinlang.json
+import dev.avinlang.json.Json
+
+// The directories marshal 0.5 kept and 0.6 never uses.
+val LeftBy05: Vector[string] = ["runs", "steps", "typed"]
+
+// One thing `clean` removes: its path, its size in bytes (0 for a directory), and when it was last
+// written (wall clock ms; 0 for a directory).
+data Removal(path: string, bytes: long, modifiedMs: long)
+
+// The ids of the jobs the state text `state` says have not ended, and its next id (the first id not
+// yet given); None for a state that cannot be read, when no log may be removed.
+openJobs(state: string) -> Option[(Vector[long], long)]
+  val j = json.parse(state).ok?
+  val next = j.get("nextId").flatMap(v -> v.asLong)?
+  val jobs = j.get("jobs").flatMap(v -> v.asVector)?
+  val open = jobs.filter(x -> x.get("state").flatMap(v -> v.asString) != Some("ended")).flatMap(
+    x -> x.get("id").flatMap(v -> v.asLong).toList
+  )
+  Some((open, next))
+
+// Which of `logs` (each an id, its size and when it was last written) `clean` removes, given the
+// jobs not ended (`open`) and the next id: every log of an ended job, written `olderThanMs` or more
+// before `nowMs` (0 for any age), and of those all but the newest `keep` (-1 to keep none).
+chooseLogs(
+    logs: Vector[(long, long, long)],
+    open: Vector[long],
+    nextId: long,
+    nowMs: long,
+    olderThanMs: long,
+    keep: int
+) -> Vector[(long, long, long)]
+  val ended = logs.filter(l -> l.0 < nextId && !open.contains(l.0)).sortBy(l -> l.0)
+  val kept = if keep > 0 then ended.dropRight(keep) else ended
+  kept.filter(l -> olderThanMs <= 0 || nowMs - l.2 >= olderThanMs)
+
+// What `clean` removes from `home`, or why it removes nothing.
+planClean(home: string, nowMs: long, olderThanMs: long, keep: int) -> Result[Vector[Removal], string]
+  val stateFile = home + "/state.v7.json"
+  val (open, next) = if fs.exists(stateFile)
+    openJobs(fs.readText(stateFile).getOrElse("")) match
+      Some(x) -> x
+      None -> return Err(s"$stateFile cannot be read, so no job's log is known to be ended; nothing was removed")
+  else (Vector[long](), long.MaxValue)
+  val logs = Buffer[(long, long, long)]()
+  for name in fs.listDir(home + "/jobs").getOrElse([])
+    if !name.endsWith(".log") then continue
+    for id in name.dropRight(4).toLongOption().toList
+      val file = s"$home/jobs/$name"
+      for meta in fs.metadata(file).ok.toList do logs += (id, meta.size, meta.modified.epochMillis)
+  val out = chooseLogs(logs.toVector, open, next, nowMs, olderThanMs, keep).map(
+    l -> Removal(s"$home/jobs/${l.0}.log", l.1, l.2)
+  )
+  val dirs = LeftBy05.map(d -> home + "/" + d).filter(fs.isDir).map(d -> Removal(d, 0, 0))
+  Ok(out ++ dirs)

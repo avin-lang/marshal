@@ -1,0 +1,144 @@
+module tests
+
+// The command line's help and options for 0.6, without a daemon: `--help` opens with how marshal
+// learns, every command the usage lists is one `main` dispatches and every one it dispatches is
+// listed, each option section 8 keeps is accepted, and each it drops is an unknown option.
+import avin.fs
+import avin.time
+import dev.avinlang.marshal.cli
+import dev.avinlang.marshal.protocol.Request
+
+@test("help: marshal --help begins with How marshal learns, naming owner, kind, subcategory and label")
+helpBeginsWithLearning()
+  assert(cli.usage.startsWith("How marshal learns\n"), cli.usage.take(80))
+  val head = cli.usage.take(cli.usage.indexOf("usage: marshal"))
+  for words in [
+    "--owner",
+    "the project",
+    "--kind",
+    "the SAME kind for the same work",
+    "gate/full",
+    "really differs",
+    "--label",
+    "never in the kind",
+    "marshal kinds"
+  ]
+    assert(head.contains(words), words)
+  assert(head.lines.toVector.length <= 14, "kept short: " + head.lines.toVector.length.toString())
+
+// The commands `main` dispatches, read from its source: each quoted word an arm of its outer match
+// begins with, the help words aside.
+dispatched() -> Vector[string]
+  val source = fs.readText("dev/avinlang/marshal/cli/cli.avin").ok.get
+  val body = source.drop(source.indexOf("\nmain(args: Vector[string]) -> int"))
+  val end = body.indexOf("\n\n")
+  val names = Buffer[string]()
+  for line in body.take(end).lines
+    if !line.startsWith("    \"") then continue
+    val arrow = line.indexOf(" ->")
+    if arrow < 0 then continue
+    for word in line.take(arrow).split("|")
+      val w = word.trim
+      if w.startsWith("\"") && w.endsWith("\"") then names += w.drop(1).dropRight(1)
+  names.toVector.filter(n -> !n.startsWith("-"))
+
+@test("help: every command marshal --help lists is dispatched, and every command dispatched is listed")
+helpListsExactlyTheCommands()
+  val listed = cli.commandNames().sorted
+  val found = dispatched().sorted
+  assert(found.length >= 20, found.mkString(","))
+  assertEq(listed, found)
+  for name in listed
+    assert(cli.commandHelp(name).isDefined, name)
+    assert(cli.usage.contains(s"  marshal $name"), name)
+
+@test("help: the commands restored for 0.6 are in the usage, each with its own help")
+helpNamesRestoredCommands()
+  for name in ["history", "stats", "amend", "grep", "events", "rerun", "clean", "polite", "kinds", "wait"]
+    assert(cli.commandHelp(name).get.startsWith(s"usage: marshal $name"), name)
+  assert(cli.commandHelp("events").get.contains("level="), "events filters by level")
+  assert(cli.commandHelp("events").get.contains("critical-done"))
+  assert(cli.commandHelp("wait").get.contains("--until"))
+  assert(cli.commandHelp("submit").get.contains("How marshal learns"))
+  for gone in ["train", "run-type", "priority", "groups", "remote"] do assertEq(cli.commandHelp(gone), None)
+
+@test("options: every submit and run option section 8 keeps is accepted")
+submitOptionsAccepted()
+  for args in [
+    ["--critical"],
+    ["--urgent"],
+    ["--low"],
+    ["--exclusive"],
+    ["--external", "--mem", "2G"],
+    ["--owner", "o"],
+    ["--kind", "gate/full"],
+    ["--label", "a note"],
+    ["--mem", "3G"],
+    ["--deadline", "30m"],
+    ["--quiet-timeout", "5m"],
+    ["--dir", "sub"],
+    ["--after", "1"],
+    ["--after-ok", "1,2"],
+    ["--after-any", "3"]
+  ]
+    val r = cli.parseSubmission(args ++ ["--", "true"], "/w", Map())
+    assert(r.isOk, args.mkString(" ") + ": " + r.err.getOrElse(""))
+
+@test("options: each option section 8 drops is an ordinary unknown option")
+droppedOptionsUnknown()
+  for word in [
+    "--landing",
+    "--quick",
+    "--quick-anyway",
+    "--units",
+    "--units-exact",
+    "--mem-exact",
+    "--retries",
+    "--retry-delay",
+    "--quiet-load"
+  ]
+    val r = cli.parseSubmission([word, "1", "--", "true"], "/w", Map())
+    assert(r.isErr, word)
+    assertEq(r.err.get, s"unknown option `$word`; see marshal --help")
+
+@test("options: history and stats take --level and --kind; history --failed and --limit; stats refuses those")
+queryOptionsAccepted()
+  val now = time.now().epochMillis
+  val (q, limit, asJson) = cli.parseQuery(
+    "history",
+    [
+      "--level", "urgent", "--kind", "gate", "--owner", "o", "--label", "x", "--since", "2h", "--failed", "--limit",
+      "5", "--json"
+    ],
+    now,
+    time.utc
+  ).ok.get
+  assertEq((q.level, q.kind, q.owner, q.label, q.failed, limit, asJson), ("urgent", "gate", "o", "x", true, 5, true))
+  assert(cli.parseQuery("stats", ["--level", "low", "--kind", "k", "--json"], now, time.utc).isOk)
+  assert(cli.parseQuery("stats", ["--failed"], now, time.utc).isErr)
+  assert(cli.parseQuery("stats", ["--level", "dev"], now, time.utc).isErr)
+  assert(cli.parseQuery("history", ["--lane", "dev"], now, time.utc).isErr)
+
+@test("options: amend takes --level, --mem, --deadline (and +t), --label and --after; nothing else")
+amendOptions()
+  cli.parseAmend(
+    4,
+    ["--level", "critical", "--mem", "2G", "--deadline", "+30m", "--label", "x", "--after-any", "1,2"]
+  ) match
+    Ok(Request.Amend(id, level, mem, dl, add, label, after, any)) ->
+      assertEq(
+        (id, level, mem, dl, add, label, after, any),
+        (long(4), "critical", 2 * G, long(1800000), true, Some("x"), Some([long(1), long(2)]), true)
+      )
+    other -> fail(s"not an amend: $other")
+  assert(cli.parseAmend(4, ["--after", "none"]).isOk)
+  for bad in [["--units", "2"], ["--quick"], ["--level", "landing"], [], ["--lane", "dev"], ["--retries", "1"]]
+    assert(cli.parseAmend(4, bad).isErr, bad.mkString(" "))
+
+@test("options: events and wait --until take kind= and level= filters, --since, --follow and --timeout")
+watchOptions()
+  assert(cli.parseWatching(["--follow", "--since", "10m", "ended:kind=gate,level=critical"], false, 10000000).isOk)
+  assert(cli.parseWatching(["--until", "critical-done", "--timeout", "30s"], true, 0).isOk)
+  assert(cli.parseWatching(["--until", "job=3"], true, 0).isOk)
+  assert(cli.parseWatching(["--timeout", "30s"], true, 0).isErr, "no condition")
+  assert(cli.parseWatching(["--until", "landing-done"], true, 0).isErr)
