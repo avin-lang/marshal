@@ -6,6 +6,7 @@ module tests
 // delayed by it; the hint; `rerun`; `ls`, `status --json`; and `marshal restart`. The helpers are
 // e2e.avin's and landing_e2e.avin's.
 import avin.fs
+import avin.time
 import dev.avinlang.json
 import dev.avinlang.marshal
 import dev.avinlang.marshal.Why
@@ -170,4 +171,114 @@ quickAcrossRestart()
   assertEq(statusOf(home)("quick").asInt, Some(2))
   assertEq(m(home, "wait", c.toString()).code, 0)
   assert(at(home, c, "started") > at(home, a, "finished") || at(home, c, "started") > at(home, b, "finished"))
+  cleanUp(home)
+
+// An event-log line of job `id`, of kind `kind` running `sleep <secs>`, that ended as `event` after
+// `runMs`: what an earlier run of that command left for marshal to learn from. It is dated now, so
+// retention keeps it.
+pastRun(id: long, kind: string, secs: string, event: string, runMs: long) -> string =
+  s"{\"ts\":${time.now().epochMillis},\"event\":\"$event\",\"id\":$id,\"kind\":\"$kind\",\"landing\":false,\"cmd\":[\"sleep\",\"$secs\"],\"exit\":${if event == "timeout" then 124 else 0},\"run_ms\":$runMs}"
+
+// The `submitted` line of quick job `id` of that kind and command, so `rerun` finds its spec.
+pastQuickSubmit(id: long, kind: string, secs: string, dir: string) -> string
+  val spec = marshal.JobSpec(kind, 4, 0, false, dir, None, ["sleep", secs], [], quick = true)
+  s"{\"ts\":${time.now().epochMillis},\"event\":\"submitted\",\"id\":$id,\"kind\":\"$kind\",\"landing\":false,\"spec\":${marshal.encodeSpec(spec).render}}"
+
+@test(
+  "--quick is refused with exit 2 for a command a deadline stopped at the cap, on submit, run and rerun and across a restart; --quick-anyway admits it, and once it finishes cleanly --quick does again"
+)
+quickUnfitOverrunE2e()
+  val home = newHome()
+  fs.writeText(
+    home + "/events.jsonl",
+    [pastQuickSubmit(1, "slow", "0.1", home), pastRun(1, "slow", "0.1", "timeout", 125000)].mkString("\n") + "\n"
+  ).ok.get
+  val why = "--quick refused: a run of it was stopped by its deadline after 2m05s and it has not finished since, and the quick lane stops a job at 2m00s: drop --quick, or give --quick-anyway"
+  refusedWith(m(home, "submit", "--kind", "slow", "--quick", "--", "sleep", "0.1"), why)
+  refusedWith(m(home, "run", "--kind", "slow", "--quick", "--", "sleep", "0.1"), why)
+  refusedWith(m(home, "rerun", "1"), why)
+  // another command of the kind, and the same command of another kind, are not what was learned
+  val other = submitted(home, "--kind", "slow", "--quick", "--", "true")
+  val otherKind = submitted(home, "--kind", "fast", "--quick", "--", "sleep", "0.1")
+  assertEq(m(home, "wait", other.toString()).code, 0)
+  assertEq(m(home, "wait", otherKind.toString()).code, 0)
+  // what was learned is read back from the event log by a new daemon
+  restarted(home)
+  refusedWith(m(home, "submit", "--kind", "slow", "--quick", "--", "sleep", "0.1"), why)
+  refusedWith(m(home, "rerun", "1"), why)
+  val dev = submitted(home, "--kind", "plain", "--", "true")
+  assertEq(m(home, "wait", dev.toString()).code, 0)
+  // rerun --quick-anyway is for a quick job
+  refusedWith(m(home, "rerun", other.toString(), "--bogus"), "give one job id")
+  val notQuick = m(home, "rerun", dev.toString(), "--quick-anyway")
+  refusedWith(notQuick, s"job $dev was not a quick job")
+  val again = m(home, "rerun", "1", "--quick-anyway")
+  assertEq(again.code, 0)
+  val id = idIn(again.out)
+  assertEq((specOf(home, id)("quick").asBool, specOf(home, id)("quick_anyway").asBool), (Some(true), Some(true)))
+  assertEq(m(home, "wait", id.toString()).code, 0)
+  // it finished cleanly within the cap: the overrun is forgotten, and --quick takes the command
+  val now = submitted(home, "--kind", "slow", "--quick", "--", "sleep", "0.1")
+  assert(!specOf(home, now).has("quick_anyway"), specOf(home, now).render)
+  assertEq(m(home, "wait", now.toString()).code, 0)
+  assertEq(m(home, "rerun", "1").code, 0)
+  cleanUp(home)
+
+@test(
+  "--quick is refused for a command whose learn_min_runs clean runs took over the cap at the median, and admitted with one run fewer; submit and run take --quick-anyway"
+)
+quickUnfitTypicalE2e()
+  val home = newHome()
+  fs.writeText(
+    home + "/events.jsonl",
+    (
+      [long(1), 2, 3].map(i -> pastRun(i, "long", "0.1", "finished", 180000)) ++ [long(4), 5].map(
+        i -> pastRun(i, "fewer", "0.1", "finished", 180000)
+      ) ++ [long(6), 7, 8].map(i -> pastRun(i, "atcap", "0.1", "finished", 120000))
+    ).mkString("\n") + "\n"
+  ).ok.get
+  val why = "--quick refused: its last 3 clean runs took 3m00s at the median, and the quick lane stops a job at 2m00s"
+  refusedWith(m(home, "submit", "--kind", "long", "--quick", "--", "sleep", "0.1"), why)
+  refusedWith(m(home, "run", "--kind", "long", "--quick", "--", "sleep", "0.1"), why)
+  // two runs are not learn_min_runs, and a median at the cap fits
+  val fewer = submitted(home, "--kind", "fewer", "--quick", "--", "sleep", "0.1")
+  val atCap = submitted(home, "--kind", "atcap", "--quick", "--", "sleep", "0.1")
+  assertEq(m(home, "wait", fewer.toString()).code, 0)
+  assertEq(m(home, "wait", atCap.toString()).code, 0)
+  // --quick-anyway is --quick, insisted on: the job is quick, capped at 2m, and says so in its spec
+  val sub = submitted(home, "--kind", "long", "--quick-anyway", "--", "sleep", "0.1")
+  assertEq((specOf(home, sub)("quick").asBool, specOf(home, sub)("quick_anyway").asBool), (Some(true), Some(true)))
+  assertEq(m(home, "wait", sub.toString()).code, 0)
+  assertEq(m(home, "run", "--kind", "long", "--quick-anyway", "--", "sleep", "0.1").code, 0)
+  // two clean runs in this directory are too few to speak for the command here: its runs anywhere do
+  refusedWith(m(home, "submit", "--kind", "long", "--quick", "--", "sleep", "0.1"), "--quick refused: its last ")
+  // a rerun of a job that insisted insists again
+  val again = m(home, "rerun", sub.toString())
+  assertEq(again.code, 0)
+  assertEq(specOf(home, idIn(again.out))("quick_anyway").asBool, Some(true))
+  assertEq(m(home, "wait", idIn(again.out).toString()).code, 0)
+  // three clean runs within the cap in this directory: the most particular key now says it fits
+  val fits = submitted(home, "--kind", "long", "--quick", "--", "sleep", "0.1")
+  assertEq(m(home, "wait", fits.toString()).code, 0)
+  // a longer deadline with --quick-anyway is still refused: the cap is the lane's
+  refusedWith(
+    m(home, "submit", "--kind", "long", "--quick-anyway", "--deadline", "5m", "--", "sleep", "0.1"),
+    "a quick job's deadline is at most 2m00s"
+  )
+  cleanUp(home)
+
+@test("run-type --quick-anyway submits a quick job that insists, and a type's own deadline over the cap gives way")
+runTypeQuickAnyway()
+  val (home, project) = projectWithType(
+    "say",
+    "{\"deadline\": \"10m\", \"steps\": [{\"name\": \"say\", \"run\": [\"true\"]}]}"
+  )
+  val r = m(home, "run-type", "--submit", "--quick-anyway", "--dir", project, "say")
+  assert(r.code == 0, r.out)
+  val id = idIn(r.out)
+  assertEq(m(home, "wait", id.toString()).code, 0)
+  val spec = specOf(home, id)
+  assertEq((spec("quick").asBool, spec("quick_anyway").asBool), (Some(true), Some(true)))
+  assertEq(spec("deadline_ms"), json.Json.Null)
+  assert(!spec.has("deadline_of_type"), spec.render)
   cleanUp(home)

@@ -188,6 +188,51 @@ laneChangesReported()
   for lane in marshal.LaneNames
     assertEq(marshal.changesOf(inLane(lane), inLane(lane), 60000, 60000), [])
 
+@test(
+  "into the quick lane a job type's own deadline over the cap gives way and one within it is kept; a given or amended one is not its type's"
+)
+laneTypeDeadline()
+  val typed = JobSpec("test", 8, 0, false, "/w", Some(600000), ["make"], [], deadlineOfType = true)
+  assertEq(marshal.givenDeadline(typed), None)
+  assertEq(marshal.ownDeadlineFrom(typed), "type")
+  assertEq(marshal.quickEntryRefusal(3, marshal.givenDeadline(typed)), None)
+  val q = marshal.amendedSpec(typed, Amendment(lane = Some("quick")), None)
+  assertEq((q.quick, q.deadlineMs, q.deadlineOfType), (true, None, false))
+  assertEq(marshal.quickRefusal(q), None)
+  assertEq(marshal.quickDeadlineMs(q), marshal.QuickCapMs)
+  // into another lane, and amended in the lane it has, it keeps its type's deadline
+  for lane in ["dev", "landing", "exclusive"]
+    val t = marshal.amendedSpec(typed, Amendment(lane = Some(lane)), None)
+    assertEq((t.deadlineMs, t.deadlineOfType), (Some(long(600000)), true))
+  assertEq(marshal.amendedSpec(typed, Amendment(label = Some("y")), None).deadlineOfType, true)
+  // a type's deadline at the cap, or under it, is kept in the quick lane, and is still its type's
+  for ms in [marshal.QuickCapMs, long(60000)]
+    val short = JobSpec("test", 8, 0, false, "/w", Some(ms), ["make"], [], deadlineOfType = true)
+    val sq = marshal.amendedSpec(short, Amendment(lane = Some("quick")), None)
+    assertEq((sq.deadlineMs, sq.deadlineOfType), (Some(ms), true))
+    assertEq(marshal.quickDeadlineMs(sq), ms)
+  // a deadline amended is no longer its type's, with the move or before it
+  val both = marshal.amendedSpec(typed, Amendment(lane = Some("quick"), deadlineMs = Some(90000)), Some(90000))
+  assertEq((both.deadlineMs, both.deadlineOfType), (Some(long(90000)), false))
+  val amended = marshal.amendedSpec(typed, Amendment(deadlineMs = Some(900000)), Some(900000))
+  assertEq((amended.deadlineMs, amended.deadlineOfType), (Some(long(900000)), false))
+  assert(marshal.quickEntryRefusal(3, marshal.givenDeadline(amended)).isDefined)
+  // a deadline its submitter gave is given, and refuses the move as before
+  val given = JobSpec("test", 8, 0, false, "/w", Some(600000), ["make"], [])
+  assertEq(marshal.givenDeadline(given), Some(long(600000)))
+  assertEq(marshal.ownDeadlineFrom(given), "given")
+  assert(marshal.quickEntryRefusal(3, marshal.givenDeadline(given)).isDefined)
+  assertEq(marshal.sourceWord("type"), "type")
+
+@test("--quick-anyway stays with a job while it is quick, and goes when it leaves the lane")
+laneQuickAnyway()
+  val q = marshal.amendedSpec(laneBase, Amendment(lane = Some("quick"), quickAnyway = true), None)
+  assertEq((q.quick, q.quickAnyway), (true, true))
+  assertEq(marshal.amendedSpec(q, Amendment(label = Some("z")), None).quickAnyway, true)
+  for lane in ["dev", "landing", "exclusive"]
+    assertEq(marshal.amendedSpec(q, Amendment(lane = Some(lane)), None).quickAnyway, false)
+  assertEq(inLane("quick").quickAnyway, false)
+
 @test("amend --help and the usage name the lanes")
 laneHelp()
   val help = cli.commandHelp("amend").get

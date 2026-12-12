@@ -50,14 +50,25 @@ runningLaneRefusal(id: long, runs: bool, lane: string) -> Option[string] =
     s"job $id is running in the $lane lane: its slot, units charge and niceness were fixed when it started, so its lane is not amended while it runs (paused or not); kill it and submit it again to move it"
   )
 
-// Why job `id`, whose deadline is `given` as its submitter gave it, cannot enter the quick lane, or
-// None where it can: a given deadline over the cap must be made shorter in the same amend.
+// Why job `id`, whose deadline is `given` as its submitter gave it or an earlier amend set it (None
+// for a learned one, the lane's, or its job type's own: `givenDeadline`), cannot enter the quick lane,
+// or None where it can: a given deadline over the cap must be made shorter in the same amend.
 quickEntryRefusal(id: long, given: Option[long]) -> Option[string]
   for d in given.toList
     if d > QuickCapMs then return Some(
       s"job $id was given a deadline of ${formatMillis(d)}, over the quick lane's ${formatMillis(QuickCapMs)} cap: give `--deadline ${formatMillis(QuickCapMs)}` or less with `--quick`"
     )
   None
+
+// The deadline of `s` that its submitter gave or an amend set: not one its job type's file wrote.
+givenDeadline(s: JobSpec) -> Option[long] = if s.deadlineOfType then None else s.deadlineMs
+
+// The `deadlineFrom` of a job whose deadline is its job type's own, and of one its submitter gave.
+val TypeFrom: string = "type"
+val GivenFrom: string = "given"
+
+// The `deadlineFrom` of a job of `s` that has a deadline of its own (`s.deadlineMs`).
+ownDeadlineFrom(s: JobSpec) -> string = if s.deadlineOfType then TypeFrom else GivenFrom
 
 // The `deadlineFrom` of a job whose deadline was amended. Its run teaches no deadline: neither the
 // durations deadlines are learned from nor an overrun (`teachesDeadline`).
@@ -87,17 +98,23 @@ pastDeadline(id: long, deadlineMs: long, ranMs: long) -> Option[string] =
 // lane's flags. A job leaving the exclusive lane loses its quiet load, a condition of that lane
 // alone, and the units it weighed there (the whole budget): it weighs `--units` given with the move,
 // or what a job that gave none weighs, since `submit` kept no units it gave beside `--exclusive`. A
-// job leaving the development lane leaves the low band, which only that lane has.
+// job leaving the development lane leaves the low band, which only that lane has. A deadline that is
+// its job type's own gives way to the quick lane's cap: entering the lane with one over the cap, the
+// job has none of its own, as `run-type --quick` submits it; an amended deadline is no longer its
+// type's. `--quick-anyway` stays with the job while it is quick.
 amendedSpec(s: JobSpec, a: Amendment, deadline: Option[long]) -> JobSpec
   val lane = a.lane.getOrElse(laneOf(s))
   val leavesExclusive = s.exclusive && lane != ExclusiveLane
+  val typeGivesWay = lane == QuickLaneName && deadline.isEmpty && s.deadlineOfType && s.deadlineMs.exists(
+    d -> d > QuickCapMs
+  )
   JobSpec(
     s.kind,
     a.units.getOrElse(s.units),
     a.memory.getOrElse(s.memory),
     lane == LandingLaneName,
     s.dir,
-    if deadline.isDefined then deadline else s.deadlineMs,
+    if deadline.isDefined then deadline elif typeGivesWay then None else s.deadlineMs,
     s.cmd,
     s.env,
     s.urgent,
@@ -117,7 +134,9 @@ amendedSpec(s: JobSpec, a: Amendment, deadline: Option[long]) -> JobSpec
     s.unitsExact,
     if a.units.isDefined || leavesExclusive then 0 else s.unitsAsked,
     s.low && lane == DevLane,
-    s.memExact
+    s.memExact,
+    s.deadlineOfType && deadline.isEmpty && !typeGivesWay,
+    lane == QuickLaneName && (s.quickAnyway || a.quickAnyway)
   )
 
 // The job among `deps` through which a wait for them would come back to job `id`, or None: `waits`

@@ -23,6 +23,45 @@ quickRefusal(spec: JobSpec) -> Option[string]
     )
   None
 
+// The option that puts a job in the quick lane whatever marshal has learned of it.
+val QuickAnyway: string = "--quick-anyway"
+
+// What marshal has learned that says a command will not finish in the quick lane, or None where it
+// has learned no such thing (a command it knows nothing of is one). `chain` is the clean runs' times,
+// oldest first, under each key of the command's own (`cmd+dir`, `cmd`, `norm+project`: the keys of
+// `overrunKeys`, most particular first; its kind's runs in its project cover other work, and refuse
+// nothing), and `overrunMs` how long a run of it ran before its deadline stopped it since it last
+// finished cleanly (0 for none). It will not finish there when
+//
+// - a deadline stopped a run of it after the cap or longer and it has not finished cleanly since
+//   (so a quick run stopped at the cap is one, and a quick run stopped at a shorter `--deadline` is
+//   not); or
+// - the most particular key with at least `learning.minRuns` clean runs among its last
+//   `learning.window` has a median over the cap: most of its runs would be stopped.
+//
+// A key with enough runs whose median is within the cap ends the search: the command fits.
+quickUnfit(learning: Learning, chain: Vector[Vector[long]], overrunMs: long) -> Option[string]
+  if overrunMs >= QuickCapMs then return Some(
+    s"a run of it was stopped by its deadline after ${formatMillis(overrunMs)} and it has not finished since"
+  )
+  for all in chain
+    val runs = all.takeRight(learning.window)
+    if runs.length < learning.minRuns || runs.isEmpty then continue
+    val typical = median(runs)
+    return if typical > QuickCapMs then Some(
+      s"its last ${runs.length} clean runs took ${formatMillis(typical)} at the median"
+    ) else None
+  None
+
+// The refusal of `--quick` on submit, run, run-type and rerun for a command that will not finish in
+// the lane, `why` being `quickUnfit`'s.
+quickUnfitRefusal(why: string) -> string =
+  s"--quick refused: $why, and the quick lane stops a job at ${formatMillis(QuickCapMs)}: drop --quick, or give $QuickAnyway to put it there all the same"
+
+// The refusal of a move of job `id` into the quick lane (`amend`) for the same reason.
+quickUnfitMove(id: long, why: string) -> string =
+  s"job $id is not moved into the quick lane: $why, and the quick lane stops a job at ${formatMillis(QuickCapMs)}: `marshal amend $id $QuickAnyway` moves it all the same"
+
 // The deadline of a quick job: the one it gave (at most the cap), else the cap.
 quickDeadlineMs(spec: JobSpec) -> long = spec.deadlineMs.getOrElse(QuickCapMs)
 
