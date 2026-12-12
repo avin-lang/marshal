@@ -1,0 +1,315 @@
+module tests
+
+// Learning v7 (learn/learn.avin): the owner + kind key and the exact-command key with the
+// repository's identity, one subcategory level started from its parent's high end, the window,
+// margin and default of the reservation, lower bounds from runs stopped early, the spread flag, the
+// durations deadlines read, the per-key summaries, and `memory.v7.json` rebuilt from a 0.5 event log
+// with the old file renamed aside.
+import avin.fs
+import avin.process.Command
+import dev.avinlang.marshal.learn
+
+private val lvM: long = 1024 * 1024
+private val lvG: long = 1024 * lvM
+
+// A 64G budget and the 8G default.
+private val lvS: learn.Settings = learn.Settings(8 * lvG, 64 * lvG)
+
+// A run that exited `code` after a minute at `peakG` gigabytes.
+private lvExit(
+    peakG: long,
+    code: long = 0,
+    ranMs: long = 60000
+) -> learn.Ending = learn.Ending(learn.Exited, code, ranMs, peakG * lvG, 150)
+
+// `learned` with each of `peaksG` recorded under `key` as a successful minute-long run.
+private lvRuns(learned: learn.Learned, key: string, peaksG: Vector[long]) -> learn.Learned
+  var out = learned
+  for p in peaksG do out = learn.recorded(out, key, lvExit(p), lvS)
+  out
+
+private lvResv(learned: learn.Learned, key: string) -> long = learn.reservation(learned, key, lvS).bytes
+
+private val lvEmpty: learn.Learned = Map()
+
+@test(
+  "learning v7: a never-seen key reserves default_mem while a neighbour is known; a new kind gets nothing from its owner's others"
+)
+lvNeverSeen() -> unit
+  val l = lvRuns(lvEmpty, "sysl/compiler-gate", [20, 21, 20])
+  assertEq(learn.reservation(l, "sysl/ip3-group", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
+  assertEq(learn.reservation(l, "fettle/compiler-gate", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
+  val cmd = learn.commandKey(["sysl", "test", "."], "/r/.git:compiler")
+  val c = lvRuns(l, cmd, [2, 2, 2])
+  assertEq(lvResv(c, learn.commandKey(["sysl", "test", "a"], "/r/.git:compiler")), 8 * lvG)
+  assertEq(lvResv(c, learn.commandKey(["sysl", "test", "."], "/r/.git:library")), 8 * lvG)
+  // the default is capped at the budget too
+  assertEq(learn.reservation(lvEmpty, "o/k", learn.Settings(8 * lvG, 4 * lvG)).bytes, 4 * lvG)
+
+@test("learning v7: the margin is 1.5x and 1G for one or two peaks, 1.25x and 512M from three, rounded to 256M, capped")
+lvMargin() -> unit
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [4]), "o/k"), 6 * lvG)
+  // 1G above beats 1.5x for a small peak
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [1]), "o/k"), 2 * lvG)
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [4, 2]), "o/k"), 6 * lvG)
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [4, 2, 3]), "o/k"), 5 * lvG)
+  // 512M above beats 1.25x for a small peak
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [1, 1, 1]), "o/k"), 1536 * lvM)
+  // 100M x 1.5 = 150M, +1G = 1124M, rounded up to 1280M
+  val small = learn.recorded(lvEmpty, "o/k", learn.Ending(learn.Exited, 0, 60000, 100 * lvM), lvS)
+  assertEq(lvResv(small, "o/k"), 1280 * lvM)
+  assertEq(learn.reservation(lvRuns(lvEmpty, "o/k", [60, 60, 60]), "o/k", lvS).bytes, 64 * lvG)
+
+@test("learning v7: a run counts when it exits after 10s at any status; a short or signalled run teaches nothing")
+lvCounts() -> unit
+  val failed = learn.recorded(lvEmpty, "o/k", lvExit(4, 1), lvS)
+  assertEq(failed("o/k").peaks, [4 * lvG])
+  assertEq(failed("o/k").runs, long(1))
+  // a failed run teaches no duration
+  assertEq(failed("o/k").durations, Vector[long]())
+  val ok = learn.recorded(lvEmpty, "o/k", lvExit(4, 0, 10000), lvS)
+  assertEq(ok("o/k").durations, [long(10000)])
+  assertEq(ok("o/k").cores, [long(150)])
+  val short = learn.recorded(lvEmpty, "o/k", lvExit(4, 0, 9999), lvS)
+  assertEq(short.get("o/k").getOrElse(learn.NoRecord), learn.NoRecord)
+  val signalled = learn.recorded(lvEmpty, "o/k", learn.Ending(learn.Signalled, 0, 60000, 30 * lvG), lvS)
+  assertEq(signalled.get("o/k").getOrElse(learn.NoRecord), learn.NoRecord)
+
+@test("learning v7: an overrun raises the next reservation, a stopped run's peak counting only above the reservation")
+lvOverrun() -> unit
+  val l = lvRuns(lvEmpty, "o/k", [4, 4, 4])
+  assertEq(lvResv(l, "o/k"), 5 * lvG)
+  // a counted run over the reservation raises it to at least its peak x 1.25
+  val over = learn.recorded(l, "o/k", lvExit(8), lvS)
+  assertEq(lvResv(over, "o/k"), 10 * lvG)
+  // killed, preempted, evicted, oom and timed-out runs: a lower bound only above the reservation
+  for how in [learn.Killed, learn.Preempted, learn.Evicted, learn.OutOfMemory, learn.TimedOut, learn.QuietOut]
+    val below = learn.recorded(l, "o/k", learn.Ending(how, 0, 5000, 5 * lvG), lvS)
+    assertEq(below("o/k").peaks, [4 * lvG, 4 * lvG, 4 * lvG])
+    val above = learn.recorded(l, "o/k", learn.Ending(how, 0, 5000, 6 * lvG), lvS)
+    assertEq(above("o/k").peaks, [4 * lvG, 4 * lvG, 4 * lvG, 6 * lvG])
+    assertEq(lvResv(above, "o/k"), 7680 * lvM)
+    // a stopped run is not a counted run
+    assertEq(above("o/k").runs, long(3))
+  // on a key with nothing learned, the lower bound is against the default
+  assertEq(
+    learn.recorded(
+      lvEmpty,
+      "o/n",
+      learn.Ending(learn.Killed, 0, 1000, 7 * lvG),
+      lvS
+    ).get("o/n").getOrElse(learn.NoRecord).peaks,
+    Vector[long]()
+  )
+  assertEq(learn.recorded(lvEmpty, "o/n", learn.Ending(learn.Killed, 0, 1000, 9 * lvG), lvS)("o/n").peaks, [9 * lvG])
+
+@test("learning v7: a spike decays after 10 runs, and a real drop takes effect after 10 runs")
+lvSpike() -> unit
+  var l = lvRuns(lvEmpty, "o/k", [2, 2, 2, 20])
+  assertEq(lvResv(l, "o/k"), 25 * lvG)
+  for _ in 0 ..< 9
+    l = lvRuns(l, "o/k", [2])
+    assertEq(lvResv(l, "o/k"), 25 * lvG)
+  l = lvRuns(l, "o/k", [2])
+  assertEq(lvResv(l, "o/k"), 2560 * lvM)
+  // at most 20 entries are kept
+  l = lvRuns(l, "o/k", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+  assertEq(l("o/k").peaks.length, 20)
+  assertEq(l("o/k").runs, long(35))
+
+@test("learning v7: two worktrees share a command key; the same kind from two owners is two keys")
+lvKeys() -> unit
+  assertEq(learn.learnKey("sysl", "compiler-gate", ["x"], "/p"), Ok("sysl/compiler-gate"))
+  assertEq(learn.learnKey("sysl", "", ["sysl", "test", "."], "/p"), Ok("sysl\u0000test\u0000.\n/p"))
+  val a = lvRuns(lvEmpty, "sysl/compiler-gate", [20])
+  assertEq(lvResv(a, "fettle/compiler-gate"), 8 * lvG)
+  assertEq(learn.placeIn("/r/.git", "compiler/"), "/r/.git:compiler")
+  assertEq(learn.placeIn("/r/.git", ""), "/r/.git:")
+  // a real repository with a worktree beside it
+  val root = fs.canonicalize(fs.createTempDir("marshal-learn-").ok.get).ok.get
+  val repo = root + "/repo"
+  fs.createDirAll(repo + "/compiler").ok.get
+  fs.writeText(repo + "/compiler/f", "x").ok.get
+  assert(Command("git", "-C", repo, "init", "-q").run().isOk)
+  assert(Command("git", "-C", repo, "add", ".").run().isOk)
+  assert(
+    Command("git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x").run().isOk
+  )
+  assert(Command("git", "-C", repo, "worktree", "add", "-q", root + "/repo-fix-x").run().isOk)
+  val main = learn.placeHere(repo + "/compiler")
+  assertEq(main, repo + "/.git:compiler")
+  assertEq(learn.placeHere(root + "/repo-fix-x/compiler"), main)
+  assertEq(learn.placeHere(repo), repo + "/.git:")
+  assertEq(
+    learn.commandKey(["sysl", "test"], learn.placeHere(root + "/repo-fix-x/compiler")),
+    learn.commandKey(["sysl", "test"], main)
+  )
+  // outside a repository: the canonical directory
+  fs.createDirAll(root + "/plain/d").ok.get
+  assertEq(learn.placeHere(root + "/plain/d/../d"), root + "/plain/d")
+  val _ = fs.removeDirAll(root)
+
+@test("learning v7: a kind spread past 3x its median over at least 5 runs is flagged")
+lvSpread() -> unit
+  assertEq(learn.spread([1 * lvG, 1 * lvG, 2 * lvG, 2 * lvG, 7 * lvG]), Some(learn.Spread(1 * lvG, 7 * lvG)))
+  // exactly 3x the median is not past it
+  assertEq(learn.spread([1 * lvG, 1 * lvG, 2 * lvG, 2 * lvG, 6 * lvG]), None)
+  // four runs are too few
+  assertEq(learn.spread([1 * lvG, 1 * lvG, 1 * lvG, 21 * lvG]), None)
+  // an even count's median is the mean of the middle two: 2.5G, so 7.5G is not past it and 8G is
+  assertEq(learn.spread([1 * lvG, 2 * lvG, 2 * lvG, 3 * lvG, 3 * lvG, 7 * lvG + 512 * lvM]), None)
+  assertEq(learn.spread([1 * lvG, 2 * lvG, 2 * lvG, 3 * lvG, 3 * lvG, 8 * lvG]), Some(learn.Spread(1 * lvG, 8 * lvG)))
+  // only the last 10 peaks: a spike 10 runs back is gone
+  assertEq(
+    learn.spread([21 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG]),
+    None
+  )
+  val l = lvRuns(lvEmpty, "sysl/gate", [1, 1, 2, 2, 21])
+  assertEq(learn.summary(l, "sysl/gate", lvS).spread, Some(learn.Spread(1 * lvG, 21 * lvG)))
+
+@test("learning v7: a new subcategory starts from its parent's highest peak, then uses its own, never a sibling's")
+lvSubcategory() -> unit
+  // the parent's high end, taught by its subcategories' runs and its own
+  var l = lvRuns(lvEmpty, "sysl/gate/full", [20, 20, 20])
+  l = lvRuns(l, "sysl/gate", [4])
+  assertEq(l("sysl/gate").peaks, [20 * lvG, 20 * lvG, 20 * lvG, 4 * lvG])
+  assertEq(l("sysl/gate").runs, long(4))
+  assertEq(learn.reservation(l, "sysl/gate", lvS), learn.Reservation(25 * lvG, learn.FromOwn))
+  // a new subcategory: the parent's highest recent peak with the parent's margin, not the default
+  // and not an average
+  assertEq(learn.reservation(l, "sysl/gate/one-file", lvS), learn.Reservation(25 * lvG, learn.FromParent))
+  // after its first counted run it uses its own record; the sibling `full` never enters it
+  l = lvRuns(l, "sysl/gate/one-file", [1])
+  assertEq(learn.reservation(l, "sysl/gate/one-file", lvS), learn.Reservation(2 * lvG, learn.FromOwn))
+  assertEq(lvResv(l, "sysl/gate/full"), 25 * lvG)
+  // no parent record either: the default
+  assertEq(learn.reservation(l, "fettle/gate/one-file", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
+  // a sibling's record alone is no parent record: a parent always holds its subcategories' runs,
+  // so a record made only under a sibling key is never read
+  val sib: learn.Learned = Map[string, learn.KeyRecord]().updated("o/k/a", learn.KeyRecord([30 * lvG], [], [], 1))
+  assertEq(learn.reservation(sib, "o/k/b", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
+  // a second `/` is refused, and so is an empty part or an owner with a `/`
+  assert(learn.kindKey("sysl", "gate/one-file/x").isErr)
+  assert(learn.learnKey("sysl", "gate/one-file/x", [], "").isErr)
+  assert(learn.kindKey("sysl", "gate/").isErr)
+  assert(learn.kindKey("sysl", "/gate").isErr)
+  assert(learn.kindKey("sy/sl", "gate").isErr)
+  assertEq(learn.kindKey("sysl", "gate/one-file"), Ok("sysl/gate/one-file"))
+  assertEq(learn.parentKey("sysl/gate/one-file"), Some("sysl/gate"))
+  assertEq(learn.parentKey("sysl/gate"), None)
+  assertEq(learn.parentKey(learn.commandKey(["a/b/c"], "/x/y")), None)
+
+@test(
+  "learning v7: durations for ETA and deadlines: the last 10 successes, a new subcategory its parent's longest, a timeout's deadline"
+)
+lvDurations() -> unit
+  var l = lvEmpty
+  for ms in [60000, 120000, 90000] do l = learn.recorded(l, "o/k/a", lvExit(1, 0, long(ms)), lvS)
+  assertEq(learn.durations(l, "o/k/a"), learn.Durations([60000, 120000, 90000], 0, false))
+  assertEq(learn.durations(l, "o/k"), learn.Durations([60000, 120000, 90000], 0, false))
+  assertEq(learn.durations(l, "o/k/b"), learn.Durations([120000], 0, true))
+  assertEq(learn.durations(l, "o/j"), learn.Durations([], 0, false))
+  // a timeout records the deadline it hit, the longest since the last success, which clears it
+  l = learn.recorded(l, "o/k/a", learn.Ending(learn.TimedOut, 0, 360500, 0, -1, 360000), lvS)
+  assertEq(learn.durations(l, "o/k/a").overrunMs, long(360000))
+  l = learn.recorded(l, "o/k/a", learn.Ending(learn.TimedOut, 0, 300000, 0, -1, 0), lvS)
+  assertEq(learn.durations(l, "o/k/a").overrunMs, long(360000))
+  l = learn.recorded(l, "o/k/a", lvExit(1, 1), lvS)
+  assertEq(learn.durations(l, "o/k/a").overrunMs, long(360000))
+  l = learn.recorded(l, "o/k/a", lvExit(1, 0), lvS)
+  assertEq(learn.durations(l, "o/k/a").overrunMs, long(0))
+  var w = lvEmpty
+  for ms in 1 ..< 13 do w = learn.recorded(w, "o/w", lvExit(1, 0, long(ms) * 10000), lvS)
+  assertEq(learn.durations(w, "o/w").durations.length, 10)
+  assertEq(learn.durations(w, "o/w").durations(0), long(30000))
+
+@test("learning v7: an owner's kinds summarised with reservation, typical duration, runs, spread and subcategories")
+lvSummaries() -> unit
+  var l = lvRuns(lvEmpty, "sysl/gate/full", [20, 20, 20])
+  l = lvRuns(l, "sysl/gate/one-file", [1])
+  l = lvRuns(l, "sysl/train", [16])
+  l = lvRuns(l, "fettle/train", [2])
+  l = lvRuns(l, learn.commandKey(["make"], "/x"), [2])
+  val kinds = learn.kindsOf(l, "sysl", lvS)
+  assertEq(kinds.map(k -> k.key), ["sysl/gate", "sysl/train"])
+  assertEq(kinds(0), learn.KeySummary("sysl/gate", 25 * lvG, 60000, 4, None, ["sysl/gate/full", "sysl/gate/one-file"]))
+  assertEq(kinds(1), learn.KeySummary("sysl/train", 24 * lvG, 60000, 1, None, []))
+  assertEq(learn.kindsOf(l, "nobody", lvS), Vector[learn.KeySummary]())
+
+@test("learning v7: the file round-trips, NUL and line feed in a command key included, and refuses another version")
+lvFile() -> unit
+  var l = lvRuns(lvEmpty, "sysl/gate", [3])
+  l = lvRuns(l, learn.commandKey(["sh", "-c", "a b"], "/r/.git:"), [2])
+  l = learn.recorded(l, "sysl/gate", learn.Ending(learn.TimedOut, 0, 1000, 0, -1, 900), lvS)
+  val text = learn.encodeLearned(l)
+  assertEq(learn.decodeLearned(text).learned, Ok(l))
+  assertEq(learn.decodeLearned(text).version, long(7))
+  val v6 = learn.decodeLearned("{\"version\":6,\"peaks\":{},\"cores\":{},\"durations\":{}}")
+  assert(v6.learned.isErr)
+  assertEq(v6.version, long(6))
+  assert(learn.decodeLearned("not json").learned.isErr)
+  assert(
+    learn.decodeLearned(
+      "{\"version\":7,\"keys\":{\"k\":{\"peaks\":[0],\"cores\":[],\"durations\":[],\"runs\":1,\"overrun_ms\":0}}}"
+    ).learned.isErr
+  )
+  assert(
+    learn.decodeLearned("{\"version\":7,\"keys\":{\"k\":{\"peaks\":[1],\"cores\":[],\"durations\":[]}}}").learned.isErr
+  )
+
+// A 0.5 event log: ending events as 0.5 writes them, with their coarse kinds, a submit, a retry's
+// attempt, an external job, a cancelled one, a killed one and an unreadable line.
+private lvLog05(dirA: string, dirB: string) -> Vector[string] = [
+  s"{\"ts\":1,\"event\":\"submitted\",\"id\":1,\"kind\":\"test\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"test\",\".\"],\"peak_rss\":0}",
+  s"{\"ts\":2,\"event\":\"finished\",\"id\":1,\"kind\":\"test\",\"owner\":\"sysl\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"test\",\".\"],\"outcome\":{\"how\":\"exit\",\"code\":0},\"killed\":false,\"exit\":0,\"run_ms\":600000,\"peak_rss\":4294967296,\"peak_cores\":3.5,\"deadline_ms\":2700000}",
+  s"{\"ts\":3,\"event\":\"finished\",\"id\":2,\"kind\":\"test\",\"owner\":\"sysl\",\"dir\":\"$dirB\",\"cmd\":[\"sysl\",\"test\",\".\"],\"outcome\":{\"how\":\"exit\",\"code\":1},\"killed\":false,\"exit\":1,\"run_ms\":300000,\"peak_rss\":6442450944,\"retrying\":true}",
+  s"{\"ts\":4,\"event\":\"finished\",\"id\":3,\"kind\":\"build\",\"owner\":\"sysl\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"build\"],\"outcome\":{\"how\":\"exit\",\"code\":0},\"killed\":false,\"exit\":0,\"run_ms\":120000,\"peak_rss\":2147483648,\"external\":true}",
+  s"{\"ts\":5,\"event\":\"cancelled\",\"id\":4,\"kind\":\"build\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"build\"],\"run_ms\":0,\"exit\":1}",
+  s"{\"ts\":6,\"event\":\"killed\",\"id\":5,\"kind\":\"build\",\"dir\":\"$dirA\",\"cmd\":[\"make\"],\"killed\":true,\"run_ms\":5000,\"peak_rss\":10737418240,\"exit\":143}",
+  "not an event",
+  s"{\"ts\":7,\"event\":\"timeout\",\"id\":6,\"kind\":\"test\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"test\",\".\"],\"killed\":true,\"run_ms\":2700100,\"deadline_ms\":2700000,\"peak_rss\":1073741824,\"exit\":143}"
+]
+
+@test("learning v7: the rebuild from a 0.5 event log learns under command keys only, never the old kinds")
+lvRebuild05() -> unit
+  // two worktrees of one repository share the place
+  val placeOf = (d: string) -> if d.startsWith("/w/sysl") then "/w/sysl/.git:" + d.drop(
+    d.indexOf("/compiler") + 1
+  ) else d
+  val l = learn.rebuilt(lvLog05("/w/sysl/compiler", "/w/sysl-fix-x/compiler"), placeOf, lvS)
+  val key = learn.commandKey(["sysl", "test", "."], "/w/sysl/.git:compiler")
+  assertEq(l.keys.toVector.sorted, [learn.commandKey(["make"], "/w/sysl/.git:compiler"), key].sorted)
+  assertEq(l(key), learn.KeyRecord([4 * lvG, 6 * lvG], [350], [600000], 2, 2700000))
+  // the killed run's 10G is above the 8G default, so it is a lower bound
+  assertEq(l(learn.commandKey(["make"], "/w/sysl/.git:compiler")), learn.KeyRecord([10 * lvG], [], [], 0, 0))
+  assertEq(l.get("sysl/test"), None)
+  assertEq(l.get("sysl/build"), None)
+  // an event written with a learn key is learned under it and its parent
+  val v7 = "{\"ts\":8,\"event\":\"finished\",\"id\":7,\"kind\":\"gate/full\",\"owner\":\"sysl\",\"learn_key\":\"sysl/gate/full\",\"dir\":\"/w\",\"cmd\":[\"x\"],\"outcome\":{\"how\":\"exit\",\"code\":0},\"exit\":0,\"run_ms\":60000,\"peak_rss\":1073741824}"
+  val m = learn.rebuilt([v7], placeOf, lvS)
+  assertEq(m.keys.toVector.sorted, ["sysl/gate", "sysl/gate/full"])
+  assertEq(m("sysl/gate").runs, long(1))
+
+@test("learning v7: opening renames a version 6 file aside, rebuilds from the event log and saves version 7")
+lvOpen() -> unit
+  val home = fs.createTempDir("marshal-learn-open-").ok.get
+  val file = home + "/memory.json"
+  val events = home + "/events.jsonl"
+  val v6 = "{\"version\":6,\"peaks\":{\"test\\nsysl test .\":[1]},\"cores\":{},\"durations\":{}}\n"
+  fs.writeText(file, v6).ok.get
+  fs.writeText(events, lvLog05("/a", "/a").mkString("\n") + "\n").ok.get
+  val l = learn.openLearned(file, events, d -> d, lvS)
+  assertEq(fs.readText(file + ".v6").ok.get, v6)
+  assertEq(learn.loadLearned(file).learned, Ok(l))
+  assertEq(l(learn.commandKey(["sysl", "test", "."], "/a")).runs, long(2))
+  // a version 7 file is used as it is, the event log not read
+  fs.writeText(events, "").ok.get
+  assertEq(learn.openLearned(file, events, d -> d, lvS), l)
+  // one that names no version is set aside as `.old`; no event log at all rebuilds to nothing
+  fs.writeText(file, "garbage").ok.get
+  fs.remove(events).ok.get
+  assertEq(learn.openLearned(file, events, d -> d, lvS), lvEmpty)
+  assertEq(fs.readText(file + ".old").ok.get, "garbage")
+  assertEq(learn.loadLearned(file).learned, Ok(lvEmpty))
+  assertEq(learn.LearnedFileName, "memory.v7.json")
+  val _ = fs.removeDirAll(home)

@@ -1,0 +1,471 @@
+module dev.avinlang.marshal.learn
+
+// What marshal learns of earlier runs, and what it gives the rest of marshal: a job's reservation,
+// the durations its ETA and deadline are made from, and a summary of each key for `marshal kinds`.
+//
+// A run is learned under one key (`learnKey`):
+//
+// - `owner + "/" + kind` when the job names a kind. A kind may have one subcategory level
+//   (`gate/one-file`); a second `/` is refused (`kindRefusal`). A subcategory learns under its own
+//   key, and each of its runs is also recorded under its parent's (`sysl/gate`), so the parent's
+//   high end bounds every one of its subcategories.
+// - Otherwise `signature + "\n" + place` (`commandKey`): the argv exactly, joined with NUL, and where
+//   it ran: inside a git repository the repository's identity (its common git directory) and the
+//   path within the worktree, outside one the canonical directory (`placeHere`). Two worktrees of
+//   one repository share the key.
+//
+// No key ever learns from another: a key never seen reserves `defaultMem`, whatever its owner's
+// other kinds or its neighbours have learned. The one exception is a subcategory with no record of
+// its own, which starts from its parent's highest recent peak and longest recent duration, never an
+// average and never a sibling's.
+//
+// What a key keeps (`KeyRecord`), at most `Kept` entries of each, oldest first:
+//
+// - peaks: each counted run's measured peak, and the peak of a run that was killed, preempted,
+//   evicted, ended `oom` or timed out where it is above the key's reservation at the time (a lower
+//   bound on what the work needs);
+// - cores: each counted run's peak cores, in hundredths of a core, for display only;
+// - durations: each counted run's wall time where it exited 0;
+// - runs: how many counted runs it has had;
+// - overrunMs: the deadline the latest timeout hit since the last success, 0 for none.
+//
+// A run counts when it ended by exiting, at any status, after at least `CountedMs`.
+//
+// The record is kept in a file of version 7 (`encodeLearned`). A file of another version is renamed
+// aside to `<file>.v<version>` and the record is rebuilt from the event log (`openLearned`). An
+// ending event written with a `learn_key` is learned under that key; one without it (written by
+// 0.5) is learned under its command key only, from its `cmd` and `dir`, since 0.5's kinds (`test`,
+// `build`) are too coarse to learn from.
+import avin.collections.mutable.{Map as MutableMap}
+import avin.fs
+import avin.io.IoError
+import avin.process
+import avin.process.Command
+import avin.threads.Atomic
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal.{centiOf, coresJson, writeAtomicVia}
+
+private val Mebi: long = 1024 * 1024
+private val Gibi: long = 1024 * Mebi
+
+// The entries of each kind a key keeps.
+val Kept: int = 20
+
+// The runs the reservation, the durations and the spread look back over.
+val Window: int = 10
+
+// How long a run that exits must have run to count.
+val CountedMs: long = 10000
+
+// The step reservations are rounded up to.
+val ReservationStep: long = 256 * Mebi
+
+// What learning is told of the machine: the reservation of a key with nothing learned, and the
+// memory budget no reservation goes beyond (0 for none).
+data Settings(defaultMem: long = 8 * Gibi, budget: long = 0)
+
+// What one key has learned. See the module's head.
+data KeyRecord(
+    peaks: Vector[long] = [],
+    cores: Vector[long] = [],
+    durations: Vector[long] = [],
+    runs: long = 0,
+    overrunMs: long = 0
+)
+
+val NoRecord: KeyRecord = KeyRecord()
+
+// Every key's record.
+type Learned = Map[string, KeyRecord]
+
+// --- keys ---
+
+// Why `kind` cannot name a kind, or None when it can: a kind and its one subcategory are each
+// non-empty, and a kind has at most one `/`.
+kindRefusal(kind: string) -> Option[string]
+  val parts = partsOf(kind)
+  if parts.length > 2 then return Some(
+    s"kind `$kind` has more than one `/`: a kind may have one subcategory level, such as `gate/one-file`"
+  )
+  if parts.exists(p -> p.isEmpty) then return Some(s"kind `$kind` has an empty name before or after its `/`")
+  None
+
+// Why `owner` cannot scope a kind, or None when it can: an owner has no `/`.
+ownerRefusal(owner: string) -> Option[string] =
+  if owner.contains("/") then Some(s"owner `$owner` has a `/`: an owner is one name") else None
+
+// The key of `kind` under `owner`, or why there is none.
+kindKey(owner: string, kind: string) -> Result[string, string]
+  for why in ownerRefusal(owner).toList do return Err(why)
+  for why in kindRefusal(kind).toList do return Err(why)
+  Ok(owner + "/" + kind)
+
+// The key of a job without a kind: its argv exactly, joined with NUL, then a line feed and its place
+// (`placeHere`).
+commandKey(argv: Vector[string], place: string) -> string = argv.mkString("\u0000") + "\n" + place
+
+// The key a job learns under: its kind's under its owner when it names a kind, otherwise its
+// command's at its place. Err for a kind or an owner that cannot make a key.
+learnKey(owner: string, kind: string, argv: Vector[string], place: string) -> Result[string, string] =
+  if kind.isEmpty then Ok(commandKey(argv, place)) else kindKey(owner, kind)
+
+// Whether `key` is a command's rather than a kind's.
+isCommandKey(key: string) -> bool = key.contains("\n")
+
+// The parent of a subcategory's key (`sysl/gate` of `sysl/gate/one-file`), None for any other key.
+parentKey(key: string) -> Option[string]
+  if isCommandKey(key) then return None
+  val parts = partsOf(key)
+  if parts.length != 3 then None else Some(parts(0) + "/" + parts(1))
+
+// The owner of a kind's key, None for a command's.
+ownerOfKey(key: string) -> Option[string] = if isCommandKey(key) then None else Some(partsOf(key)(0))
+
+// `text` split at every `/`, an empty part kept wherever two `/` meet or one ends the text.
+private partsOf(text: string) -> Vector[string]
+  val out = Buffer[string]()
+  var rest = text
+  var at = rest.indexOf("/")
+  while at >= 0
+    out += rest.take(at)
+    rest = rest.drop(at + 1)
+    at = rest.indexOf("/")
+  out += rest
+  out.toVector
+
+// A place inside a git repository: its common git directory and the path within the worktree,
+// without a trailing `/` ("" at the worktree's top).
+placeIn(commonDir: string, prefix: string) -> string
+  var p = prefix
+  while p.endsWith("/") do p = p.dropRight(1)
+  commonDir + ":" + p
+
+// Where a job in `dir` runs, as its command key names it: inside a git repository its common git
+// directory and the path within the worktree (`placeIn`), so every worktree of the repository has
+// the same place; outside one the canonical directory.
+placeHere(dir: string) -> string
+  val asked = Command(
+    "git",
+    "-C",
+    dir,
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-common-dir",
+    "--show-prefix"
+  ).errorsToFile("/dev/null").output()
+  val lines = asked match
+    Ok(text) -> text.split("\n").toVector
+    Err(_) -> Vector[string]()
+  if lines.nonEmpty && lines(0).nonEmpty
+    return placeIn(canonical(lines(0)), if lines.length > 1 then lines(1) else "")
+  canonical(dir)
+
+private canonical(dir: string) -> string = fs.canonicalize(dir).getOrElse(dir)
+
+// --- what a run teaches ---
+
+// How a run ended.
+val Exited: string = "exit"
+val Signalled: string = "signal"
+val Killed: string = "killed"
+val Preempted: string = "preempted"
+val Evicted: string = "evicted"
+val TimedOut: string = "timeout"
+val QuietOut: string = "quiet"
+val OutOfMemory: string = "oom"
+
+// The endings that stopped a run before its work was done, whose peak is only a lower bound.
+val LowerBoundEndings: Set[string] = {"killed", "preempted", "evicted", "timeout", "quiet", "oom"}
+
+// One run's end, as learning reads it: how it ended (`Exited` and the rest), its exit status, how
+// long it ran, its measured peak in bytes (0 unmeasured), its peak cores in hundredths (-1
+// unmeasured) and the deadline it had (0 for none).
+data Ending(how: string, code: long, ranMs: long, peak: long, cores: long = -1, deadlineMs: long = 0)
+
+// Whether `end` counts: it exited, at any status, after at least `CountedMs`.
+counts(end: Ending) -> bool = end.how == Exited && end.ranMs >= CountedMs
+
+// `learned` with the run that ended as `end` recorded under `key`, and under its parent's key too
+// when `key` is a subcategory's.
+recorded(learned: Learned, key: string, end: Ending, s: Settings) -> Learned
+  var out = learned
+  for k in [key] ++ parentKey(key).toList.toVector
+    out = out.updated(k, taught(out, k, end, s))
+  out
+
+// What `key`'s record becomes with `end` added.
+private taught(learned: Learned, key: string, end: Ending, s: Settings) -> KeyRecord
+  val r = learned.get(key).getOrElse(NoRecord)
+  if counts(end)
+    val ok = end.code == 0
+    return KeyRecord(
+      if end.peak > 0 then kept(r.peaks :+ end.peak) else r.peaks,
+      if end.cores >= 0 then kept(r.cores :+ end.cores) else r.cores,
+      if ok then kept(r.durations :+ end.ranMs) else r.durations,
+      r.runs + 1,
+      if ok then 0 else r.overrunMs
+    )
+  if !LowerBoundEndings.contains(end.how) then return r
+  val above = end.peak > 0 && end.peak > reservation(learned, key, s).bytes
+  val hit = if end.deadlineMs > 0 then end.deadlineMs else end.ranMs
+  KeyRecord(
+    if above then kept(r.peaks :+ end.peak) else r.peaks,
+    r.cores,
+    r.durations,
+    r.runs,
+    if end.how == TimedOut && hit > r.overrunMs then hit else r.overrunMs
+  )
+
+private kept(xs: Vector[long]) -> Vector[long] = xs.takeRight(Kept)
+
+// --- what learning gives ---
+
+// Where a reservation came from.
+val FromOwn: string = "learned"
+val FromParent: string = "parent"
+val FromDefault: string = "default"
+
+// A key's reservation in bytes, and where it came from (`FromOwn`, `FromParent`, `FromDefault`).
+data Reservation(bytes: long, from: string)
+
+// What a job of `key` reserves: from the key's own recent peaks; for a subcategory with none, from
+// its parent's highest recent peak; otherwise `defaultMem`. Rounded up to `ReservationStep` and
+// capped at the budget. A given `--mem` replaces it, which is the caller's to apply.
+reservation(learned: Learned, key: string, s: Settings) -> Reservation
+  val own = recent(learned.get(key).getOrElse(NoRecord).peaks)
+  if own.nonEmpty then return Reservation(sized(fromPeaks(own), s), FromOwn)
+  for p in parentKey(key).toList
+    val theirs = recent(learned.get(p).getOrElse(NoRecord).peaks)
+    if theirs.nonEmpty then return Reservation(sized(fromPeaks(theirs), s), FromParent)
+  Reservation(sized(s.defaultMem, s), FromDefault)
+
+// The reservation `peaks` (not empty) teach: with one or two, their highest × 1.5 and at least 1G
+// more; with three or more, × 1.25 and at least 512M more.
+fromPeaks(peaks: Vector[long]) -> long
+  val top = peaks.max
+  if peaks.length <= 2 then longest(top * 3 / 2, top + Gibi) else longest(top * 5 / 4, top + 512 * Mebi)
+
+// `bytes` rounded up to `ReservationStep` and capped at the budget.
+private sized(bytes: long, s: Settings) -> long
+  val up = (bytes + ReservationStep - 1) / ReservationStep * ReservationStep
+  if s.budget > 0 && up > s.budget then s.budget else up
+
+private longest(a: long, b: long) -> long = if a > b then a else b
+
+private recent(xs: Vector[long]) -> Vector[long] = xs.takeRight(Window)
+
+// What the ETA and the deadline of a job of `key` are made from: the key's last `Window` successful
+// durations, oldest first; the deadline its latest timeout hit since its last success (0 for none);
+// and whether the durations are its parent's longest recent one (`fromParent`), for a subcategory
+// with no success of its own.
+data Durations(durations: Vector[long], overrunMs: long, fromParent: bool)
+
+durations(learned: Learned, key: string) -> Durations
+  val r = learned.get(key).getOrElse(NoRecord)
+  val own = recent(r.durations)
+  if own.nonEmpty then return Durations(own, r.overrunMs, false)
+  for p in parentKey(key).toList
+    val theirs = recent(learned.get(p).getOrElse(NoRecord).durations)
+    if theirs.nonEmpty then return Durations([theirs.max], r.overrunMs, true)
+  Durations([], r.overrunMs, false)
+
+// How widely a key's recent peaks spread: their lowest and highest.
+data Spread(low: long, high: long)
+
+// The spread of `peaks` when it is wide: over at least 5 of the last `Window`, the highest more than
+// 3× the median. None otherwise.
+spread(peaks: Vector[long]) -> Option[Spread]
+  val r = recent(peaks)
+  if r.length < 5 then return None
+  val s = r.sorted
+  val n = s.length
+  // twice the median, so an even count's needs no halving
+  val twiceMedian = if n % 2 == 1 then 2 * s(n / 2) else s(n / 2 - 1) + s(n / 2)
+  if 2 * s(n - 1) > 3 * twiceMedian then Some(Spread(s(0), s(n - 1))) else None
+
+// One key as `marshal kinds` and the new-kind line show it: its reservation, its typical duration
+// (the median of its recent successful durations, 0 for none), its counted runs, its spread when
+// wide, and the keys of its subcategories.
+data KeySummary(
+    key: string,
+    reservation: long,
+    typicalMs: long,
+    runs: long,
+    spread: Option[Spread],
+    subcategories: Vector[string]
+)
+
+summary(learned: Learned, key: string, s: Settings) -> KeySummary
+  val r = learned.get(key).getOrElse(NoRecord)
+  val d = recent(r.durations).sorted
+  val typical = if d.isEmpty then long(0) else d(d.length / 2)
+  KeySummary(
+    key,
+    reservation(learned, key, s).bytes,
+    typical,
+    r.runs,
+    spread(r.peaks),
+    if isCommandKey(key) then [] else learned.keys.toVector.filter(k -> parentKey(k) == Some(key)).sorted
+  )
+
+// The summaries of `owner`'s kinds, by name, a subcategory listed in its parent's `subcategories`
+// rather than on its own.
+kindsOf(learned: Learned, owner: string, s: Settings) -> Vector[KeySummary] =
+  learned.keys.toVector.filter(k -> ownerOfKey(k) == Some(owner) && parentKey(k).isEmpty).sorted.map(
+    k -> summary(learned, k, s)
+  )
+
+// --- the file ---
+
+val LearnedVersion: long = 7
+
+// The name the file is kept under in marshal's home, beside the version 6 `memory.json` the daemon
+// reads.
+val LearnedFileName: string = "memory.v7.json"
+
+//   {"version": 7, "keys": {"<key>": {"peaks": [bytes...], "cores": [1.25...],
+//    "durations": [ms...], "runs": N, "overrun_ms": N}, ...}}
+encodeLearned(learned: Learned) -> string
+  val keys = learned.keys.toVector.sorted.map(
+    k ->
+      val r = learned(k)
+      (
+        k,
+        Json.obj(
+          ("peaks", Json.Arr(kept(r.peaks).map(p -> Json.num(p)))),
+          ("cores", Json.Arr(kept(r.cores).map(c -> coresJson(c)))),
+          ("durations", Json.Arr(kept(r.durations).map(d -> Json.num(d)))),
+          ("runs", Json.num(r.runs)),
+          ("overrun_ms", Json.num(r.overrunMs))
+        )
+      )
+  )
+  Json.obj(("version", Json.num(LearnedVersion)), ("keys", Json.Obj(keys))).render + "\n"
+
+// What `text` holds learned, or why it cannot be used. `version` says which version it is, 0 when
+// it says none.
+data Decoded(learned: Result[Learned, string], version: long)
+
+decodeLearned(text: string) -> Decoded
+  val j = json.parse(text) match
+    Ok(v) -> v
+    Err(e) -> return Decoded(Err(s"not JSON: $e"), 0)
+  val version = j.get("version").flatMap(v -> v.asLong).getOrElse(0)
+  if version != LearnedVersion then return Decoded(Err(s"version $version, not $LearnedVersion"), version)
+  Decoded(layoutOf(j), version)
+
+private layoutOf(j: Json) -> Result[Learned, string]
+  val members = j.get("keys").flatMap(v -> v.asMembers) match
+    Some(ms) -> ms
+    None -> return Err("`keys` is not an object")
+  val out = Buffer[(string, KeyRecord)]()
+  for (k, v) in members
+    val peaks = longsOf(v, "peaks", n -> n > 0).okOr(s"the peaks of `$k` are not sizes")?
+    val cores = coresOf(v).okOr(s"the cores of `$k` are not numbers of cores")?
+    val took = longsOf(v, "durations", n -> n >= 0).okOr(s"the durations of `$k` are not milliseconds")?
+    val runs = v.get("runs").flatMap(n -> n.asLong).filter(n -> n >= 0).okOr(s"the runs of `$k` are not a count")?
+    val over = v.get("overrun_ms").flatMap(n -> n.asLong).filter(n -> n >= 0).okOr(
+      s"the overrun of `$k` is not milliseconds"
+    )?
+    out += (k, KeyRecord(peaks, cores, took, runs, over))
+  Ok(out.toVector.toMap)
+
+private longsOf(v: Json, name: string, good: (long) -> bool) -> Option[Vector[long]]
+  val items = v.get(name).flatMap(a -> a.asVector)?
+  if !items.forall(i -> i.asLong.exists(good)) then return None
+  Some(items.map(i -> i.asLong.get))
+
+private coresOf(v: Json) -> Option[Vector[long]]
+  val items = v.get("cores").flatMap(a -> a.asVector)?
+  if !items.forall(i -> centiOf(i).isDefined) then return None
+  Some(items.map(i -> centiOf(i).get))
+
+// What `file` holds learned, or why it cannot be used, a missing file among the reasons.
+loadLearned(file: string) -> Decoded = fs.readText(file) match
+  Ok(text) -> decodeLearned(text)
+  Err(e) -> Decoded(Err(s"cannot be read: ${e.kind}"), 0)
+
+// Writes `learned` to `file` in one step, through a temporary file of this write's own.
+saveLearned(file: string, learned: Learned) -> Result[unit, IoError] =
+  writeAtomicVia(file, encodeLearned(learned), s"$file.tmp-${process.pid()}-${writes.add(1)}")
+
+private val writes: Atomic[long] = Atomic[long](0)
+
+// --- the rebuild ---
+
+// The ending events learning reads, 0.5's and those that stop a job for room or memory.
+val EndingEvents: Set[string] = {
+  "finished", "timeout", "quiet", "killed", "cancelled", "lost", "preempted", "evicted", "oom"
+}
+
+// What the event log `lines` teaches, oldest first. An ending event with a `learn_key` is learned
+// under it (and its parent's, for a subcategory). One without is 0.5's, learned under its command
+// key from its `cmd` and its `dir` (its place asked of `placeOf`, once a directory), never under its
+// kind. An external job's run, a cancelled or lost one, and a line that is not an event teach
+// nothing.
+rebuilt(lines: Iterable[string], placeOf: (string) -> string, s: Settings) -> Learned
+  val places = MutableMap[string, string]()
+  val placeFor = (dir: string) ->
+    places.get(dir) match
+      Some(p) -> p
+      None ->
+        val p = placeOf(dir)
+        places(dir) = p
+        p
+  var learned: Learned = Map()
+  for line in lines
+    if line.trim.isEmpty then continue
+    val ev = json.parse(line) match
+      Ok(j) -> j
+      Err(_) -> continue
+    val name = ev.get("event").flatMap(v -> v.asString).getOrElse("")
+    if !EndingEvents.contains(name) then continue
+    if ev.get("external").flatMap(v -> v.asBool) == Some(true) then continue
+    val key = ev.get("learn_key").flatMap(v -> v.asString) match
+      Some(k) if k.nonEmpty -> k
+      _ ->
+        val cmd = ev.get("cmd").flatMap(v -> v.asVector).map(items -> items.map(i -> i.asString.getOrElse(""))).getOrElse(
+          Vector[string]()
+        )
+        val dir = ev.get("dir").flatMap(v -> v.asString).getOrElse("")
+        if cmd.isEmpty || dir.isEmpty then continue
+        commandKey(cmd, placeFor(dir))
+    for end in endingOf(ev, name).toList do learned = recorded(learned, key, end, s)
+  learned
+
+// How the ending event `ev`, named `name`, ended, None for one that teaches nothing.
+endingOf(ev: Json, name: string) -> Option[Ending]
+  val how = name match
+    "finished" ->
+      val outcome = ev.get("outcome").flatMap(o -> o.get("how")).flatMap(v -> v.asString).getOrElse(Exited)
+      if ev.get("killed").flatMap(
+        v -> v.asBool
+      ) == Some(true) then Killed elif outcome == Exited then Exited else Signalled
+    "cancelled" -> return None
+    "lost" -> return None
+    other -> other
+  Some(
+    Ending(
+      how,
+      ev.get("exit").flatMap(v -> v.asLong).getOrElse(0),
+      ev.get("run_ms").flatMap(v -> v.asLong).getOrElse(0),
+      ev.get("peak_rss").flatMap(v -> v.asLong).getOrElse(0),
+      ev.get("peak_cores").flatMap(centiOf).getOrElse(-1),
+      ev.get("deadline_ms").flatMap(v -> v.asLong).getOrElse(0)
+    )
+  )
+
+// The record kept in `file`: as it is when it is of version 7; otherwise rebuilt from the event log
+// `events` (`rebuilt`) and saved, a file of another version first renamed aside to
+// `<file>.v<version>` (`memory.json.v6`), one that names no version to `<file>.old`.
+openLearned(file: string, events: string, placeOf: (string) -> string, s: Settings) -> Learned
+  val found = loadLearned(file)
+  for l in found.learned.ok.toList do return l
+  if fs.exists(file)
+    val aside = if found.version > 0 then s"$file.v${found.version}" else s"$file.old"
+    val _ = fs.rename(file, aside)
+  val lines = fs.readLines(events).getOrElse(Vector[string]())
+  val learned = rebuilt(lines, placeOf, s)
+  val _ = saveLearned(file, learned)
+  learned
