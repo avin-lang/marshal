@@ -1,0 +1,194 @@
+module dev.avinlang.marshal.protocol
+
+// What the command line and the daemon say to each other over `<home>/sock`: one JSON object per
+// line each way, a request and then its reply (a `Wait` is answered when its job ends). Every type
+// here derives its JSON codec, so the text is the types' fields by name; a request's variant is named
+// under `op`, a reply's under `reply`. `ls --json` and `status --json` print these same objects.
+import dev.avinlang.json
+import dev.avinlang.json.{JsonDecoder, JsonEncoder, JsonTag}
+
+// marshal's version, as `version` prints it and the daemon reports it.
+val Version: string = "0.5.0"
+
+// The levels, highest first, as a command line names them and the protocol writes them.
+val Levels: Vector[string] = ["critical", "urgent", "normal", "low"]
+
+// A job to submit. `argv` is the command and `dir` the absolute directory it runs in, with `env` as
+// its whole environment. `owner` is "" for the default (the project `dir` is in); `kind` "" for none,
+// when the job learns under its command and `place` (`learn.placeHere`, worked out by the command
+// line, which runs in the job's directory). `mem` is the reservation `--mem` gives, 0 for the learned
+// one; `deadlineMs` and `quietMs` 0 for the learned deadline and no quiet timeout. `after` lists the
+// jobs it waits for: each must succeed unless `afterAny`, when any ending will do.
+data Spec(
+    argv: Vector[string],
+    dir: string,
+    env: Map[string, string] = Map(),
+    level: string = "normal",
+    owner: string = "",
+    kind: string = "",
+    label: string = "",
+    place: string = "",
+    mem: long = 0,
+    exclusive: bool = false,
+    external: bool = false,
+    deadlineMs: long = 0,
+    quietMs: long = 0,
+    after: Vector[long] = [],
+    afterAny: bool = false
+) derives JsonEncoder, JsonDecoder
+
+// A job as the daemon shows it. `state` is `queued`, `held`, `waiting` (on its `after` jobs),
+// `running`, `stopping` (being ended) or `ended`; `why` says why a queued job has not started (`ls`'s
+// WHY). Times are wall-clock milliseconds since 1970, 0 for not yet. `resv` is its reservation and
+// `resvFrom` where that came from (`given`, `learned`, `parent`, `default`, `external`); `measured`
+// and `peak` its memory now and at most; `borrower` that it started while a job ahead of it waited
+// (so it may be preempted); `noBorrow` that it was preempted or evicted once. An ended job has an
+// `outcome` (`exit`, `signal`, `killed`, `timeout`, `quiet`, `evicted`, `oom`, `lost`, `cancelled`)
+// and `code`, the exit status or the signal.
+data JobView(
+    id: long,
+    seq: long,
+    level: string,
+    state: string,
+    owner: string,
+    kind: string,
+    label: string,
+    argv: Vector[string],
+    dir: string,
+    log: string,
+    resv: long,
+    resvFrom: string,
+    measured: long = 0,
+    peak: long = 0,
+    borrower: bool = false,
+    noBorrow: bool = false,
+    exclusive: bool = false,
+    external: bool = false,
+    deadlineMs: long = 0,
+    deadlineFrom: string = "",
+    quietMs: long = 0,
+    submittedAt: long = 0,
+    startedAt: long = 0,
+    endedAt: long = 0,
+    outcome: string = "",
+    code: long = 0,
+    why: string = "",
+    pid: long = 0,
+    pgid: long = 0,
+    preemptions: int = 0,
+    evictions: int = 0,
+    after: Vector[long] = [],
+    afterAny: bool = false,
+    learnKey: string = ""
+) derives JsonEncoder, JsonDecoder
+
+// The owner reservation standing: for whom, until when (wall clock), and how long it has left.
+data ReservationView(owner: string, until: long, leftMs: long) derives JsonEncoder, JsonDecoder
+
+// Room held for waiting job `id` while the borrowers it preempted stop.
+data NominationView(id: long, memory: long, victims: Vector[long] = []) derives JsonEncoder, JsonDecoder
+
+// The daemon as a whole: its version and pid; the memory budget; what running jobs hold
+// (`max(resv, measured)` each), reserve and measure; the room nominated for waiting jobs; the machine's
+// pressure (`normal`, `warn`, `critical`, `unknown`), available memory and swap in use (-1 where not
+// read); how jobs are contained (`process-group` on macOS); whether the queue is paused; the
+// reservation standing; and the count of running and queued jobs.
+data StatusView(
+    version: string,
+    pid: long,
+    budget: long,
+    held: long,
+    reserved: long,
+    measured: long,
+    nominated: long,
+    pressure: string,
+    available: long,
+    swapUsed: long,
+    containment: string,
+    paused: bool,
+    reservation: Option[ReservationView],
+    nominations: Vector[NominationView],
+    running: int,
+    queued: int,
+    diskFree: long = -1
+) derives JsonEncoder, JsonDecoder
+
+// What the command line asks.
+//
+// - `Submit` queues a job; `Wait` is answered when job `id` has ended (at once for one that has);
+//   `Find` answers job `id` as it is now.
+// - `Ls` lists the jobs queued and running and the recently ended, with the status.
+// - `Kill` ends job `id` (a queued one is cancelled); `KillMany` every job of `owner`, or whose label
+//   contains `label`, or every job (`all`), leaving critical jobs alone unless `includeCritical`.
+// - `Hold` and `Release` keep a queued job from starting and let it start again, in its place;
+//   `Pause` and `Resume` do so for the whole queue.
+// - `Reserve` stands an owner reservation for `forMs`; `Unreserve` ends it.
+// - `Stop` ends the daemon: refused while jobs run unless `force` (they are killed) or `wait` (it
+//   stops once they have ended, starting nothing new). `Restart` makes it `program`, keeping its jobs:
+//   refused while a critical or exclusive job runs unless `force`, or deferred until they end with
+//   `wait`.
+// - `Hello` asks the daemon's version and pid.
+@JsonTag("op")
+data Request derives JsonEncoder, JsonDecoder
+  Submit(spec: Spec)
+  Wait(id: long)
+  Find(id: long)
+  Ls
+  Overview
+  Kill(id: long)
+  KillMany(owner: string = "", label: string = "", all: bool = false, includeCritical: bool = false)
+  Hold(id: long)
+  Release(id: long)
+  Pause
+  Resume
+  Reserve(owner: string, forMs: long)
+  Unreserve
+  Stop(force: bool = false, wait: bool = false)
+  Restart(program: string, force: bool = false, wait: bool = false)
+  Hello
+
+// What the daemon answers. `Submitted` carries the job queued and any note for the submitter;
+// `Ended` the job a `Wait` waited for; `Found` the job `Find` asked; `Listing` the jobs and the
+// status; `Status` the status alone; `Done` a request carried out, with what to print; `Killed` the
+// jobs a kill ended or cancelled; `Failed` a request refused, with why; `Hi` the daemon's version and
+// pid.
+@JsonTag("reply")
+data Reply derives JsonEncoder, JsonDecoder
+  Submitted(job: JobView, note: string = "")
+  Ended(job: JobView)
+  Found(job: JobView)
+  Listing(jobs: Vector[JobView], status: StatusView)
+  Status(status: StatusView)
+  Done(message: string = "")
+  Killed(jobs: Vector[JobView])
+  Failed(message: string)
+  Hi(version: string, pid: long)
+
+// A request as the line that carries it.
+requestLine(r: Request) -> string = json.encode(r)
+
+// The request a line carries, or why it carries none.
+requestOf(line: string) -> Result[Request, string] = json.decode[Request](line).mapErr(e -> e.toString())
+
+// A reply as the line that carries it.
+replyLine(r: Reply) -> string = json.encode(r)
+
+// The reply a line carries, or why it carries none.
+replyOf(line: string) -> Result[Reply, string] = json.decode[Reply](line).mapErr(e -> e.toString())
+
+// Whether a job in `state` is over.
+isEnded(state: string) -> bool = state == "ended"
+
+// The exit status `marshal run` and `wait` exit with for an ended job: its own exit status, 128 plus
+// its signal, 124 for a deadline or quiet timeout, 137 for an eviction or an out-of-memory end, 143 for
+// a kill, 125 for a job lost with a daemon, and 126 for one cancelled because a job it waited for
+// failed.
+exitCode(j: JobView) -> int = j.outcome match
+  "exit" -> int(j.code)
+  "signal" -> 128 + int(j.code)
+  "timeout" | "quiet" -> 124
+  "evicted" | "oom" -> 137
+  "killed" -> 143
+  "lost" -> 125
+  "cancelled" -> 126
+  _ -> 2

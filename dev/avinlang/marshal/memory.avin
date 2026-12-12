@@ -1,14 +1,10 @@
 module dev.avinlang.marshal
 
 // What a running job holds in RAM, as the daemon measures it: every so often the processes of the
-// job's process group are listed, and their physical footprint (the figure Activity Monitor's Memory
-// column shows) summed.
-import avin.fs
+// job's tree are listed, and their physical footprint (the figure Activity Monitor's Memory column
+// shows) summed. And the label a job is shown with when its submitter gives none.
 import avin.io.IoError
 import avin.process
-import avin.threads.Atomic
-import dev.avinlang.json
-import dev.avinlang.json.Json
 import dev.avinlang.marshal.platform.{Native, Platform}
 
 // The physical footprint of the process `pid`, in bytes, as the platform `p` measures it: the memory
@@ -27,8 +23,7 @@ residentOf(pids: Vector[long], resident: (long) -> Result[long, IoError]) -> lon
       Err(_) -> ()
   total
 
-// The physical footprint of a job's whole process tree: every process of its group `pgid`, the group
-// it was started in and every program it starts joins.
+// The physical footprint of every process of the group `pgid`.
 groupResident(pgid: long, p: Platform = Native) -> long = residentOf(groupMembers(pgid), pid -> p.footprint(pid))
 
 // The processes of the process group `pgid`; none where it cannot be asked, for a group nobody is in
@@ -44,164 +39,12 @@ impl Resident
   // After a measurement of `bytes`: the peak never goes down.
   measured(bytes: long) -> Resident = Resident(bytes, if bytes > peak then bytes else peak)
 
-// Reservations learned from the peaks earlier runs of the same work reached. A job that gives no
-// memory reserves the learned peak of what it runs (`memoryHistory`): the most of the last `window`
-// peaks, plus `marginPercent`, rounded up to a whole mebibyte, once there are at least `minRuns`
-// peaks; nothing before that. Which runs are the same work is learning.avin's key chain, and only
-// clean runs are history (`cleanRun`): a failed build that ran its course holds the memory it
-// holds, but a run killed, stopped or ended abnormally soon says nothing of it.
-//
-// The short window is what lets a reservation follow the work as it changes. A run that peaks
-// higher raises the next reservation at once, since the newest peak is always in the window. Once
-// the work needs less, the old peaks leave the window one run at a time, so the reservation comes
-// down to the new level after `window` runs, and a single spike is forgotten as fast. Work whose
-// peaks vary from run to run reserves the top of its last few runs, which covers its usual range
-// and moves only when that top leaves the window.
-data MemoryLearning(window: int, minRuns: int, marginPercent: long)
-
-val defaultMemoryLearning: MemoryLearning = MemoryLearning(3, 3, 0)
-
-private val Mebi: long = 1024 * 1024
-
-// The memory a job reserves, and whether it was learned rather than given.
-data Reservation(bytes: long, learned: bool)
-
-// The peak a key's history (oldest first) teaches, or None while it has too few peaks.
-learnedPeak(learning: MemoryLearning, peaks: Vector[long]) -> Option[long]
-  val runs = peaks.filter(p -> p > 0).takeRight(learning.window)
-  if runs.length < learning.minRuns || runs.isEmpty then return None
-  val most = runs.max
-  val margin = most / 100 * learning.marginPercent + most % 100 * learning.marginPercent / 100
-  val withMargin = if most > long.MaxValue - margin then long.MaxValue else most + margin
-  if withMargin > long.MaxValue - Mebi then return Some(withMargin)
-  Some((withMargin + Mebi - 1) / Mebi * Mebi)
-
-// The reservation of a job that declared `memory`, `given` saying it was given: a given memory, `0`
-// among them, is the reservation; otherwise the learned peak; otherwise, for work no key of its
-// chain is trusted for, `unlearned` (`unlearnedMemory`). A learned or unlearned reservation is held
-// to the whole `budget`, so a job that has peaked above it still starts once nothing else holds
-// memory, and runs alone.
-reservationFor(
-    learning: MemoryLearning,
-    memory: long,
-    given: bool,
-    peaks: Vector[long],
-    budget: long,
-    unlearned: Unlearned = NothingLearned
-) -> Reservation
-  if given || memory > 0 then return Reservation(memory, false)
-  learnedPeak(learning, peaks) match
-    Some(p) -> Reservation(if p > budget then budget else p, true)
-    None -> Reservation(if unlearned.bytes > budget then budget else unlearned.bytes, false)
-
-// A given `--mem` is a ceiling, as a given `--units` is: once the command's own runs (`ownPeaks`,
-// its `cmd+dir` or `cmd` key's, the first with enough runs) have taught a peak, a job that gave more
-// than that peak and its margin (`ceilingMargin`) reserves the peak and margin instead; None while
-// they have not, or when it gave no more. `--mem-exact` keeps what was given.
-memoryCeiling(learning: MemoryLearning, given: long, ownPeaks: Vector[long]) -> Option[long] =
-  learnedPeak(learning, ownPeaks) match
-    Some(p) ->
-      val c = withCeilingMargin(p)
-      if c < given then Some(c) else None
-    None -> None
-
-// The room a ceiling leaves above a learned peak: a quarter of it, at least a gibibyte, rounded up to
-// a whole mebibyte. A learned peak is the most of the last few clean runs, so a run that needs a
-// little more still fits; one that needs much more is charged what it holds (`holding`).
-withCeilingMargin(peak: long) -> long
-  val quarter = peak / 4
-  val margin = if quarter > MemorySpreadFloor then quarter else MemorySpreadFloor
-  if peak > long.MaxValue - margin - Mebi then return long.MaxValue
-  (peak + margin + Mebi - 1) / Mebi * Mebi
-
-// Why `--mem-exact` alone is refused: it keeps a given memory exactly, and none was given.
-val MemExactWithoutMem: string = "`--mem-exact` keeps the memory `--mem` gives exactly: give `--mem <size>` with it"
-
-// What a job reserves when no key of its chain is trusted, and where that came from (`resv_from`).
-data Unlearned(bytes: long, from: string)
-
-// Nothing: the reservation of work nothing is learned of before a fallback is asked for.
-val NothingLearned: Unlearned = Unlearned(0, "none")
-
-// The sources of an unlearned reservation: the most its chain's keys hold though none is trusted
-// (`max`), or the share of the budget its class reserves (`default`).
-val FromMax: string = "max"
-val FromDefault: string = "default"
-
-// What a job of `kind` (in the landing lane where `landing`) reserves when no key of its `chain`
-// (each key's peaks, oldest first, and its source) is trusted, against a memory `budget`. A job
-// never reserves nothing for want of history: running short costs every job on the machine,
-// reserving too much only delays a start.
-//
-// - Where any key of the chain holds a peak, the most of the last `SpreadWindow` peaks of every key
-//   (`max`), rounded up to a mebibyte. The keys were not trusted because they had too few runs or
-//   because their runs spread widely; either way the work has been seen to reach that much, and the
-//   most of work that only looks alike is the safe side. `kind+project` holds every run of its kind
-//   in its project, so this is at least its most.
-// - Otherwise its class's share of the budget (`default`): a quarter for a gate, a train, a release
-//   or a landing job, a sixth for a test, a ninth for a build (`classDivisor`, as units are), and a
-//   gibibyte for anything else; rounded up to a whole gibibyte where it is one or more, to a
-//   mebibyte below.
-//
-// Either is held to the budget.
-unlearnedMemory(chain: Vector[(Vector[long], string)], kind: string, landing: bool, budget: long) -> Unlearned
-  val seen = chain.flatMap(c -> c.0.filter(p -> p > 0).takeRight(SpreadWindow))
-  if seen.nonEmpty
-    val most = seen.max
-    val rounded = if most > long.MaxValue - Mebi then most else (most + Mebi - 1) / Mebi * Mebi
-    return Unlearned(if rounded > budget then budget else rounded, FromMax)
-  val divisor = classDivisor(kind, landing)
-  val share = if divisor > 0 then budget / long(divisor) else MemorySpreadFloor
-  // rounded up to a gibibyte from one up (`7G` rather than `6681060238`), else to a mebibyte
-  val step = if share >= MemorySpreadFloor then MemorySpreadFloor else Mebi
-  val rounded = if share > long.MaxValue - step then share else (share + step - 1) / step * step
-  Unlearned(if rounded > budget then budget else rounded, FromDefault)
-
-// What a job runs, as its memory, cores and durations are learned under: the program's name and its
-// subcommand and target (`sysl test compiler`, `sysl test .`, `gradlew test`), or a shell and the
-// path of its script (`zsh /tmp/s/gate.zsh`). A kind such as `build` or `test` covers work of every
-// size, so it is never learned from on its own; the command is what tells a compiler's suite from a
-// small package's.
-//
-// The program is the first word that is not a wrapper (`env`, `nice`, `caffeinate`, `nohup`,
-// `time`, `timeout`, `sudo`, `exec`, `command`, with their options) or a `NAME=value` setting. Of
-// its arguments, options (`-x`, `--x`) and numbers are passed over, and the next two words are the
-// subcommand and the target; a word that is a path stands for its last component, so worktrees of
-// one repository share what they learn. A shell running `-c` is learned as the command it runs,
-// leaving out leading `cd` and `export` steps.
-//
-// A script is the exception to the last component: two scripts of one name in two directories
-// (`/tmp/a/gate.zsh`, `/tmp/b/gate.zsh`) are different work, so a script keeps its path as it was
-// written, a leading `./` left out. A relative path stays relative, so `zsh scripts/test.sh` in two
-// worktrees of one repository is still one command. A shell running a script is the shell and the
-// script's path, its arguments left out (a train's branch names change every run); an interpreter
-// (`python3`, `perl`, `ruby`, `node`, ...) running a script is the interpreter, the script's path
-// and its first argument; a program that is itself a script (its name ends `.sh`, `.zsh`, `.py`,
-// ...) is its path and its first argument. A job's label is not part of it: a label names the run
-// (`rel0110 gate2`), and the same script run under another label is the same work. "" for an empty
-// command, which learns nothing.
-commandSignature(cmd: Vector[string]) -> string = signatureOf(cmd, true)
-
-private val interpreters: Set[string] = {
-  "python", "python3", "perl", "ruby", "node", "deno", "bun", "lua", "tclsh", "php", "Rscript", "osascript"
-}
-
-// The options of an interpreter after which its code is given inline or by module name, not by a
-// script: the command is then learned as any program's is.
-private val inlineOptions: Set[string] = {"-c", "-e", "-E", "-m", "-p", "--eval", "--print", "-r"}
-
 private val scriptEndings: Vector[string] = [
   ".sh", ".zsh", ".bash", ".py", ".pl", ".rb", ".js", ".mjs", ".ts", ".lua", ".tcl"
 ]
 
 // `word` names a script by its ending.
 private isScript(word: string) -> bool = scriptEndings.exists(e -> word.endsWith(e) && word.charCount > e.charCount)
-
-// A script's path as its signature keeps it: as written, without a leading `./`.
-private scriptPath(word: string) -> string
-  var w = word
-  while w.startsWith("./") do w = w.drop(2)
-  w
 
 private val wrappers: Set[string] = {
   "env", "nice", "nohup", "caffeinate", "time", "timeout", "gtimeout", "sudo", "exec", "command"
@@ -229,36 +72,6 @@ private isNumber(word: string) -> bool =
 private isSetting(word: string) -> bool
   val eq = word.indexOf("=")
   eq > 0 && !word.take(eq).contains("/") && !word.startsWith("-")
-
-// `words` with `shellC` saying whether a shell's `-c` may still be looked into (once only).
-private signatureOf(words: Vector[string], shellC: bool) -> string
-  var i = 0
-  var more = true
-  while more && i < words.length
-    val w = words(i)
-    if isSetting(w)
-      i += 1
-    elif wrappers.contains(baseName(w))
-      i = afterWrapper(words, i + 1, baseName(w))
-    else
-      more = false
-  if i >= words.length then return ""
-  val program = baseName(words(i))
-  val rest = words.drop(i + 1)
-  if shells.contains(program) then return shellSignature(program, rest, shellC)
-  if interpreters.contains(program) then return interpreterSignature(program, rest)
-  if isScript(program) then return scriptPath(words(i)) + namedWords(rest, 1)
-  program + namedWords(rest, 2)
-
-// An interpreter running a script: the interpreter, the script's path and its first argument; one
-// given its code inline (`-c`, `-e`) or a module (`-m`) is learned as any program is.
-private interpreterSignature(program: string, args: Vector[string]) -> string
-  var i = 0
-  while i < args.length && isOption(args(i))
-    if inlineOptions.contains(args(i)) then return program + namedWords(args, 2)
-    i += 1
-  if i >= args.length then return program
-  program + " " + scriptPath(args(i)) + namedWords(args.drop(i + 1), 1)
 
 // Where a wrapper's options (and `timeout`'s duration) end, from `from`.
 private afterWrapper(words: Vector[string], from: int, wrapper: string) -> int
@@ -293,44 +106,13 @@ private namedWords(args: Vector[string], n: int) -> string
     found += 1
   out
 
-private shellSignature(shell: string, args: Vector[string], shellC: bool) -> string
-  var i = 0
-  while i < args.length && isOption(args(i))
-    val a = args(i)
-    if a == "-o" || a == "+o"
-      i += 2
-    elif !a.startsWith("--") && a.endsWith("c")
-      // `-c`, or `-ec` and the like: the next word is the command
-      if i + 1 >= args.length then return shell + " -c"
-      if !shellC then return shell + " -c"
-      val inner = commandOfScript(args(i + 1))
-      return if inner.isEmpty then shell + " -c" else inner
-    else
-      i += 1
-  if i >= args.length then return shell
-  shell + " " + scriptPath(args(i))
-
-// The signature of the first step of a `-c` script that is not a `cd`, `export` or the like.
-private commandOfScript(script: string) -> string
-  val tokens = script.replace("\n", " ").replace("\t", " ").split(" ").filter(t -> t.nonEmpty).toVector
-  val step = Buffer[string]()
-  var ended = false
-  for t in tokens
-    val sep = t == "&&" || t == "||" || t == ";" || t == "|"
-    val word = if !sep && t.endsWith(";") then t.dropRight(1) else t
-    if !sep && word.nonEmpty then step += word
-    if sep || t.endsWith(";")
-      if step.nonEmpty && !preparation.contains(step(0)) then return signatureOf(step.toVector, false)
-      step.clear()
-  if step.nonEmpty && !preparation.contains(step(0)) then signatureOf(step.toVector, false) else ""
-
-// The label a job submitted without `--label` is shown with, from its command (`label_from: "cmd"`
-// in `--json`): a shell running a script is the script's last two path parts (`f1fix/gate.zsh`), as is
-// a program that is itself a script; a shell running `-c` is the label of the first step of what it
-// runs that is not a `cd`, `export` or the like; any other program is its name and its first argument
-// that is not an option or a number, as its last path component (`sysl test`). Wrappers (`env`,
-// `nice`, `caffeinate`, ...) and `NAME=value` settings before the program are passed over. At most
-// `DerivedLabelMax` characters, a longer one cut with `…`; "" for an empty command.
+// The label a job submitted without `--label` is shown with, from its command: a shell running a
+// script is the script's last two path parts (`f1fix/gate.zsh`), as is a program that is itself a
+// script; a shell running `-c` is the label of the first step of what it runs that is not a `cd`,
+// `export` or the like; any other program is its name and its first argument that is not an option or
+// a number, as its last path component (`sysl test`). Wrappers (`env`, `nice`, `caffeinate`, ...) and
+// `NAME=value` settings before the program are passed over. At most `DerivedLabelMax` characters, a
+// longer one cut with `…`; "" for an empty command.
 derivedLabel(cmd: Vector[string]) -> string = cutLabel(labelOf(cmd, true))
 
 // The longest label `derivedLabel` gives, in characters.
@@ -388,248 +170,3 @@ private firstStep(script: string) -> Vector[string]
 
 // Steps of a shell script that prepare for the command rather than run it.
 private val preparation: Set[string] = {"cd", "export", "set", "unset", "source", ".", "pushd", "ulimit", "umask"}
-
-// The key a job's peaks are learned under: its kind (`historyKey`, so landing jobs learn apart) and
-// what it runs (`commandSignature`). A line feed parts them; a signature never holds one.
-memoryKey(kind: string, landing: bool, signature: string) -> string = historyKey(kind, landing) + "\n" + signature
-
-// The key of the same work run in one working directory, which refines `memoryKey` once that
-// directory has history of its own: one repository's tree can differ from another's.
-memoryDirKey(kind: string, landing: bool, signature: string, dir: string) -> string =
-  memoryKey(kind, landing, signature) + "\n" + dir
-
-// The keys a job of `kind` running `cmd` in `dir` teaches; none for a command without a signature.
-memoryKeys(kind: string, landing: bool, cmd: Vector[string], dir: string) -> Vector[string]
-  val sig = commandSignature(cmd)
-  if sig.isEmpty then return []
-  val own = [memoryKey(kind, landing, sig)]
-  if dir.isEmpty then own else own ++ [memoryDirKey(kind, landing, sig, dir)]
-
-// The peaks a job learns its reservation from, and which key they are (learning.avin): the first of
-// `chain` (each key's peaks, oldest first, and its source, most particular first) with at least
-// `learning.minRuns` peaks above 0, a key below `cmd+dir` only while its peaks are alike
-// (`consistent`, each counted at least `MemorySpreadFloor`); none (`from` "") before. Work no key is
-// trusted for reserves `unlearnedMemory`, and admission counts every running job at the most it has
-// been measured holding where that is more (`holding`).
-data MemoryHistory(peaks: Vector[long], from: string)
-
-// The least peak `consistent` tells apart from another: a gibibyte, so small builds a few hundred
-// mebibytes apart are alike.
-val MemorySpreadFloor: long = 1024 * 1024 * 1024
-
-memoryHistory(learning: MemoryLearning, chain: Vector[(Vector[long], string)]) -> MemoryHistory
-  val c = choose(chain, learning.minRuns, p -> p > 0, runs -> consistent(runs, MemorySpreadFloor))
-  MemoryHistory(c.values, c.from)
-
-// Where a job's reservation came from, as `status --json` shows it in `resv_from`: `given` for a
-// memory it gave (`--mem`, `0` among them), the key its learned peak came from (`cmd+dir`, `cmd`,
-// `norm+project` or `kind+project`), or, while no key is trusted, `unlearned`'s source (`max` or
-// `default`; `none` where no fallback was asked for).
-// A given memory held to its command's peak (`memoryCeiling`) says the key that peak came from.
-reservationSource(
-    memory: long,
-    given: bool,
-    r: Reservation,
-    from: string,
-    unlearned: Unlearned = NothingLearned
-) -> string =
-  if r.learned then from elif given || memory > 0 then "given" else unlearned.from
-
-// What admission counts a running job as holding: its reservation, or the most it has been measured
-// holding in this run (`peak`) where that is more. A job holding more than it reserved delays the
-// next start; one holding less keeps its reservation, for the peak it has not reached yet. A job
-// whose footprint has fallen since its peak is still charged the peak: memory a job has used once
-// it is likely to use again before it ends, and charging the trough lets the next start take room
-// the running job comes back for.
-holding(reserved: long, peak: long) -> long = if peak > reserved then peak else reserved
-
-// What is learned of earlier runs, kept in `<home>/memory.json` so that it outlives the daemon, a
-// restart, an upgrade and `marshal clean` trimming the event log: the memory peaks, the peak cores
-// (cores.avin) and the durations of the runs that succeeded (eta.avin), each by key:
-//
-//   {"version": 6, "peaks": {"<key>": [bytes, ...], ...}, "cores": {"<key>": [1.25, ...], ...},
-//    "durations": {"<key>": [milliseconds, ...], ...}}
-//
-// Each key is one of learning.avin's (`chainKeys`: a `memoryKey`, a `memoryDirKey`, a `normKey` or a
-// `kindProjectKey`), and holds its last `MemoryKept` values, oldest first. A file of version 2 has
-// no `durations`, and one of version 1 neither those nor `cores`: what it has is used, and what it
-// lacks is learned again from the event log (`fromVersion1`, `withoutDurations`). Before version 4
-// a script's signature was only its name, so one key could hold the runs of several scripts of
-// that name: a file of version 1, 2 or 3 keeps every key but those (`isScriptKey`), and the
-// scripts' history is learned again, under its new keys, from what the event log still has
-// (`staleScripts`). Before version 5 there were no project keys, so a file before version 5 takes
-// every project key's peaks, cores and durations from the event log (`staleProjects`). Before
-// version 6 a run's cores could be over-read (cores.avin's `overRead`), and the file does not say
-// which of its levels were: a file before version 6 takes all its cores from the event log, whose
-// records show it (`staleCores`). A file of
-// another version, or one that does not read, is not used: the daemon learns everything again from
-// the event log.
-val MemoryFileVersion: long = 6
-
-val MemoryKept: int = 20
-
-// `peaks` in bytes, `cores` in hundredths of a core and `durations` in milliseconds, by key, oldest
-// first. `fromVersion1` says they were read from a version 1 file, which kept no cores,
-// `withoutDurations` from a file of version 1 or 2, which kept no durations, `staleScripts` from a
-// file before version 4, whose scripts' keys were left out, `staleProjects` from a file before
-// version 5, which kept no project keys, and `staleCores` from a file before version 6, whose cores
-// may be over-read.
-data Learned(
-    peaks: Map[string, Vector[long]],
-    cores: Map[string, Vector[long]],
-    fromVersion1: bool = false,
-    durations: Map[string, Vector[long]] = Map(),
-    withoutDurations: bool = false,
-    staleScripts: bool = false,
-    staleProjects: bool = false,
-    staleCores: bool = false
-)
-
-// Whether `key` is learned under a script's signature (a shell, an interpreter or a program that
-// is a script, running one), whose form changed in version 4.
-isScriptKey(key: string) -> bool
-  val lines = key.split("\n").toVector
-  if lines.length < 2 then return false
-  val words = lines(1).split(" ").toVector
-  if words.isEmpty then return false
-  val first = words(0)
-  if isScript(first) then return true
-  (shells.contains(first) || interpreters.contains(first)) && words.length > 1 && words(1) != "-c"
-
-// The entries of `table` whose key `keep` accepts.
-private entriesWhere(table: Map[string, Vector[long]], keep: (string) -> bool) -> Map[string, Vector[long]]
-  val out = Buffer[(string, Vector[long])]()
-  for (k, v) in table
-    if keep(k) then out += (k, v)
-  out.toVector.toMap
-
-// What a file of `version` holds, as this version learns it: before version 4, without the keys
-// of scripts; before version 5, with its project keys still to be learned; before version 6, with
-// all its cores still to be learned.
-private upgraded(learned: Learned, version: long) -> Learned
-  if version >= MemoryFileVersion then return learned
-  if version >= 4 then return Learned(
-    learned.peaks,
-    learned.cores,
-    learned.fromVersion1,
-    learned.durations,
-    learned.withoutDurations,
-    learned.staleScripts,
-    version < 5,
-    true
-  )
-  val keep = (k: string) -> !isScriptKey(k)
-  Learned(
-    entriesWhere(learned.peaks, keep),
-    entriesWhere(learned.cores, keep),
-    learned.fromVersion1,
-    entriesWhere(learned.durations, keep),
-    learned.withoutDurations,
-    true,
-    true,
-    true
-  )
-
-// `learned` from a file before version 5 completed by what the event log teaches (`recovered`):
-// of the scripts a file before version 4 left out, and of every project key; where a table is
-// learned whole from the event log (the cores of a file before version 6, a version 1 or 2 file's
-// durations) it is taken whole. A current file is used as it is.
-withRecovered(
-    learned: Learned,
-    peaks: Map[string, Vector[long]],
-    cores: Map[string, Vector[long]],
-    durations: Map[string, Vector[long]]
-) -> Learned
-  val scripts = (k: string) -> isScriptKey(k)
-  val c = if learned.fromVersion1 || learned.staleCores then cores elif learned.staleScripts then learned.cores ++ entriesWhere(
-    cores,
-    scripts
-  ) else learned.cores
-  val d = if learned.withoutDurations then durations elif learned.staleScripts then learned.durations ++ entriesWhere(
-    durations,
-    scripts
-  ) else learned.durations
-  val p = if learned.staleScripts then learned.peaks ++ entriesWhere(peaks, scripts) else learned.peaks
-  if !learned.staleProjects then return Learned(p, c, false, d, false, false)
-  val commands = (k: string) -> !isProjectKey(k)
-  val projects = (k: string) -> isProjectKey(k)
-  Learned(
-    entriesWhere(p, commands) ++ entriesWhere(peaks, projects),
-    entriesWhere(c, commands) ++ entriesWhere(cores, projects),
-    false,
-    entriesWhere(d, commands) ++ entriesWhere(durations, projects),
-    false,
-    false
-  )
-
-encodeMemory(learned: Learned) -> string
-  val peakKeys = learned.peaks.keys.toVector.sorted
-  val peaks = peakKeys.map(k -> (k, Json.Arr(learned.peaks(k).takeRight(MemoryKept).map(p -> Json.num(p)))))
-  val coreKeys = learned.cores.keys.toVector.sorted
-  val cores = coreKeys.map(k -> (k, Json.Arr(learned.cores(k).takeRight(MemoryKept).map(c -> coresJson(c)))))
-  val durationKeys = learned.durations.keys.toVector.sorted
-  val durations = durationKeys.map(
-    k -> (k, Json.Arr(learned.durations(k).takeRight(MemoryKept).map(d -> Json.num(d))))
-  )
-  Json.obj(
-    ("version", Json.num(MemoryFileVersion)),
-    ("peaks", Json.Obj(peaks)),
-    ("cores", Json.Obj(cores)),
-    ("durations", Json.Obj(durations))
-  ).render + "\n"
-
-decodeMemory(text: string) -> Result[Learned, string]
-  val j = json.parse(text) match
-    Ok(v) -> v
-    Err(e) -> return Err(s"not JSON: $e")
-  val version = j.get("version").flatMap(v -> v.asLong)
-  val v = version.getOrElse(0)
-  if v < 1 || v > MemoryFileVersion then return Err(
-    s"version ${version.map(n -> n.toString()).getOrElse("missing")}, not $MemoryFileVersion"
-  )
-  decodeLayout(j, v).map(l -> upgraded(l, v))
-
-// What a file of `version` holds: version 3's layout is version 4's.
-private decodeLayout(j: Json, version: long) -> Result[Learned, string]
-  val members = j.get("peaks").flatMap(v -> v.asMembers) match
-    Some(ms) -> ms
-    None -> return Err("`peaks` is not an object")
-  val out = Buffer[(string, Vector[long])]()
-  for (k, v) in members
-    val items = v.asVector.getOrElse([])
-    if v.asVector.isEmpty || !items.forall(i -> i.asLong.exists(n -> n > 0))
-      return Err(s"the peaks of `$k` are not sizes")
-    out += (k, items.map(i -> i.asLong.get))
-  if version == 1 then return Ok(Learned(out.toVector.toMap, Map(), true, Map(), true))
-  val coreMembers = j.get("cores").flatMap(v -> v.asMembers) match
-    Some(ms) -> ms
-    None -> return Err("`cores` is not an object")
-  val cores = Buffer[(string, Vector[long])]()
-  for (k, v) in coreMembers
-    val items = v.asVector.getOrElse([])
-    if v.asVector.isEmpty || !items.forall(i -> centiOf(i).isDefined)
-      return Err(s"the cores of `$k` are not numbers of cores")
-    cores += (k, items.map(i -> centiOf(i).get))
-  if version == 2 then return Ok(Learned(out.toVector.toMap, cores.toVector.toMap, false, Map(), true))
-  val durationMembers = j.get("durations").flatMap(v -> v.asMembers) match
-    Some(ms) -> ms
-    None -> return Err("`durations` is not an object")
-  val durations = Buffer[(string, Vector[long])]()
-  for (k, v) in durationMembers
-    val items = v.asVector.getOrElse([])
-    if v.asVector.isEmpty || !items.forall(i -> i.asLong.exists(n -> n >= 0))
-      return Err(s"the durations of `$k` are not milliseconds")
-    durations += (k, items.map(i -> i.asLong.get))
-  Ok(Learned(out.toVector.toMap, cores.toVector.toMap, false, durations.toVector.toMap))
-
-// What `file` holds learned, or why it cannot be used (a missing file among the reasons).
-loadMemory(file: string) -> Result[Learned, string] = fs.readText(file) match
-  Ok(text) -> decodeMemory(text)
-  Err(e) -> Err(s"cannot be read: ${e.kind}")
-
-// Writes `learned` to `file` in one step. Each write has a temporary file of its own, so writers
-// never share one, and the rename leaves the whole of one write or of another, never a mixture.
-saveMemory(file: string, learned: Learned) -> Result[unit, IoError] =
-  writeAtomicVia(file, encodeMemory(learned), s"$file.tmp-${process.pid()}-${memoryWrites.add(1)}")
-
-private val memoryWrites: Atomic[long] = Atomic[long](0)
