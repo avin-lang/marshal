@@ -1,0 +1,258 @@
+module dev.avinlang.marshal.sched
+
+// The scheduler core: which queued jobs start now, which running jobs are preempted to make room for
+// a waiting one, and which one job is evicted under memory pressure. Pure: the daemon hands it the
+// jobs, what runs, the room held for waiting jobs, a platform reading and the time as plain values,
+// and carries out the actions it answers. It reads no clock and does no I/O, and it takes no
+// duration, ETA or deadline: no decision rests on how long anything is expected to run.
+//
+// - Order is level (critical, urgent, normal, low) then submission number, nothing else: no age.
+// - A job starts when it fits: its reservation fits the budget beside what running jobs hold
+//   (`max(reservation, measured)`) and the room nominated for other waiting jobs, the live check
+//   passes (the machine's free memory, less what running jobs reserved but have not touched, leaves
+//   `memFloor` beside it), the disk is not full, and no exclusive job stands in the way.
+// - A job that starts while an eligible job ahead of it does not fit is a borrower. A borrower is
+//   preemptible by a job ahead of it that became eligible before it started.
+// - Only the first eligible job in order that does not fit may preempt, and only borrowers it can
+//   preempt: the smallest prefix of them, lowest level then newest start first, that makes it fit,
+//   then each spared again in reverse whose survival still lets it fit. The room it will take is
+//   then nominated for it, so no borrower refills it while they stop.
+// - A job preempted or evicted once (`noBorrow`) never starts as a borrower again.
+// - An exclusive job is charged the whole budget and starts only when nothing runs; while it runs
+//   nothing starts.
+// - Under critical pressure, or with free memory below `killFloor`, nothing starts and one job is
+//   evicted (`evictionOrder`), at most one until the daemon's quiet instant has passed.
+// - Under warn pressure nothing starts. Unknown pressure (a failed reading) counts as normal.
+
+// A job's level, highest first in the order.
+data Level
+  Low
+  Normal
+  Urgent
+  Critical
+
+// The memory pressure the platform reports. `PressureUnknown` is a reading that failed.
+data Pressure
+  PressureNormal
+  PressureWarn
+  PressureCritical
+  PressureUnknown
+
+// A job not running. `seq` is the number it got at submission and keeps across a requeue;
+// `eligibleSince` is when it last became eligible, on the daemon's clock; `resv` its reservation in
+// bytes. `noBorrow` is set once it has been preempted or evicted. `held` is a job held by the user,
+// and `ready` says every job in its `--after` has ended as it requires (the daemon knows outcomes;
+// the core does not). A job is eligible while it is neither held nor unready.
+data Job(
+    id: long,
+    seq: long,
+    level: Level,
+    resv: long,
+    eligibleSince: long,
+    exclusive: bool = false,
+    noBorrow: bool = false,
+    held: bool = false,
+    ready: bool = true
+)
+
+// A running job: started at `startedAt` (the daemon's clock), using `measured` bytes now, a borrower
+// when it started while an eligible job ahead of it did not fit. `stopping` is a job already being
+// ended (preempted or evicted, within its grace): it still holds its memory until it is gone, and it
+// is never chosen again.
+data Running(job: Job, startedAt: long, measured: long, borrower: bool, stopping: bool = false)
+
+// What the platform reads of the machine: its pressure, the bytes it has available, and whether the
+// disk the jobs write to has room.
+data Reading(pressure: Pressure, available: long, diskOk: bool = true)
+
+// The scheduler's limits in bytes: the memory budget (the polite share already applied), the free
+// memory the live check keeps beside a starting job, and the free memory below which a job is evicted.
+data Config(budget: long, memFloor: long = 2147483648, killFloor: long = 1073741824)
+
+// Memory freed for waiting job `id` by preemption, held for it until it starts.
+data Nomination(id: long, memory: long)
+
+// What the daemon does. `Start` starts a job, recording whether it is a borrower. `Preempt` ends a
+// running job (SIGTERM, SIGKILL after the grace, requeued with `noBorrow`) for waiting job `forJob`.
+// `Nominate` sets the room held for waiting job `id` to `memory`, what it is charged when it starts
+// (`charge`). `Evict` ends one running job under pressure (requeued once with `noBorrow`). The
+// daemon drops a job's nomination when it starts or leaves the queue.
+data Action
+  Start(id: long, borrower: bool)
+  Preempt(id: long, forJob: long)
+  Nominate(id: long, memory: long)
+  Evict(id: long)
+
+// A level's place in the order: higher goes first.
+rank(l: Level) -> int
+rank(Low) = 0
+rank(Normal) = 1
+rank(Urgent) = 2
+rank(Critical) = 3
+
+// Whether `a` is ahead of `b`: a higher level, or the same level and submitted first.
+ahead(a: Job, b: Job) -> bool = rank(a.level) > rank(b.level) || (a.level == b.level && a.seq < b.seq)
+
+// `jobs` in the order: level descending, then submission number ascending.
+inOrder(jobs: Vector[Job]) -> Vector[Job] = jobs.sortWith(
+  (a, b) -> if ahead(a, b) then -1 else if ahead(b, a) then 1 else 0
+)
+
+// Whether a job is eligible to start: not held, and its `--after` jobs have ended as it requires.
+eligible(j: Job) -> bool = !j.held && j.ready
+
+// What admission charges a running job: its reservation, or what it is measured using where that is more.
+held(r: Running) -> long = larger(r.job.resv, r.measured)
+
+// Whether running job `r` may be preempted for waiting job `j`: a borrower behind `j` that started
+// after `j` became eligible. A start in the very instant `j` became eligible counts as after it: the
+// daemon records an event and runs its pass on one clock reading, so a borrower started by the pass
+// that the submission of `j` set off carries `j`'s own instant, and it started while `j` waited.
+preemptible(r: Running, j: Job) -> bool = r.borrower && ahead(j, r.job) && j.eligibleSince <= r.startedAt
+
+// What `j` is charged against the budget: an exclusive job reserves the whole of it.
+charge(j: Job, cfg: Config) -> long = if j.exclusive then cfg.budget else j.resv
+
+// `r` marked as being ended.
+stopped(r: Running) -> Running = Running(r.job, r.startedAt, r.measured, r.borrower, true)
+
+private larger(a: long, b: long) -> long = if a > b then a else b
+
+// Whether `j` fits beside `running` and the room nominated for other jobs, with the running jobs
+// whose ids are in `gone` counted as ended: their held memory leaves the accounting, and for the live
+// check their measured memory returns to what is available and what they reserved but had not
+// touched is no longer kept. Every term only grows as `gone` grows, so the fit is monotone in it.
+//
+// The live check compares against `j.resv` even for an exclusive job, which accounting charges the
+// whole budget: the live check counts the machine's real free memory, and asking it for the budget
+// plus the floor would hold an exclusive job for ever on a machine whose budget is most of its memory.
+//
+// The live check keeps the room nominated for other jobs as it keeps what running jobs reserved but
+// have not touched: the free memory a preempted job leaves is promised to the job it was preempted
+// for, and a borrower that took it would make that job fail the live check once its victims are gone.
+// This only refuses more than the bare rule, never less.
+fits(
+    j: Job,
+    running: Vector[Running],
+    gone: Vector[long],
+    nominated: Vector[Nomination],
+    reading: Reading,
+    cfg: Config
+) -> bool
+  val left = running.filter(r -> !gone.contains(r.job.id))
+  val freed = running.filter(r -> gone.contains(r.job.id)).map(r -> r.measured).sum
+  val heldSum = left.map(r -> held(r)).sum
+  val others = nominated.filter(n -> n.id != j.id).map(n -> n.memory).sum
+  val accounting = heldSum + others + charge(j, cfg) <= cfg.budget
+  val calm = reading.pressure == PressureNormal || reading.pressure == PressureUnknown
+  val untouched = left.map(r -> larger(0, r.job.resv - r.measured)).sum
+  val live = calm && reading.available + freed - untouched - others >= j.resv + cfg.memFloor
+  val exclusiveOk = !left.exists(r -> r.job.exclusive) && (!j.exclusive || left.isEmpty)
+  accounting && live && reading.diskOk && exclusiveOk
+
+// The order preemption victims are taken in: lowest level first, then newest start first.
+victimOrder(a: Running, b: Running) -> int
+  if a.job.level != b.job.level then return rank(a.job.level) - rank(b.job.level)
+  if a.startedAt != b.startedAt then return if a.startedAt > b.startedAt then -1 else 1
+  if a.job.seq > b.job.seq then -1 else if a.job.seq < b.job.seq then 1 else 0
+
+// The running jobs to preempt so that `j` fits, or none (empty) when it needs none or none would do.
+// Jobs already stopping count as gone: they are on their way out, so while they stop `j` asks for no
+// more victims when their going makes it fit. The set is a prefix of the jobs preemptible by `j` in
+// `victimOrder`, the shortest that makes `j` fit; then, in reverse, each victim whose survival still
+// lets `j` fit is spared. Since the fit is monotone in what is gone, no victim left in the set could
+// survive with `j` still fitting.
+minimalVictims(
+    j: Job,
+    running: Vector[Running],
+    nominated: Vector[Nomination],
+    reading: Reading,
+    cfg: Config
+) -> Vector[Running]
+  val stopping = running.filter(r -> r.stopping).map(r -> r.job.id)
+  if fits(j, running, stopping, nominated, reading, cfg) then return []
+  val candidates = running.filter(r -> !r.stopping && preemptible(r, j)).sortWith(victimOrder)
+  var k = 1
+  while k <= candidates.length && !fits(
+    j,
+    running,
+    stopping ++ candidates.take(k).map(r -> r.job.id),
+    nominated,
+    reading,
+    cfg
+  )
+    k = k + 1
+  if k > candidates.length then return []
+  var kept = candidates.take(k).map(r -> r.job.id)
+  for v in candidates.take(k).reverse
+    val without = kept.filter(id -> id != v.job.id)
+    if fits(j, running, stopping ++ without, nominated, reading, cfg) then kept = without
+  candidates.take(k).filter(r -> kept.contains(r.job.id))
+
+// The order jobs are evicted in: first those measured over their reservation, lowest level then
+// largest excess; then borrowers, then the rest, each lowest level then newest start.
+evictionOrder(a: Running, b: Running) -> int
+  val ga = evictionGroup(a)
+  val gb = evictionGroup(b)
+  if ga != gb then return ga - gb
+  if a.job.level != b.job.level then return rank(a.job.level) - rank(b.job.level)
+  if ga == 0
+    val ea = a.measured - a.job.resv
+    val eb = b.measured - b.job.resv
+    if ea != eb then return if ea > eb then -1 else 1
+  victimOrder(a, b)
+
+private evictionGroup(r: Running) -> int = if r.measured > r.job.resv then 0 else if r.borrower then 1 else 2
+
+// The one job to evict now, if any runs that is not already stopping.
+evictOne(running: Vector[Running]) -> Option[Running] =
+  running.filter(r -> !r.stopping).sortWith(evictionOrder).headOption
+
+// One pass of the scheduler: the actions to carry out now, in order. `nominated` is the room held for
+// waiting jobs; `now` is the daemon's clock, and `evictAfter` the instant before which no eviction is
+// made (the daemon sets it to its last eviction plus `evict_interval`). A start is counted against
+// the jobs started before it in the same pass.
+//
+// Only the first eligible job that does not fit preempts in a pass, so strict order (I3) is kept for
+// that job: a later job that does not fit could start only as a borrower while it stands behind one
+// that waits, so it claims nothing from a borrower until it is first.
+decide(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    nominated: Vector[Nomination],
+    reading: Reading,
+    cfg: Config,
+    now: long,
+    evictAfter: long = 0
+) -> Vector[Action]
+  if reading.pressure == PressureCritical || reading.available < cfg.killFloor
+    if now < evictAfter then return []
+    return evictOne(running).map(r -> Evict(r.job.id)).toList.toVector
+  if reading.pressure == PressureWarn then return []
+  val out = Buffer[Action]()
+  var live = running
+  var noms = nominated
+  var blockedAhead = false
+  for j in inOrder(jobs.filter(eligible))
+    // a job preempted or evicted once never borrows again
+    if j.noBorrow && blockedAhead then continue
+    if fits(j, live, [], noms, reading, cfg)
+      out += Start(j.id, blockedAhead)
+      live = live ++ [Running(j, now, 0, blockedAhead)]
+      noms = noms.filter(n -> n.id != j.id)
+      continue
+    if !blockedAhead
+      val victims = minimalVictims(j, live, noms, reading, cfg)
+      if victims.nonEmpty
+        for v in victims do out += Preempt(v.job.id, j.id)
+        // The nomination is the room `j` takes when it starts, not the memory its victims hold. Once
+        // they are gone `j` fits by construction, so that room is free; were only the victims' memory
+        // held, a borrower could start in the rest during their grace, `j` would no longer fit, and
+        // each grace could repeat that, so its wait would have no bound (I3).
+        val total = charge(j, cfg)
+        out += Nominate(j.id, total)
+        val ids = victims.map(v -> v.job.id)
+        live = live.map(r -> if ids.contains(r.job.id) then stopped(r) else r)
+        noms = noms.filter(n -> n.id != j.id) ++ [Nomination(j.id, total)]
+    blockedAhead = true
+  out.toVector
