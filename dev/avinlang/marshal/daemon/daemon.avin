@@ -49,6 +49,8 @@ import dev.avinlang.marshal.protocol.{
 import dev.avinlang.marshal.protocol.{Submitted, Ended, Found, Listing, Status, Done, Killed, Failed, Hi}
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Evict}
+import dev.avinlang.marshal.takeslot
+import dev.avinlang.marshal.protocol.{HolderView, TakeSlotView}
 
 // What the daemon's thread reads.
 data Message
@@ -60,12 +62,14 @@ data Message
   // what a measurement found at `atMs`: memory, processor samples and process groups by job id, the
   // machine's memory, and the least free disk (-1 unknown)
   Measured(
-      atMs: long,
-      sizes: Vector[(long, long)],
-      cpu: Vector[(long, Vector[CpuSample])],
-      groups: Vector[(long, Vector[long])],
-      reading: MemoryReading,
-      diskFree: long
+    atMs: long,
+    sizes: Vector[(long, long)],
+    cpu: Vector[(long, Vector[CpuSample])],
+    groups: Vector[(long, Vector[long])],
+    reading: MemoryReading,
+    diskFree: long,
+    // take-slot's live runs: pid and the bytes its tree uses
+    outside: Vector[(long, long)] = []
   )
   // a connection has written a reply
   Written
@@ -118,6 +122,19 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // a `stop --wait` or `restart --wait` waiting for its moment, with the reply it owes
   var stopWhenIdle: Option[Channel[Reply]] = None
   var restartWhenClear: Option[(string, Channel[Reply])] = None
+  // ---- take-slot.zsh's share (takeslot.avin) ----
+  // its directory, where it is shared
+  val slots: Option[takeslot.Dir] = takeslot.dirOf(process.env("MARSHAL_TAKE_SLOT_DIR"), config.takeSlot).map(
+    dir -> takeslot.Dir(dir, process.pid())
+  )
+  // its live runs: pid, when first seen (its arrival), bytes measured
+  var outside: Vector[(long, long, long)] = []
+  // the units written for each of marshal's running jobs, by pid
+  val written: MutableMap[long, long] = MutableMap[long, long]()
+  // the pid of marshal's critical job holding land.lock, 0 for none
+  var landingPid: long = 0
+  // who else holds land.lock, as `takeslot.Dir.landing` says: None for no one
+  var landingOther: Option[long] = None
 
   settings() -> learn.Settings = learn.Settings(config.defaultMem, config.budget)
 
@@ -137,7 +154,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     FromClient(request, reply) -> answer(request, reply)
     Exit(id, pid, status, cpuMs) -> exited(id, pid, status, cpuMs)
     Tick -> tick()
-    Measured(at, sizes, cpu, groups, r, disk) -> measured(at, sizes, cpu, groups, r, disk)
+    Measured(at, sizes, cpu, groups, r, disk, outside) ->
+      measured(at, sizes, cpu, groups, r, disk)
+      measuredOutside(at, outside)
     Written ->
       for program in execAfter.toList do become(program)
       if leaving then leave()
@@ -285,8 +304,21 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       nominations,
       running.length,
       queued.length,
-      diskFree
+      diskFree,
+      takeSlotView()
     )
+
+  // take-slot's share as a client sees it, where its directory is shared.
+  takeSlotView() -> Option[TakeSlotView] = slots.map(d ->
+    val holders = outside.map(o -> HolderView(o.0, o.2, takeslot.charged(o.2, config.defaultMem)))
+    val job = jobs.values.find(j -> landingPid != 0 && alive(j.state) && j.pid == landingPid).map(j -> j.id)
+    TakeSlotView(
+      d.dir,
+      holders.map(h -> h.charged).sum,
+      holders,
+      if landingPid != 0 then landingPid else landingOther.getOrElse(0),
+      job.getOrElse(0)
+    ))
 
   pressureName() -> string = schedReading().pressure match
     sched.PressureNormal -> "normal"
@@ -343,6 +375,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // ---- starting, stopping, ending ----
 
   start(j: Job, borrower: bool)
+    // a critical job takes the landing lane first; one taken since the pass looked waits for the next
+    val takesLanding = slots.isDefined && j.level == "critical" && landingPid == 0
+    if takesLanding && !slots.get.takeLanding() then return
     val t = now()
     val n = niceOf(j.level, j.spec.exclusive)
     val argv = j.spec.argv
@@ -379,9 +414,13 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         j.pgid = child.group().getOrElse(j.pid)
         // waited for by pid from here on, so the daemon can hand it to its next image
         val _ = child.detach()
+        if takesLanding
+          slots.get.landed(j.pid)
+          landingPid = j.pid
         record("started", j)
         awaitExit(j.id, j.pid)
       Err(e) ->
+        if takesLanding then slots.get.releaseLanding(0)
         val _ = fs.appendText(j.log, s"marshal: could not start `${argv(0)}` in ${j.spec.dir}: ${e.message}\n")
         record("started", j)
         finish(j, learn.Exited, 127)
@@ -539,10 +578,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     measuring = true
     val snapshot = jobs.values.filter(j -> alive(j.state) && j.pgid > 0).map(j -> (j.id, j.pgid, j.known)).toVector
     val dirs = ([home] ++ jobs.values.filter(j -> j.state != "ended").map(j -> j.spec.dir).toVector).distinct
+    val ours = jobs.values.filter(j -> alive(j.state) && j.pid > 0).map(j -> j.pid).toVector
+    val shared = slots
     val events = self.events
     val home = self.home
     spawn(() ->
       val table = marshal.processTimes()
+      val outside = shared.map(d -> d.holders(ours)).getOrElse([]).map(
+        pid -> (pid, marshal.residentOf(takeslot.treeOf(table, pid), p -> Native.footprint(p)))
+      )
       val at = time.now().epochMillis
       val sizes = Buffer[(long, long)]()
       val cpu = Buffer[(long, Vector[CpuSample])]()
@@ -555,7 +599,13 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         groups += (id, tree.groups)
       val r = marshal.readMemory()
       val disk = marshal.diskFree(dirs).getOrElse(-1)
-      events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk)))
+      events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk, outside)))
+
+  // take-slot's live runs as measured at `at` (pid, bytes): a run seen before keeps its arrival, one
+  // not found any more has ended and is charged no longer.
+  measuredOutside(at: long, found: Vector[(long, long)])
+    val before = outside
+    outside = found.map(f -> (f.0, before.find(o -> o.0 == f.0).map(o -> o.1).getOrElse(at), f.1))
 
   measured(
       at: long,
@@ -593,7 +643,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       sched.PressureUnknown
     else sched.PressureNormal
     val available = if reading.available < 0 then long.MaxValue / 4 else reading.available
-    sched.Reading(level, available, !marshal.diskLow(diskFree, config.diskMin))
+    sched.Reading(level, available, !marshal.diskLow(diskFree, config.diskMin), landingOther.isEmpty)
 
   // ---- the pass ----
 
@@ -623,14 +673,21 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   holdsAll() -> bool = paused || stopWhenIdle.isDefined || restartWhenClear.isDefined
 
+  // The running jobs as the scheduler sees them, take-slot's live runs among them.
+  schedRunningAll() -> Vector[sched.Running] =
+    jobs.values.filter(j -> alive(j.state)).map(j -> schedRunning(j)).toVector ++ outside.map(
+      o -> outsideRunning(o.0, o.1, o.2, config.defaultMem)
+    )
+
   pass()
     settleWaiting()
+    lookAtLanding()
     val t = now()
     val cfg = sched.Config(config.budget, config.memFloor, config.killFloor)
     val r = schedReading()
     val res = standing()
     val queued = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, holdsAll())).toVector
-    val running = jobs.values.filter(j -> alive(j.state)).map(j -> schedRunning(j)).toVector
+    val running = schedRunningAll()
     val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
     val actions = sched.decide(
       queued,
@@ -655,12 +712,70 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         Evict(id) ->
           evictAfter = t + config.evictIntervalMs
           stopJob(jobs(id), learn.Evicted, config.preemptGraceMs)
+    shareSlots()
     explain(cfg, r, res)
     checkMoments()
 
+  // ---- take-slot ----
+
+  // Reads who holds land.lock: one of marshal's running critical jobs (taken over after a restart),
+  // or someone else (`landingOther`), whom a critical job waits for.
+  lookAtLanding()
+    landingOther = None
+    val d = slots match
+      Some(x) -> x
+      None -> return
+    val critical = jobs.values.filter(
+      j -> alive(j.state) && j.level == "critical" && j.pid > 0
+    ).map(j -> j.pid).toVector
+    d.landing() match
+      Some(p) if critical.contains(p) -> landingPid = p
+      Some(p) -> landingOther = Some(p)
+      None -> ()
+
+  // What marshal's running job `j` weighs in take-slot's units: the peak cores learned for its key,
+  // or those it has used so far where more.
+  unitsOf(j: Job) -> long =
+    takeslot.unitsFor(larger(if j.learnKey.isEmpty then -1 else learn.coresOf(learned, j.learnKey), j.cores))
+
+  // Brings take-slot's files in line with marshal's running jobs: each one that is not critical is
+  // registered with its units (`unitsOf`), and one that has ended is not; land.lock is held while a
+  // critical job runs, in one of their pids, and released once none does.
+  shareSlots()
+    val d = slots match
+      Some(x) -> x
+      None -> return
+    val live = jobs.values.filter(j -> alive(j.state) && j.pid > 0).toVector
+    val critical = live.filter(j -> j.level == "critical").map(j -> j.pid)
+    val want = live.filter(j -> j.level != "critical").map(j -> (j.pid, unitsOf(j)))
+    val gone = written.keys.toVector.filter(p -> !want.exists(w -> w.0 == p))
+    val changed = want.filter(w -> written.get(w.0) != Some(w.1))
+    if gone.nonEmpty || changed.nonEmpty
+      d.lock()
+      for p in gone
+        d.unregister(p)
+        written.remove(p)
+      for (p, u) in changed
+        d.register(p, u)
+        written(p) = u
+      d.unlock()
+    if critical.isEmpty
+      if landingPid != 0 then d.releaseLanding(landingPid)
+      landingPid = 0
+    elif !critical.contains(landingPid)
+      // its holder has ended while another critical job runs, or a restart took the jobs over
+      landingPid = 0
+      d.landing() match
+        Some(p) if critical.contains(p) -> landingPid = p
+        Some(_) -> ()
+        None ->
+          if d.takeLanding()
+            d.landed(critical(0))
+            landingPid = critical(0)
+
   // Sets every queued job's WHY after a pass.
   explain(cfg: sched.Config, r: sched.Reading, res: Option[SavedReservation])
-    val running = jobs.values.filter(j -> alive(j.state)).map(j -> schedRunning(j)).toVector
+    val running = schedRunningAll()
     val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
     val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector
     var blocker: Option[long] = None
@@ -768,8 +883,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         )
     dirty = true
 
-  // Ends the daemon, its state saved.
+  // Ends the daemon, its state saved, and take-slot's files left naming only jobs still running.
   leave()
+    shareSlots()
     save()
     val _ = fs.remove(home + "/sock")
     finished = true

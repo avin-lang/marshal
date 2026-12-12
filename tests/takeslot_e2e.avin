@@ -1,0 +1,195 @@
+module tests
+
+// Sharing take-slot.zsh's directory, end to end through the executable under test: a live take-slot
+// run is measured and charged against the memory budget and a dead one ignored; marshal's running
+// jobs are written into take-slot's units and removed when they end; a critical job holds land.lock
+// while it runs, through success, failure, a kill and a restart, and waits while take-slot holds it;
+// and take-slot.zsh itself waits for marshal's units. Each daemon has a 10G budget, so a take-slot
+// run, charged at least default_mem (8G), leaves 2G.
+import avin.fs
+import avin.process
+import avin.process.{Command, ExitStatus}
+import avin.threads
+import avin.threads.{Atomic, spawn}
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.marshal.protocol.{StatusView, TakeSlotView}
+
+private val tsGi: long = 1073741824
+
+// The take-slot directory of `home`'s daemon.
+tsSlots(home: string) -> string = home + "/take-slot"
+
+// A home whose daemon, started here, shares `tsSlots(home)`. `before` runs first, to lay files down
+// for the daemon to find.
+tsHome(before: (string) -> unit = _ -> ()) -> string
+  val home = newHome(SmallConfig)
+  fs.createDirAll(tsSlots(home) + "/slot-units").ok.get
+  before(home)
+  val r = mWith(home, [("MARSHAL_TAKE_SLOT_DIR", tsSlots(home))], "status")
+  assert(r.code == 0, r.out)
+  home
+
+// take-slot's share as `status --json` gives it.
+tsShare(home: string) -> TakeSlotView
+  val r = m(home, "status", "--json")
+  assert(r.code == 0, r.out)
+  json.decode[StatusView](r.out.trim).ok.get.takeSlot.get
+
+// A process that lives until it is killed, standing for a take-slot run; answers its pid.
+tsProcess() -> long
+  val child = Command("sleep", "120").start().ok.get
+  val pid = child.pid()
+  spawn(() -> child.waitFor())
+  pid
+
+tsStop(pid: long)
+  val _ = process.signal(pid, 9)
+
+// The pids take-slot's directory holds units for.
+tsHeld(home: string) -> Vector[string] = fs.listDir(tsSlots(home) + "/slot-units").getOrElse([]).sorted
+
+// The pid land.lock names, "" where there is no lock.
+tsLanding(home: string) -> string = fs.readText(tsSlots(home) + "/land.lock/pid").getOrElse("").trim
+
+@test("take-slot: a live run is charged max(measured, default_mem) and holds back a job that no longer fits")
+tsHolderCharged()
+  val holder = tsProcess()
+  defer tsStop(holder)
+  val home = tsHome(h -> fs.writeText(tsSlots(h) + s"/slot-units/$holder", "4\n").ok.get)
+  defer cleanUp(home)
+  assert(within(6000, () -> tsShare(home).holders.length == 1), m(home, "status").out)
+  val share = tsShare(home)
+  assertEq(share.holders(0).pid, holder)
+  assertEq(share.charged, 8 * tsGi)
+  val id = sleeper(home, "--mem", "3G")
+  threads.sleep(millis(3000))
+  val v = view(home, id)
+  assertEq(v.state, "queued")
+  assertEq(v.why, "blocked (needs 3.0G, 2.0G free; take-slot holds 8.0G)")
+  assert(m(home, "ls").out.contains("take-slot: 1 run charged 8.0G"), m(home, "ls").out)
+  assert(m(home, "status").out.contains("take-slot: 1 run charged 8.0G"), m(home, "status").out)
+  // a job that fits beside it starts
+  val small = sleeper(home, "--mem", "1G")
+  assert(reaches(home, small, "running"), m(home, "ls").out)
+  tsStop(holder)
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  assertEq(tsShare(home).holders, [])
+  assertEq(m(home, "kill", "--all").code, 0)
+
+@test("take-slot: a units file whose process has died is ignored")
+tsDeadIgnored()
+  val home = tsHome(h -> fs.writeText(tsSlots(h) + s"/slot-units/$NoProcess", "12\n").ok.get)
+  defer cleanUp(home)
+  val id = sleeper(home, "--mem", "9G")
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  assertEq(tsShare(home).holders, [])
+  assertEq(tsShare(home).charged, long(0))
+  assertEq(m(home, "kill", id.toString()).code, 0)
+
+@test("take-slot: a running job is written into take-slot's units and removed when it ends; a critical one is not")
+tsUnitsWritten()
+  val home = tsHome()
+  defer cleanUp(home)
+  val id = sleeper(home, "--mem", "1G")
+  assert(reaches(home, id, "running"))
+  val pid = view(home, id).pid
+  assert(within(3000, () -> tsHeld(home) == [pid.toString()]), tsHeld(home).mkString(" "))
+  // nothing learned and sleep uses no processor: the least weight, 1 unit
+  assertEq(fs.readText(tsSlots(home) + s"/slot-units/$pid").ok.get, "1\n")
+  assert(!fs.exists(tsSlots(home) + "/slot-units.mutex"), "the mutex was left held")
+  // marshal's own job is not charged as take-slot's
+  threads.sleep(millis(2500))
+  assertEq(tsShare(home).holders, [])
+  assertEq(m(home, "kill", id.toString()).code, 0)
+  m(home, "wait", id.toString())
+  assert(within(3000, () -> tsHeld(home).isEmpty), tsHeld(home).mkString(" "))
+  val crit = sleeper(home, "--critical", "--mem", "1G")
+  assert(reaches(home, crit, "running"))
+  threads.sleep(millis(500))
+  assertEq(tsHeld(home), [])
+  assertEq(m(home, "kill", crit.toString()).code, 0)
+
+@test("take-slot: a critical job holds land.lock while it runs and releases it on success, failure and a kill")
+tsCriticalLanding()
+  val home = tsHome()
+  defer cleanUp(home)
+  val lock = tsSlots(home) + "/land.lock/pid"
+  // each job checks that land.lock names it, after the daemon has had a moment to write it
+  val check = "sleep 1; test \"$(cat " + lock + ")\" = \"$$\""
+  assertEq(m(home, "run", "--critical", "--mem", "1G", "--", "sh", "-c", check).code, 0)
+  assert(!fs.exists(tsSlots(home) + "/land.lock"), "land.lock outlived a success")
+  assertEq(m(home, "run", "--critical", "--mem", "1G", "--", "sh", "-c", check + " && exit 3").code, 3)
+  assert(!fs.exists(tsSlots(home) + "/land.lock"), "land.lock outlived a failure")
+  val id = sleeper(home, "--critical", "--mem", "1G")
+  assert(reaches(home, id, "running"))
+  val pid = view(home, id).pid
+  assertEq(tsLanding(home), pid.toString())
+  assertEq(tsShare(home).landingJob, id)
+  assert(m(home, "status").out.contains(s"land.lock held by #$id"), m(home, "status").out)
+  assertEq(m(home, "kill", id.toString()).code, 0)
+  m(home, "wait", id.toString())
+  assert(!fs.exists(tsSlots(home) + "/land.lock"), "land.lock outlived a kill")
+  assertEq(tsShare(home).landing, long(0))
+
+@test("take-slot: a restart keeps a critical job's land.lock, and its end after the restart releases it")
+tsLandingAcrossRestart()
+  val home = tsHome()
+  defer cleanUp(home)
+  val id = sleeper(home, "--critical", "--mem", "1G")
+  assert(reaches(home, id, "running"))
+  val pid = view(home, id).pid
+  val r = m(home, "restart", "--force")
+  assert(r.code == 0, r.out)
+  assertEq(view(home, id).state, "running")
+  assertEq(tsLanding(home), pid.toString())
+  assert(within(3000, () -> tsShare(home).landingJob == id), m(home, "status").out)
+  assertEq(m(home, "kill", id.toString()).code, 0)
+  m(home, "wait", id.toString())
+  assert(within(3000, () -> !fs.exists(tsSlots(home) + "/land.lock")), "land.lock outlived the job")
+
+@test("take-slot: while take-slot's landing holds land.lock a critical job waits, and other jobs do not")
+tsTakeSlotLandingFirst()
+  val other = tsProcess()
+  defer tsStop(other)
+  val home = tsHome(h ->
+    fs.createDir(tsSlots(h) + "/land.lock").ok.get
+    fs.writeText(tsSlots(h) + "/land.lock/pid", s"$other\n").ok.get)
+  defer cleanUp(home)
+  val crit = sleeper(home, "--critical", "--mem", "1G")
+  val normal = sleeper(home, "--mem", "1G")
+  assert(reaches(home, normal, "running"))
+  assertEq(view(home, crit).state, "queued")
+  assert(within(3000, () -> view(home, crit).why == "land.lock held by take-slot"), view(home, crit).why)
+  assertEq(tsShare(home).landing, other)
+  assertEq(tsShare(home).landingJob, long(0))
+  tsStop(other)
+  assert(reaches(home, crit, "running"), m(home, "ls").out)
+  assertEq(tsLanding(home), view(home, crit).pid.toString())
+  assertEq(m(home, "kill", "--all", "--include-critical").code, 0)
+
+// The take-slot script marshal shares with; $TAKE_SLOT overrides.
+tsScript() -> string = process.env("TAKE_SLOT").getOrElse("/Users/ed/dev/sysl-lang/sysl/.claude/scripts/take-slot.zsh")
+
+@test("take-slot: take-slot.zsh waits while marshal's units fill its budget, and runs once the job ends")
+tsScriptWaits()
+  val home = tsHome()
+  defer cleanUp(home)
+  val id = sleeper(home, "--mem", "1G")
+  assert(reaches(home, id, "running"))
+  assert(within(3000, () -> tsHeld(home).length == 1))
+  val child = Command("zsh", tsScript(), home, "touch", "marker").withEnv("SLOT_LOCKDIR", tsSlots(home)).withEnv(
+    "SLOT_BUDGET",
+    "1"
+  ).withEnv("SLOT_UNITS", "1").toFile(home + "/take-slot.out").errorsToOutput().start().ok.get
+  val code = Atomic(-1)
+  spawn(() ->
+    code.store(child.waitFor() match
+      Ok(ExitStatus.Exited(n)) -> n
+      _ -> 125))
+  threads.sleep(millis(3000))
+  assert(!fs.exists(home + "/marker"), "take-slot ran over marshal's units")
+  assertEq(m(home, "kill", id.toString()).code, 0)
+  assert(within(20000, () -> code.load() >= 0), "take-slot never took its slot")
+  assertEq(code.load(), 0)
+  assert(fs.exists(home + "/marker"))

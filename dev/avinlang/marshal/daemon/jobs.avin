@@ -118,6 +118,20 @@ schedJob(j: Job, held: bool) -> sched.Job =
 schedRunning(j: Job) -> sched.Running =
   sched.Running(schedJob(j, false), j.startedAt, j.measured, j.borrower, j.state == "stopping")
 
+// The scheduler's view of the live take-slot run `pid`, first seen at `since` and measured using
+// `measured` bytes: a normal run by its arrival that reserves `defaultMem`, so it is charged
+// `max(measured, defaultMem)`; never a borrower, and outside, so it is never preempted or evicted. Its
+// id is the pid negated, which no job of marshal's has.
+outsideRunning(pid: long, since: long, measured: long, defaultMem: long) -> sched.Running =
+  sched.Running(
+    sched.Job(-pid, since, sched.Normal, defaultMem, since, false, false, false, true, "take-slot"),
+    since,
+    measured,
+    false,
+    false,
+    true
+  )
+
 // A job as a client sees it.
 viewOf(j: Job) -> JobView =
   JobView(
@@ -199,10 +213,14 @@ whyOf(
   if reading.pressure == sched.PressureWarn then return "pressure (warn)"
   if reading.pressure == sched.PressureCritical then return "pressure (critical)"
   if !reading.diskOk then return "disk low"
+  if j.level == sched.Critical && !reading.landingFree then return "land.lock held by take-slot"
   for n in nomination.toList
     return if n.victims.isEmpty then "nominated" else s"nominated (preempting ${n.victims.map(v -> s"#$v").mkString(", ")})"
   for r in running.filter(r -> r.job.exclusive).headOption.toList do return s"exclusive #${r.job.id} running"
-  if j.exclusive && running.nonEmpty then return s"exclusive: ${running.length} running"
+  if j.exclusive && running.nonEmpty
+    val outside = running.count(r -> r.outside)
+    val mine = running.length - outside
+    return if outside == 0 then s"exclusive: $mine running" else s"exclusive: $mine running, $outside of take-slot"
   val borrows = blocker.isDefined || reservedFor.exists(o -> o != j.owner)
   if j.noBorrow && borrows
     for o in reservedFor.toList
@@ -211,12 +229,14 @@ whyOf(
   val held = running.map(r -> sched.held(r)).sum
   val others = noms.filter(n -> n.id != j.id).map(n -> n.memory).sum
   val free = cfg.budget - held - others
+  val outsideHeld = running.filter(r -> r.outside).map(r -> sched.held(r)).sum
+  val takeSlot = if outsideHeld > 0 then s"; take-slot holds ${sizeText(outsideHeld)}" else ""
   if sched.charge(
     j,
     cfg
-  ) > free then return s"blocked (needs ${sizeText(sched.charge(j, cfg))}, ${sizeText(free)} free)"
+  ) > free then return s"blocked (needs ${sizeText(sched.charge(j, cfg))}, ${sizeText(free)} free$takeSlot)"
   val untouched = running.map(r -> if r.job.resv > r.measured then r.job.resv - r.measured else 0).sum
   val machine = reading.available - untouched - others
-  if machine < j.resv + cfg.memFloor then return s"blocked (machine: ${sizeText(machine)} free)"
+  if machine < j.resv + cfg.memFloor then return s"blocked (machine: ${sizeText(machine)} free$takeSlot)"
   for b in blocker.toList do return s"behind #$b"
   "starting"

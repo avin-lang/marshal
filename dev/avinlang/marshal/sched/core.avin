@@ -59,12 +59,14 @@ data Job(
 // A running job: started at `startedAt` (the daemon's clock), using `measured` bytes now, a borrower
 // when it started while an eligible job ahead of it did not fit. `stopping` is a job already being
 // ended (preempted or evicted, within its grace): it still holds its memory until it is gone, and it
-// is never chosen again.
-data Running(job: Job, startedAt: long, measured: long, borrower: bool, stopping: bool = false)
+// is never chosen again. `outside` is a run marshal did not start and cannot stop (a take-slot.zsh
+// holder): it is charged as any running job, but never preempted or evicted.
+data Running(job: Job, startedAt: long, measured: long, borrower: bool, stopping: bool = false, outside: bool = false)
 
-// What the platform reads of the machine: its pressure, the bytes it has available, and whether the
-// disk the jobs write to has room.
-data Reading(pressure: Pressure, available: long, diskOk: bool = true)
+// What the platform reads of the machine: its pressure, the bytes it has available, whether the
+// disk the jobs write to has room, and whether the landing lane (take-slot.zsh's `land.lock`) is free
+// of anyone but marshal's own critical jobs: a critical job starts only while it is.
+data Reading(pressure: Pressure, available: long, diskOk: bool = true, landingFree: bool = true)
 
 // The scheduler's limits in bytes: the memory budget (the polite share already applied), the free
 // memory the live check keeps beside a starting job, and the free memory below which a job is evicted.
@@ -170,7 +172,8 @@ fits(
   val untouched = left.map(r -> larger(0, r.job.resv - r.measured)).sum
   val live = calm && reading.available + freed - untouched - others >= j.resv + cfg.memFloor
   val exclusiveOk = !left.exists(r -> r.job.exclusive) && (!j.exclusive || left.isEmpty)
-  accounting && live && reading.diskOk && exclusiveOk
+  val landingOk = j.level != Critical || reading.landingFree
+  accounting && live && reading.diskOk && exclusiveOk && landingOk
 
 // The order preemption victims are taken in: lowest level first, then newest start first.
 victimOrder(a: Running, b: Running) -> int
@@ -194,7 +197,9 @@ minimalVictims(
 ) -> Vector[Running]
   val stopping = running.filter(r -> r.stopping).map(r -> r.job.id)
   if fits(j, running, stopping, nominated, reading, cfg) then return []
-  val candidates = running.filter(r -> !r.stopping && preemptibleUnder(r, j, reservation)).sortWith(victimOrder)
+  val candidates = running.filter(
+    r -> !r.stopping && !r.outside && preemptibleUnder(r, j, reservation)
+  ).sortWith(victimOrder)
   var k = 1
   while k <= candidates.length && !fits(
     j,
@@ -227,9 +232,9 @@ evictionOrder(a: Running, b: Running) -> int
 
 private evictionGroup(r: Running) -> int = if r.measured > r.job.resv then 0 else if r.borrower then 1 else 2
 
-// The one job to evict now, if any runs that is not already stopping.
+// The one job to evict now, if any runs that is not already stopping and is marshal's own.
 evictOne(running: Vector[Running]) -> Option[Running] =
-  running.filter(r -> !r.stopping).sortWith(evictionOrder).headOption
+  running.filter(r -> !r.stopping && !r.outside).sortWith(evictionOrder).headOption
 
 // One pass of the scheduler: the actions to carry out now, in order. `nominated` is the room held for
 // waiting jobs; `now` is the daemon's clock, and `evictAfter` the instant before which no eviction is
