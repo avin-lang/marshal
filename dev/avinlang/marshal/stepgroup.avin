@@ -9,6 +9,7 @@ module dev.avinlang.marshal
 // A job is more than its groups: what it runs may start processes in groups of their own, and
 // those are found by parent pid in one listing of the machine's processes (`jobTree`). Every
 // measurement and every signal reaches that whole tree.
+import avin.c.{Errno, ESRCH}
 import avin.collections.mutable.{Map as MutableMap, Set as MutableSet}
 import avin.fs
 import avin.process
@@ -108,17 +109,54 @@ jobResident(tree: JobTree) -> long
 
 // The processor time each of a job's processes (`tree`) has used, with its parent, from `table`
 // (`processTimes`). Where `asked` (`measuredByRusage`), each process's own time and its reaped
-// children's are asked of the kernel (`processCpu`), so what short programs used counts through the
-// process that reaped them; a process that cannot be asked keeps the listing's time. Otherwise the
-// listing's time is all there is, as a test's stand-in for `ps` gives it.
-jobCpu(tree: JobTree, table: Vector[GroupedCpu], asked: bool = true) -> Vector[CpuSample] =
-  table.filter(g -> tree.pids.contains(g.sample.pid)).map(
-    g ->
-      val s = g.sample
-      val listed: (long, long) = (s.cpu, 0)
-      val (own, reaped) = if asked then processCpu(s.pid).getOrElse(listed) else listed
-      CpuSample(s.pid, own, reaped, g.ppid)
-  )
+// children's are asked of the kernel (`ask`, `processCpuAsked`), so what short programs used counts
+// through the process that reaped them. The listing is older than the answers, so:
+// - a process that has ended since the listing (`ESRCH`) is left out, as the ended process it is:
+//   its listed time beside a parent that has already reaped it would count all it ever used twice
+//   (`cpuCounted` takes what it was last seen using off its parent's growth);
+// - a parent is asked before its children, so no answer of a parent holds the time of a child
+//   that was still running when the child itself answered;
+// - a process that may not be asked (another user's) keeps the listing's time.
+// Where not `asked` the listing's time is all there is, as a test's stand-in for `ps` gives it.
+jobCpu(
+    tree: JobTree,
+    table: Vector[GroupedCpu],
+    asked: bool = true,
+    ask: long -> Result[(long, long), Errno] = processCpuAsked
+) -> Vector[CpuSample]
+  val out = Buffer[CpuSample]()
+  for g in parentsFirst(table.filter(g -> tree.pids.contains(g.sample.pid)))
+    val s = g.sample
+    if !asked
+      out += CpuSample(s.pid, s.cpu, 0, g.ppid)
+      continue
+    ask(s.pid) match
+      Ok((own, reaped)) -> out += CpuSample(s.pid, own, reaped, g.ppid)
+      Err(ESRCH) -> ()
+      Err(_) -> out += CpuSample(s.pid, s.cpu, 0, g.ppid)
+  out.toVector
+
+// `rows` with every process after its parent, where the parent is among them: by how many of its
+// ancestors are in `rows`, processes of one depth in the order they came.
+parentsFirst(rows: Vector[GroupedCpu]) -> Vector[GroupedCpu]
+  val parent = rows.map(g -> (g.sample.pid, g.ppid)).toMap
+  val depth = (pid: long) ->
+    var at = pid
+    var n = 0
+    while n <= rows.length && parent.contains(at)
+      at = parent(at)
+      n += 1
+    n
+  val byDepth = MutableMap[int, Buffer[GroupedCpu]]()
+  for g in rows
+    val d = depth(g.sample.pid)
+    byDepth.get(d) match
+      Some(b) -> b += g
+      None ->
+        val b = Buffer[GroupedCpu]()
+        b += g
+        byDepth(d) = b
+  byDepth.keys.toVector.sorted.flatMap(d -> byDepth(d).toVector)
 
 // Whether a job's processor time is asked of the kernel: always, but where a test's stand-in for
 // `ps` says what each process used.

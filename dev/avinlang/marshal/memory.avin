@@ -469,7 +469,7 @@ holding(reserved: long, peak: long) -> long = if peak > reserved then peak else 
 // restart, an upgrade and `marshal clean` trimming the event log: the memory peaks, the peak cores
 // (cores.avin) and the durations of the runs that succeeded (eta.avin), each by key:
 //
-//   {"version": 5, "peaks": {"<key>": [bytes, ...], ...}, "cores": {"<key>": [1.25, ...], ...},
+//   {"version": 6, "peaks": {"<key>": [bytes, ...], ...}, "cores": {"<key>": [1.25, ...], ...},
 //    "durations": {"<key>": [milliseconds, ...], ...}}
 //
 // Each key is one of learning.avin's (`chainKeys`: a `memoryKey`, a `memoryDirKey`, a `normKey` or a
@@ -480,18 +480,22 @@ holding(reserved: long, peak: long) -> long = if peak > reserved then peak else 
 // that name: a file of version 1, 2 or 3 keeps every key but those (`isScriptKey`), and the
 // scripts' history is learned again, under its new keys, from what the event log still has
 // (`staleScripts`). Before version 5 there were no project keys, so a file before version 5 takes
-// every project key's peaks, cores and durations from the event log (`staleProjects`). A file of
+// every project key's peaks, cores and durations from the event log (`staleProjects`). Before
+// version 6 a run's cores could be over-read (cores.avin's `overRead`), and the file does not say
+// which of its levels were: a file before version 6 takes all its cores from the event log, whose
+// records show it (`staleCores`). A file of
 // another version, or one that does not read, is not used: the daemon learns everything again from
 // the event log.
-val MemoryFileVersion: long = 5
+val MemoryFileVersion: long = 6
 
 val MemoryKept: int = 20
 
 // `peaks` in bytes, `cores` in hundredths of a core and `durations` in milliseconds, by key, oldest
 // first. `fromVersion1` says they were read from a version 1 file, which kept no cores,
 // `withoutDurations` from a file of version 1 or 2, which kept no durations, `staleScripts` from a
-// file before version 4, whose scripts' keys were left out, and `staleProjects` from a file before
-// version 5, which kept no project keys.
+// file before version 4, whose scripts' keys were left out, `staleProjects` from a file before
+// version 5, which kept no project keys, and `staleCores` from a file before version 6, whose cores
+// may be over-read.
 data Learned(
     peaks: Map[string, Vector[long]],
     cores: Map[string, Vector[long]],
@@ -499,7 +503,8 @@ data Learned(
     durations: Map[string, Vector[long]] = Map(),
     withoutDurations: bool = false,
     staleScripts: bool = false,
-    staleProjects: bool = false
+    staleProjects: bool = false,
+    staleCores: bool = false
 )
 
 // Whether `key` is learned under a script's signature (a shell, an interpreter or a program that
@@ -521,7 +526,8 @@ private entriesWhere(table: Map[string, Vector[long]], keep: (string) -> bool) -
   out.toVector.toMap
 
 // What a file of `version` holds, as this version learns it: before version 4, without the keys
-// of scripts; before version 5, with its project keys still to be learned.
+// of scripts; before version 5, with its project keys still to be learned; before version 6, with
+// all its cores still to be learned.
 private upgraded(learned: Learned, version: long) -> Learned
   if version >= MemoryFileVersion then return learned
   if version >= 4 then return Learned(
@@ -531,6 +537,7 @@ private upgraded(learned: Learned, version: long) -> Learned
     learned.durations,
     learned.withoutDurations,
     learned.staleScripts,
+    version < 5,
     true
   )
   val keep = (k: string) -> !isScriptKey(k)
@@ -541,13 +548,14 @@ private upgraded(learned: Learned, version: long) -> Learned
     entriesWhere(learned.durations, keep),
     learned.withoutDurations,
     true,
+    true,
     true
   )
 
 // `learned` from a file before version 5 completed by what the event log teaches (`recovered`):
 // of the scripts a file before version 4 left out, and of every project key; where a table is
-// learned whole from the event log (a version 1 file's cores, a version 1 or 2 file's durations) it
-// is taken whole. A current file is used as it is.
+// learned whole from the event log (the cores of a file before version 6, a version 1 or 2 file's
+// durations) it is taken whole. A current file is used as it is.
 withRecovered(
     learned: Learned,
     peaks: Map[string, Vector[long]],
@@ -555,7 +563,7 @@ withRecovered(
     durations: Map[string, Vector[long]]
 ) -> Learned
   val scripts = (k: string) -> isScriptKey(k)
-  val c = if learned.fromVersion1 then cores elif learned.staleScripts then learned.cores ++ entriesWhere(
+  val c = if learned.fromVersion1 || learned.staleCores then cores elif learned.staleScripts then learned.cores ++ entriesWhere(
     cores,
     scripts
   ) else learned.cores

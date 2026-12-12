@@ -84,7 +84,7 @@ learns under. All three are absent from an older daemon or log. `units_asked` (a
 present only on a job that gave units and weighs the fewer its command's runs teach: `units_asked`
 is what it gave. `cores` is how many cores a running job kept busy over the last two
 seconds, `peak_cores` the most it has, `held_cores` the level three quarters of its samples were at
-or below, and `cpu_ms` the processor time measured; `cores` is present only on a running job that has
+or below, or their mean where that is more, and `cpu_ms` the processor time measured; `cores` is present only on a running job that has
 been measured, `peak_cores`, `held_cores` and `cpu_ms` on any job that has (an ending event's
 `held_cores` is what units are learned from, and its `peak_cores` where an event written before held
 levels has no `held_cores`).

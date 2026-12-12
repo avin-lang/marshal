@@ -56,7 +56,9 @@ machineEventLine(ts: long, event: string, members: Vector[(string, Json)]) -> st
 //   none); an event without a command teaches its kind in its project only.
 // - `cores`: the `held_cores` of every clean run's ending event that has one, and the `peak_cores`
 //   of one written before held levels were, in hundredths of a core, oldest first, kept under the
-//   same keys as `peaks`: what units are learned from when `memory.json` cannot be used.
+//   same keys as `peaks`: what units are learned from when `memory.json` cannot be used. A run
+//   whose record is over-read for a machine of `ncpu` processors (cores.avin's `overRead`) teaches
+//   no cores; its peak memory and its duration are learned as any run's.
 // - `durations`: the run time of each job that exited 0 (but one whose `deadline_from` is `amended`,
 //   which teaches no deadline, as it teaches no `histories` and no `overruns`), oldest first, kept under the same keys as
 //   `peaks` (a kind's are `histories`): what expected durations and deadlines are learned from when
@@ -81,7 +83,12 @@ data Recovered(
     endedAt: Map[long, long] = Map()
 )
 
-recover(lines: Iterable[string], keep: int = 10, projectOf: (string) -> string = projectHere) -> Recovered
+recover(
+    lines: Iterable[string],
+    keep: int = 10,
+    projectOf: (string) -> string = projectHere,
+    ncpu: int = 0
+) -> Recovered
   // a directory's project, asked of the files once per directory
   val projects = MutableMap[string, string]()
   val projectFor = (ev: Json, dir: string) ->
@@ -141,6 +148,12 @@ recover(lines: Iterable[string], keep: int = 10, projectOf: (string) -> string =
     val dir = ev.get("dir").flatMap(v -> v.asString).getOrElse("")
     val chain = chainKeys(evKind, evLanding, cmd, dir, if dir.isEmpty then "" else projectFor(ev, dir))
     val ran = ev.get("run_ms").flatMap(v -> v.asLong)
+    val inflated = overRead(
+      ev.get("peak_cores").flatMap(centiOf).getOrElse(-1),
+      ev.get("cpu_ms").flatMap(v -> v.asLong).getOrElse(0),
+      ran.getOrElse(0),
+      ncpu
+    )
     val end = RunEnd(kind, ev.get("killed").flatMap(v -> v.asBool) == Some(true), exitedOf(ev), ran.getOrElse(0))
     val expected = expectedOf(
       chain.map(k -> durations.get(k.key).map(b -> b.toVector).getOrElse([])),
@@ -151,7 +164,7 @@ recover(lines: Iterable[string], keep: int = 10, projectOf: (string) -> string =
     if (peak > 0 || busiest >= 0) && !external && cleanRun(end, expected)
       for k in chain
         if peak > 0 then appendTo(peaks, k.key, peak)
-        if busiest >= 0 then appendTo(cores, k.key, busiest)
+        if busiest >= 0 && !inflated then appendTo(cores, k.key, busiest)
     // a run whose deadline was amended teaches no deadline: neither an overrun nor a duration
     val teaches = teachesDeadline(ev.get("deadline_from").flatMap(v -> v.asString).getOrElse(""))
     if kind == "timeout" && teaches

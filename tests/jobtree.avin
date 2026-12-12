@@ -4,6 +4,7 @@ module tests
 // every descendant of their members by parent pid, the groups those descendants lead, and the
 // groups found earlier while anyone is still in them.
 import dev.avinlang.marshal
+import avin.c.{Errno, EPERM, ESRCH}
 import dev.avinlang.marshal.{CpuSample, GroupedCpu, JobTree}
 
 // A listed process: `pid`, its parent, its group and the processor time it has used.
@@ -49,8 +50,53 @@ treeOwnGroups()
   assertEq(pidsOf(t), [long(100), long(101), long(103), long(104), long(105), long(106)])
   assertEq(t.groups, [long(100), long(103), long(105)])
   // the processor time counted is theirs
-  val cpu = marshal.jobCpu(t, table.map(r -> row(r.sample.pid, r.ppid, r.pgid, r.sample.pid)))
+  val cpu = marshal.jobCpu(t, table.map(r -> row(r.sample.pid, r.ppid, r.pgid, r.sample.pid)), false)
   assertEq(cpu.map(s -> s.cpu).sum, long(100 + 101 + 103 + 104 + 105 + 106))
+
+@test(
+  "a process that ended after the listing is left out of the sample; one that may not be asked keeps the listing's time"
+)
+cpuAskedEnded()
+  val table = [row(100, 50, 100, 7), row(101, 100, 100, 30), row(102, 100, 100, 40), row(103, 100, 100, 9)]
+  val t = marshal.jobTree(table, [100], [])
+  // 100 has reaped 500; 101 ended between the listing and the question; 102 is another user's
+  val ask = (pid: long) ->
+    val answer: Result[(long, long), Errno] = pid match
+      100 -> Ok((long(8), long(500)))
+      101 -> Err(ESRCH)
+      102 -> Err(EPERM)
+      _ -> Ok((long(10), long(0)))
+    answer
+  assertEq(
+    marshal.jobCpu(t, table, true, ask),
+    [CpuSample(100, 8, 500, 50), CpuSample(102, 40, 0, 100), CpuSample(103, 10, 0, 100)]
+  )
+  // the listing alone, where the kernel is not asked: every listed process, at its listed time
+  assertEq(
+    marshal.jobCpu(t, table, false, ask).map(s -> (s.pid, s.cpu, s.reaped)),
+    table.map(g -> (g.sample.pid, g.sample.cpu, long(0)))
+  )
+  // a pid no process has cannot be asked, and says it has ended
+  assertEq(marshal.processCpuAsked(0), Err(ESRCH))
+  assertEq(marshal.processCpuAsked(long(int.MaxValue) + 1), Err(ESRCH))
+
+@test("a parent is asked for its time before its children, whatever order the listing has them in")
+cpuAskedParentsFirst()
+  // pids that wrapped: the grandchild has the lowest, the job's own process the highest
+  val table = [row(20, 300, 900), row(300, 900, 900), row(301, 900, 900), row(900, 50, 900), row(21, 20, 900)]
+  assertEq(marshal.parentsFirst(table).map(g -> g.sample.pid), [long(900), long(300), long(301), long(20), long(21)])
+  val t = marshal.jobTree(table, [900], [])
+  val order = Buffer[long]()
+  val ask = (pid: long) ->
+    order += pid
+    val answer: Result[(long, long), Errno] = Ok((long(1), long(0)))
+    answer
+  assertEq(marshal.jobCpu(t, table, true, ask).map(s -> s.pid), [long(900), long(300), long(301), long(20), long(21)])
+  assertEq(order.toVector, [long(900), long(300), long(301), long(20), long(21)])
+  // nothing to order, one process, and a loop of parents (which no listing has) all end
+  assertEq(marshal.parentsFirst([]), Vector[GroupedCpu]())
+  assertEq(marshal.parentsFirst([row(5, 1, 5)]).length, 1)
+  assertEq(marshal.parentsFirst([row(5, 6, 5), row(6, 5, 5)]).length, 2)
 
 @test("a member of a group the job's descendant leads is the job's even when its parent has ended")
 treeLedGroupMembers()

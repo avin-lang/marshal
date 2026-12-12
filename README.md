@@ -310,7 +310,9 @@ An ended job shows `exit N`, `killed`, `timeout`, `quiet`, `lost`, `cancelled`, 
 
 The other columns: UNITS is what a job weighs (`~` before learned ones, `8→~1.5` for one that gave 8
 and weighs what its command's runs teach); USED the cores a running job keeps busy, or an ended job's
-peak (`-` where nothing was measured); RESV the memory it reserves (`~29G` learned, `@29G` an
+peak (`-` where nothing was measured), with `!` after them where the job uses far more than it weighs
+(a running job's cores now, an ended one's held level: 2 units or more above its units, and at least
+twice them; `7.5!`); RESV the memory it reserves (`~29G` learned, `@29G` an
 `--external` job's declared, plain a given `--mem`); STARTED the local date and minute; ELAPSED the
 run time, or for a job not running yet (queued, held, waiting for others or to retry) how long it
 has waited, marked `w` so it is never read as run time (`w12m03s`; a retry counts from its re-queue;
@@ -1006,11 +1008,18 @@ them. A group the tree was found in stays the job's while anyone is in it, so a 
 has ended (a child of process 1 by then) is still the job's. Over an interval the cores a job keeps
 busy are the processor time its processes used divided by the time that passed (a process seen
 before counts what it used since, its reaped children's included; a new one all it has used; a
-process seen and then reaped is not counted again in its parent's). The job's level is the last two
+process seen and then reaped is not counted again in its parent's, whether its parent reaps it before
+that sample or just after; a process that replaces its program with `exec`, which starts its reaped
+time again from 0, has its own time counted on from where it was). A parent is asked before its
+children, a process that ended after the listing was made is left out as ended, and no interval
+counts more than every processor of the machine busy for the whole of it, so a job's level is never
+above the machine's cores. The job's level is the last two
 intervals together, so one busy second between quiet ones counts at half, and its peak is the most
 that level has been. What it **held** is the level three quarters of its samples were at or below
-(the 75th percentile of its levels), so a gate that bursts to 8 cores while it compiles and then
-runs lighter for most of its time holds its lighter level. A job's `finished` (or other ending)
+(the 75th percentile of its levels), or the mean of its levels where that is more, so a gate that
+bursts to 8 cores while it compiles and then runs lighter for most of its time holds its lighter
+level, and never less than it used on average: a run at 16 cores for a fifth of its time and half a
+core for the rest holds 3.6. A job's `finished` (or other ending)
 event records the peak as `peak_cores`, what it held as `held_cores` and the processor time counted
 as `cpu_ms`; a job that ended within its first second was never measured and records none of them.
 A process that ends between two samples counts through the process that reaps it, so a shell's or a
@@ -1018,6 +1027,13 @@ build's many programs shorter than a second are measured in full while what reap
 the job's own process ends, the time its reaping reports (its own and every descendant's it reaped)
 is counted where it is more than the samples found. What is not counted is the time, after the last
 sample, of a process whose parent ended before it (process 1 reaps it).
+
+A recorded run that is **over-read** teaches no units: one whose `peak_cores` is above the
+machine's processors, or whose `cpu_ms` is more than all of them busy for its whole `run_ms`. Runs
+recorded before marshal held each interval to the machine could count a process twice; such a run
+is left out of every key's cores when they are learned from the event log (its memory peak and its
+duration still count), and a key left with fewer than `learn_min_runs` is passed over as any
+untrusted key is. A run measured since cannot be over-read.
 
 A job that gives no `--units` weighs what the first trusted key's runs teach: the **80th
 percentile** of what the **last 10** clean runs held, rounded up to a quarter, at least 0.25 and at
@@ -1120,7 +1136,7 @@ that long; the daemon looks at the log once a second, so the stop comes up to a 
 ### memory.json
 
 After every job that ends, the daemon writes what it has learned to `memory.json` in marshal's home:
-`{"version": 5, "peaks": {...}, "cores": {...}, "durations": {...}}`, each key a kind (`+landing`
+`{"version": 6, "peaks": {...}, "cores": {...}, "durations": {...}}`, each key a kind (`+landing`
 for the landing lane), a line feed and a command's signature, with a line feed and a directory
 after it for runs in that directory; or a kind, a line feed, `~` and a command made alike, a line
 feed and a project; or a kind, a line feed, `@`, a line feed and a project. Each holds that key's
@@ -1135,7 +1151,9 @@ version 1, 2 or 3 drops those keys (a shell, an interpreter or a script running 
 keeps every other, and the scripts' runs still in the event log are learned again under their
 paths; what the event log no longer has of them is gone. A file before version 5 has no project
 keys, which are learned from the event log (each ending event records its `project`; an older one
-is given the project of its `dir`). Any older file is written again as version 5 at once. It is written to a temporary file and renamed into place, so a reader sees
+is given the project of its `dir`). A file before version 6 may hold cores of runs
+that were over-read (below), and does not say which: all its cores are learned again from the event
+log, leaving those runs out; a command the log no longer has runs of starts from its default. Any older file is written again as version 6 at once. It is written to a temporary file and renamed into place, so a reader sees
 the whole of one write, never part. A starting daemon reads it, so what was learned survives
 `stop`, `restart`, an upgrade, a reboot and `marshal clean` trimming the event log. When the file
 is missing, does not read, or is of another version, the daemon says so on stderr (a missing one
@@ -1429,8 +1447,8 @@ against its own budget. `marshal status` shows what take-slot holds.
   starts`. With an owner chosen, `owner: sysl` follows the filter. While marshal is polite the
   header says `polite ¾` (with `until 16:05` while the schedule sets it) and the units and memory
   meters are drawn against the polite budget, of the full one: `3.25/9 of 12`, `12G/42G of 56G`.
-- **Cores, ETA and owner**: CORES is the cores a running job keeps busy now, as `ls`'s USED has it
-  (`-` for any other). ETA is a running job's expected time left (`~6m`, `+~4m` late, `~6m?` a
+- **Cores, ETA and owner**: CORES is the cores a running job keeps busy now, as `ls`'s USED has it,
+  `!` after them for a job using far more than it weighs (`-` for any other). ETA is a running job's expected time left (`~6m`, `+~4m` late, `~6m?` a
   guess) or a queued job's expected
   start (`in ~3m`, dim), counting on between snapshots, `-` where it is not known (see Durations
   and ETAs). OWNER is who the job is for (`--owner`, its project, or its label; `-` for

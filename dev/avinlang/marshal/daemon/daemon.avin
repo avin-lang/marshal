@@ -413,6 +413,9 @@ class Daemon(
   val projects = MutableMap[string, string]()
   // The processor use of the whole machine, from its tick counters, measured with the jobs'.
   var machineMeter = marshal.startMachineMeter(marshal.logicalCpus().getOrElse(1))
+  // The processors a job's measured use is held to (`CpuMeter.sampled`): the machine's, or 0 (no
+  // bound) where they are not known or a test's stand-in for `ps` says what each process used.
+  val meterCpus: int = if marshal.measuredByRusage() then marshal.logicalCpus().getOrElse(0) else 0
   // The least free space of the volumes of the home and the jobs' directories, -1 until measured,
   // and whether a measurement of it is under way.
   var diskFree: long = -1
@@ -2057,7 +2060,7 @@ class Daemon(
     for (id, table) in cpu
       for job in jobs.get(id).toList
         if job.state == "running"
-          job.meter = job.meter.sampled(table, at)
+          job.meter = job.meter.sampled(table, at, meterCpus)
           chargeLive(job, at)
     for (id, found) in groups
       jobs.get(id).foreach(job -> if job.state == "running" then job.groups = found)
@@ -3069,7 +3072,14 @@ run(home: string, resume: Option[string] = None) -> int
     Ok(_) -> ()
     Err(e) -> eprintln(s"marshal: cannot write $home/daemon.pid: ${e.message}")
   val log = home + "/events.jsonl"
-  val recovered = marshal.recover(if fs.exists(log) then fs.readText(log).getOrElse("").lines else [], Kept)
+  // a recorded run that says it used more than this machine's processors teaches no units; a
+  // test's stand-in for `ps` may say any number of cores, so nothing is left out under one
+  val recovered = marshal.recover(
+    if fs.exists(log) then fs.readText(log).getOrElse("").lines else [],
+    Kept,
+    marshal.projectHere,
+    if marshal.measuredByRusage() then marshal.logicalCpus().getOrElse(0) else 0
+  )
   // the jobs the log left open that a restart did not hand over were lost with the daemon that held them
   val kept = saved.map(s -> (s.queue ++ s.running ++ s.waiting).map(j -> j.id)).getOrElse([])
   val orphans = recovered.open.filter(ev -> !kept.contains(ev.get("id").flatMap(v -> v.asLong).getOrElse(0)))
@@ -3167,7 +3177,8 @@ run(home: string, resume: Option[string] = None) -> int
   val read = loaded.getOrElse(marshal.Learned(recovered.peaks, recovered.cores, false, recovered.durations))
   // a version 1 or 2 file kept no durations, and a version 1 file no cores: they come from the
   // event log, as do the scripts' runs a file before version 4 kept under a key of their name only,
-  // and the project keys, which no file before version 5 kept
+  // and the project keys, which no file before version 5 kept; the cores of a file before
+  // version 6, which may be over-read, come whole from the event log too
   val learned = marshal.withRecovered(read, recovered.peaks, recovered.cores, recovered.durations)
   for (key, peaks) in learned.peaks
     for p in peaks do daemon.rememberPeak(key, p)
@@ -3180,7 +3191,7 @@ run(home: string, resume: Option[string] = None) -> int
   // and so is the share of its deadline each run took
   for (key, taken) in recovered.shares
     for share in taken do daemon.remember(daemon.shares, key, share)
-  if loaded.isErr || read.fromVersion1 || read.withoutDurations || read.staleScripts || read.staleProjects then daemon.saveMemory()
+  if loaded.isErr || read.fromVersion1 || read.withoutDurations || read.staleScripts || read.staleProjects || read.staleCores then daemon.saveMemory()
   // the free disk is known before the first job can start
   daemon.diskFree = marshal.diskFree(daemon.diskDirs()).getOrElse(-1)
   // and so is the machine's memory

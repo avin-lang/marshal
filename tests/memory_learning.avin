@@ -128,10 +128,11 @@ memoryFileVersion3Scripts()
   val fromLog: Map[string, Vector[long]] = [(newKey, [long(5)]), ("build\nmake", [long(9)])].toMap
   val merged = marshal.withRecovered(back, fromLog, fromLog, fromLog)
   assertEq(merged.peaks, [("build\nmake", [G]), (newKey, [long(5)])].toMap)
-  assertEq(merged.cores, [("build\nmake", [long(200)]), (newKey, [long(5)])].toMap)
+  // the cores of a file before version 6 come whole from the event log
+  assertEq(merged.cores, fromLog)
   assertEq(merged.durations, [("build\nmake", [long(1000)]), (newKey, [long(5)])].toMap)
   assertEq(merged.staleScripts, false)
-  // written again it is version 5, and a version 5 file's script keys are kept as they are
+  // written again it is the current version, and a current file's script keys are kept as they are
   val again = marshal.decodeMemory(marshal.encodeMemory(merged)).ok.get
   assertEq((again.staleScripts, again.peaks), (false, merged.peaks))
   assertEq(marshal.withRecovered(again, fromLog, fromLog, fromLog).peaks, merged.peaks)
@@ -311,7 +312,7 @@ memoryFileCores()
   val many = (1 .. 30).map(i -> long(i) * 25).toVector
   val cores: Map[string, Vector[long]] = [("build\nmake", [0, 120, 1250]), ("test\nzsh t.zsh", many)].toMap
   val text = marshal.encodeMemory(Learned([("build\nmake", [G])].toMap, cores))
-  assert(text.contains("\"version\":5"), text)
+  assert(text.contains("\"version\":6"), text)
   assert(text.contains("[0,1.2,12.5]"), text)
   val back = marshal.decodeMemory(text).ok.get
   assertEq(back.cores("build\nmake"), [0, 120, 1250])
@@ -342,7 +343,7 @@ memoryFileDurations()
     Some("`durations` is not an object")
   )
 
-@test("a version 2 memory.json keeps its peaks and cores whole, and its durations come from the event log")
+@test("a version 2 memory.json keeps its peaks, and its cores and durations come from the event log")
 memoryFileVersion2()
   val text = "{\"version\":2,\"peaks\":{\"build\\nmake\":[1073741824]},\"cores\":{\"build\\nmake\":[1.5]}}"
   val back = marshal.decodeMemory(text).ok.get
@@ -351,6 +352,12 @@ memoryFileVersion2()
   assertEq(back.fromVersion1, false)
   assertEq(back.withoutDurations, true)
   assertEq(back.durations, noCores)
+  // its cores are read, and may be over-read: the event log's replace them
+  assertEq(back.staleCores, true)
+  assertEq(
+    marshal.withRecovered(back, Map(), [("build\nmake", [long(40)])].toMap, Map()).cores,
+    [("build\nmake", [long(40)])].toMap
+  )
   // durations a version 2 file holds are not read: it never wrote any
   val stray = marshal.decodeMemory("{\"version\":2,\"peaks\":{},\"cores\":{},\"durations\":{\"k\":[1]}}").ok.get
   assertEq(stray.durations, noCores)
@@ -395,11 +402,11 @@ memoryFileRefused()
   fs.writeText(file, "").ok.get
   assert(marshal.loadMemory(file).isErr, "empty")
   fs.writeText(file, "{\"peaks\":{}}").ok.get
-  assertEq(marshal.loadMemory(file).err, Some("version missing, not 5"))
+  assertEq(marshal.loadMemory(file).err, Some("version missing, not 6"))
   fs.writeText(file, "{\"version\":0,\"peaks\":{}}").ok.get
-  assertEq(marshal.loadMemory(file).err, Some("version 0, not 5"))
-  fs.writeText(file, "{\"version\":6,\"peaks\":{},\"cores\":{},\"durations\":{}}").ok.get
-  assertEq(marshal.loadMemory(file).err, Some("version 6, not 5"))
+  assertEq(marshal.loadMemory(file).err, Some("version 0, not 6"))
+  fs.writeText(file, "{\"version\":7,\"peaks\":{},\"cores\":{},\"durations\":{}}").ok.get
+  assertEq(marshal.loadMemory(file).err, Some("version 7, not 6"))
   fs.writeText(file, "{\"version\":1,\"peaks\":[]}").ok.get
   assertEq(marshal.loadMemory(file).err, Some("`peaks` is not an object"))
   fs.writeText(file, "{\"version\":1,\"peaks\":{\"k\":[1,\"x\"]}}").ok.get
