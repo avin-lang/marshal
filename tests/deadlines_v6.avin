@@ -1,0 +1,150 @@
+module tests
+
+// Deadlines (deadlines/): each branch of the formula of section 5, the widening after a timeout and
+// its 24-hour cap, a given `--deadline` over all of it, a new subcategory starting from its parent's
+// longest run; and the stopping sequence as a state machine on a made-up clock: the sample, SIGTERM,
+// then SIGKILL after the grace, for a deadline and for a quiet timeout alike.
+import dev.avinlang.marshal.{GroupedCpu, CpuSample, JobTree}
+import dev.avinlang.marshal.{deadlines as dlns}
+import dev.avinlang.marshal.deadlines.{Deadline, Watched, Step, Running, Sampling, Terming, Killed, Sample, Term, Kill}
+import dev.avinlang.marshal.learn
+
+private val dlMin: long = 60000
+private val dlHour: long = 60 * dlMin
+
+private dlD(durations: Vector[long], overrunMs: long = 0, fromParent: bool = false) -> learn.Durations =
+  learn.Durations(durations, overrunMs, fromParent)
+
+@test("deadline: nothing known gives the 2h default, or the configured one")
+deadlineDefault()
+  assertEq(dlns.deadline(0, dlD([])), Deadline(2 * dlHour, dlns.FromDefault))
+  assertEq(dlns.deadline(0, dlD([]), 45 * dlMin), Deadline(45 * dlMin, dlns.FromDefault))
+
+@test("deadline: one or two runs give 4x the longest, at least 30m")
+deadlineFewRuns()
+  assertEq(dlns.deadline(0, dlD([20 * dlMin])), Deadline(80 * dlMin, dlns.FromLearned))
+  assertEq(dlns.deadline(0, dlD([5 * dlMin, 12 * dlMin])), Deadline(48 * dlMin, dlns.FromLearned))
+  // the floor
+  assertEq(dlns.deadline(0, dlD([dlMin, 2 * dlMin])), Deadline(30 * dlMin, dlns.FromLearned))
+
+@test("deadline: three or more runs give 3x the median or 1.5x the longest, at least 10m")
+deadlineManyRuns()
+  // 3 x median 20m = 60m beats 1.5 x 30m = 45m
+  assertEq(dlns.deadline(0, dlD([10 * dlMin, 20 * dlMin, 30 * dlMin])), Deadline(60 * dlMin, dlns.FromLearned))
+  // 1.5 x 100m = 150m beats 3 x median 10m = 30m
+  assertEq(dlns.deadline(0, dlD([10 * dlMin, 10 * dlMin, 100 * dlMin])), Deadline(150 * dlMin, dlns.FromLearned))
+  // the floor
+  assertEq(dlns.deadline(0, dlD([dlMin, dlMin, dlMin])), Deadline(10 * dlMin, dlns.FromLearned))
+  // an even count's median is the mean of the middle two: (10 + 30) / 2 = 20m, x3 = 60m
+  assertEq(
+    dlns.deadline(0, dlD([5 * dlMin, 10 * dlMin, 30 * dlMin, 35 * dlMin])),
+    Deadline(60 * dlMin, dlns.FromLearned)
+  )
+
+@test("deadline: a given --deadline overrides the history, the default and an earlier timeout")
+deadlineGiven()
+  assertEq(dlns.deadline(5 * dlMin, dlD([])), Deadline(5 * dlMin, dlns.FromGiven))
+  assertEq(dlns.deadline(5 * dlMin, dlD([dlHour, dlHour, dlHour])), Deadline(5 * dlMin, dlns.FromGiven))
+  assertEq(dlns.deadline(5 * dlMin, dlD([], 3 * dlHour)), Deadline(5 * dlMin, dlns.FromGiven))
+
+@test("deadline: after a timeout the next one is at least 1.5x the deadline hit, until a success")
+deadlineWidened()
+  // default 2h, hit: next is 3h
+  assertEq(dlns.deadline(0, dlD([], 2 * dlHour)), Deadline(3 * dlHour, dlns.FromTimeout))
+  // learned 60m, an earlier 80m deadline hit: 120m
+  assertEq(
+    dlns.deadline(0, dlD([10 * dlMin, 20 * dlMin, 30 * dlMin], 80 * dlMin)),
+    Deadline(120 * dlMin, dlns.FromTimeout)
+  )
+  // a learned deadline already above the widening stays
+  assertEq(
+    dlns.deadline(0, dlD([dlHour, dlHour, dlHour], 30 * dlMin)),
+    Deadline(3 * dlHour, dlns.FromLearned)
+  )
+  // the success that clears the overrun is learning's: with none, no widening
+  assertEq(dlns.deadline(0, dlD([20 * dlMin], 0)), Deadline(80 * dlMin, dlns.FromLearned))
+
+@test("deadline: the widening never goes past 24h, and a learned deadline past 24h stays")
+deadlineWideningCap()
+  assertEq(dlns.deadline(0, dlD([], 20 * dlHour)), Deadline(24 * dlHour, dlns.FromTimeout))
+  assertEq(dlns.deadline(0, dlD([], 100 * dlHour)), Deadline(24 * dlHour, dlns.FromTimeout))
+  assertEq(
+    dlns.deadline(0, dlD([10 * dlHour, 10 * dlHour, 10 * dlHour], 20 * dlHour)),
+    Deadline(30 * dlHour, dlns.FromLearned)
+  )
+
+@test("deadline: a new subcategory starts from its parent's longest run, as one run")
+deadlineFromParent()
+  var l: learn.Learned = Map()
+  val s = learn.Settings()
+  for ms in [10 * dlMin, 25 * dlMin, 15 * dlMin]
+    l = learn.recorded(l, "sysl/gate", learn.Ending(learn.Exited, 0, ms, 0), s)
+  val d = learn.durations(l, "sysl/gate/one-file")
+  assert(d.fromParent, s"$d")
+  assertEq(dlns.deadline(0, d), Deadline(100 * dlMin, dlns.FromParent))
+  // the parent itself is learned from its three
+  assertEq(dlns.deadline(0, learn.durations(l, "sysl/gate")), Deadline(45 * dlMin, dlns.FromLearned))
+  // its own first success replaces the parent's
+  l = learn.recorded(l, "sysl/gate/one-file", learn.Ending(learn.Exited, 0, 2 * dlMin, 0), s)
+  assertEq(dlns.deadline(0, learn.durations(l, "sysl/gate/one-file")), Deadline(30 * dlMin, dlns.FromLearned))
+
+@test("deadline: huge durations saturate rather than overflow")
+deadlineSaturates()
+  val huge = long.MaxValue / 2
+  assertEq(dlns.deadline(0, dlD([huge])).ms, long.MaxValue)
+  assertEq(dlns.deadline(0, dlD([huge, huge, huge])).ms, long.MaxValue)
+
+@test("stopping: nothing before the deadline, then sample, TERM, and KILL after the grace")
+stoppingAtDeadline()
+  val w = Watched(1000, 10000)
+  assertEq(dlns.step(w, 10999, 3000), Step(Running, []))
+  assertEq(dlns.nextWake(w, 5000, 3000), Some(11000))
+  val s1 = dlns.step(w, 11000, 3000)
+  assertEq(s1, Step(Sampling(learn.TimedOut), [Sample]))
+  // the sample took 5s: the grace is counted from the TERM
+  val w2 = Watched(1000, 10000, phase = s1.phase)
+  assertEq(dlns.nextWake(w2, 16000, 3000), Some(16000))
+  val s2 = dlns.step(w2, 16000, 3000)
+  assertEq(s2, Step(Terming(learn.TimedOut, 16000), [Term]))
+  val w3 = Watched(1000, 10000, phase = s2.phase)
+  assertEq(dlns.nextWake(w3, 16000, 3000), Some(19000))
+  assertEq(dlns.step(w3, 18999, 3000), Step(s2.phase, []))
+  val s4 = dlns.step(w3, 19000, 3000)
+  assertEq(s4, Step(Killed(learn.TimedOut), [Kill]))
+  val w4 = Watched(1000, 10000, phase = s4.phase)
+  assertEq(dlns.step(w4, 99000, 3000), Step(s4.phase, []))
+  assertEq(dlns.nextWake(w4, 99000, 3000), None)
+  assertEq(dlns.reason(s4.phase), Some(learn.TimedOut))
+
+@test("stopping: a quiet log stops the job the same way, outcome quiet; output moves the quiet timeout")
+stoppingQuiet()
+  val w = Watched(0, 3600000, 5000, 2000)
+  assertEq(dlns.nextWake(w, 3000, 30000), Some(7000))
+  assertEq(dlns.step(w, 6999, 30000), Step(Running, []))
+  // output at 6000 moves it
+  val later = Watched(0, 3600000, 5000, 6000)
+  assertEq(dlns.step(later, 7000, 30000), Step(Running, []))
+  val s1 = dlns.step(later, 11000, 30000)
+  assertEq(s1, Step(Sampling(learn.QuietOut), [Sample]))
+  val s2 = dlns.step(Watched(0, 3600000, 5000, 6000, s1.phase), 11000, 30000)
+  assertEq(s2, Step(Terming(learn.QuietOut, 11000), [Term]))
+  val s3 = dlns.step(Watched(0, 3600000, 5000, 6000, s2.phase), 41000, 30000)
+  assertEq(s3, Step(Killed(learn.QuietOut), [Kill]))
+
+@test("stopping: past both, the deadline wins; no deadline and no quiet timeout never stops")
+stoppingPrecedence()
+  assertEq(dlns.step(Watched(0, 1000, 500, 0), 2000), Step(Sampling(learn.TimedOut), [Sample]))
+  assertEq(dlns.step(Watched(0, 0, 0, 0), long.MaxValue / 2), Step(Running, []))
+  assertEq(dlns.nextWake(Watched(0, 0, 0, 0), 0), None)
+  assertEq(dlns.nextWake(Watched(0, 1000, 500, 0), 0), Some(500))
+
+@test("stopping: the busiest process of the job's tree is sampled, never one outside it")
+busiestSampled()
+  val table = [
+    GroupedCpu(10, CpuSample(10, 5), 1),
+    GroupedCpu(10, CpuSample(11, 90), 10),
+    GroupedCpu(20, CpuSample(20, 900), 1),
+    GroupedCpu(10, CpuSample(12, 90), 10)
+  ]
+  assertEq(dlns.busiestOf(table, JobTree({10, 11, 12}, [10])), Some(11))
+  assertEq(dlns.busiestOf(table, JobTree({}, [10])), None)

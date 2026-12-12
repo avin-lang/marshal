@@ -1,0 +1,78 @@
+module dev.avinlang.marshal.deadlines
+
+// A job's deadline: the point at which it is stopped, and nothing more. No scheduling decision
+// reads it (the scheduler core takes no duration); it only ends a job that has run too long.
+//
+//     deadline(J) = J.given                                       // --deadline
+//                ?: n >= 3: max(10m, 3 x median(d), 1.5 x max(d))  // d: last 10 successful durations
+//                ?: n in 1..2: max(30m, 4 x max(d))
+//                ?: default_deadline (2h)
+//     after a timeout of this key: next deadline >= 1.5 x the deadline hit, until a success; at most 24h
+//
+// The durations are learning's (`learn.durations`). A new subcategory with no success of its own is
+// given its parent's longest recent duration as its one duration (`fromParent`), so it starts at
+// `max(30m, 4 x` that`)`: the parent's longest run bounds the subcategory's work, and one duration
+// is all that is known of it, so it is treated as any key with one run. From its first success on,
+// its own durations are used.
+//
+// A given `--deadline` is the user's word for this job and is enforced as it is, past an earlier
+// timeout included. The widening after a timeout raises the learned or default deadline to at least
+// half again the one hit; that floor is never above 24 hours, while a deadline the formula already
+// puts above 24 hours stays as it is.
+import dev.avinlang.marshal.learn
+
+private val Minute: long = 60000
+
+// The deadline of a key nothing is known of (config.json's `default_deadline`): 2 hours.
+val DefaultDeadlineMs: long = 120 * Minute
+
+// The most the widening after a timeout raises a deadline to: 24 hours.
+val WideningCapMs: long = 24 * 60 * Minute
+
+// Where a deadline came from: a given `--deadline`, the key's own durations, its parent's longest
+// (a new subcategory), the default, or the widening after a timeout.
+val FromGiven: string = "given"
+val FromLearned: string = "learned"
+val FromParent: string = "parent"
+val FromDefault: string = "default"
+val FromTimeout: string = "timeout"
+
+// A deadline in milliseconds of running time, and where it came from.
+data Deadline(ms: long, from: string)
+
+// The deadline of a job: `givenMs` its `--deadline` (0 for none), `d` its key's durations, and
+// `defaultMs` the deadline of a key nothing is known of. Saturates rather than overflows.
+deadline(givenMs: long, d: learn.Durations, defaultMs: long = DefaultDeadlineMs) -> Deadline
+  if givenMs > 0 then return Deadline(givenMs, FromGiven)
+  val runs = d.durations
+  val base = if runs.length >= 3
+    Deadline(largest([10 * Minute, times(median(runs), 3), halfAgain(runs.max)]), FromLearned)
+  elif runs.nonEmpty
+    Deadline(largest([30 * Minute, times(runs.max, 4)]), if d.fromParent then FromParent else FromLearned)
+  else Deadline(defaultMs, FromDefault)
+  widened(base, d.overrunMs)
+
+// `base` after a timeout at `overrunMs` (0 for none): at least half again the deadline hit, that
+// floor capped at `WideningCapMs`.
+widened(base: Deadline, overrunMs: long) -> Deadline
+  if overrunMs <= 0 then return base
+  val floor = smallest(halfAgain(overrunMs), WideningCapMs)
+  if floor > base.ms then Deadline(floor, FromTimeout) else base
+
+// The middle of `xs` (not empty), the mean of the two middle ones for an even count.
+median(xs: Vector[long]) -> long
+  val s = xs.sorted
+  val n = s.length
+  if n % 2 == 1 then return s(n / 2)
+  val (a, b) = (s(n / 2 - 1), s(n / 2))
+  a / 2 + b / 2 + (a % 2 + b % 2) / 2
+
+// `ms` times `by`, or the longest time there is where that would overflow.
+private times(ms: long, by: long) -> long = if ms > long.MaxValue / by then long.MaxValue else ms * by
+
+// Half again `ms`, or the longest time there is where that would overflow.
+private halfAgain(ms: long) -> long = if ms > long.MaxValue / 3 * 2 then long.MaxValue else ms + ms / 2
+
+private largest(xs: Vector[long]) -> long = xs.max
+
+private smallest(a: long, b: long) -> long = if a < b then a else b

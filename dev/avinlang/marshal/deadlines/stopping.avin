@@ -1,0 +1,153 @@
+module dev.avinlang.marshal.deadlines
+
+// How a job that ran out of time is stopped. The deadline timer is the only time-based killer: at
+// the job's deadline, or when its log has been silent for its quiet timeout, a stack sample is taken
+// of its busiest process, SIGTERM goes to its whole tree, and SIGKILL follows `kill_grace` later.
+// The outcome is `timeout` or `quiet`.
+//
+// The sequence is a pure state machine (`step`: the time now and the job's state in, the next state
+// and the actions out), so its timing is tried without real time; `carryOut` runs the actions
+// through the platform, and `stopNow` drives the whole sequence on the calling thread.
+import avin.signal
+import avin.threads
+import avin.time
+import avin.time.millis
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{GroupedCpu, JobTree}
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.platform.{Native, Platform}
+
+// The time a stopped job is given between SIGTERM and SIGKILL (config.json's `kill_grace`): 30s.
+val KillGraceMs: long = 30000
+
+// The seconds a stack sample is taken over.
+val SampleSeconds: int = 5
+
+// Where a job is in being stopped. `Running`: not out of time. `Sampling`: out of time for `why`
+// (`learn.TimedOut` or `learn.QuietOut`), its sample due. `Terming`: SIGTERM sent at `termAt`.
+// `Killed`: SIGKILL sent; the job's end is the daemon's to see.
+data Phase
+  Running
+  Sampling(why: string)
+  Terming(why: string, termAt: long)
+  Killed(why: string)
+
+// What is done to the job.
+data Act
+  Sample
+  Term
+  Kill
+
+// A job as the sequence sees it, on the daemon's clock in milliseconds: started at `startedMs`
+// (moved later by the time it spent paused), stopped after `deadlineMs` of running, or after
+// `quietMs` (0 for none) without output, its log last changing at `quietSince`.
+data Watched(startedMs: long, deadlineMs: long, quietMs: long = 0, quietSince: long = 0, phase: Phase = Running)
+
+// The state after a step, and what to do now, in order.
+data Step(phase: Phase, acts: Vector[Act])
+
+// Whether `w` has run past its deadline by `now`.
+pastDeadline(w: Watched, now: long) -> bool = w.deadlineMs > 0 && now - w.startedMs >= w.deadlineMs
+
+// Whether `w`'s log has been silent for its quiet timeout by `now`.
+pastQuiet(w: Watched, now: long) -> bool = w.quietMs > 0 && now - w.quietSince >= w.quietMs
+
+// The next step of stopping `w` at `now`, `graceMs` between SIGTERM and SIGKILL. A job past both its
+// deadline and its quiet timeout is stopped for its deadline. The sample is its own step, so the
+// grace is counted from the SIGTERM, after the sample has been taken.
+step(w: Watched, now: long, graceMs: long = KillGraceMs) -> Step = w.phase match
+  Running ->
+    if pastDeadline(w, now) then Step(Sampling(learn.TimedOut), [Sample])
+    elif pastQuiet(w, now) then Step(Sampling(learn.QuietOut), [Sample])
+    else Step(Running, [])
+  Sampling(why) -> Step(Terming(why, now), [Term])
+  Terming(why, termAt) -> if now - termAt >= graceMs then Step(Killed(why), [Kill]) else Step(w.phase, [])
+  Killed(_) -> Step(w.phase, [])
+
+// When `step` next has something to do for `w`, on the daemon's clock: `now` for a sample due, and
+// None once SIGKILL is sent. For a running job this is the earlier of its deadline and its quiet
+// timeout as its log stands; new output moves the quiet one later.
+nextWake(w: Watched, now: long, graceMs: long = KillGraceMs) -> Option[long] = w.phase match
+  Running ->
+    val byDeadline = if w.deadlineMs > 0 then Some(w.startedMs + w.deadlineMs) else None
+    val byQuiet = if w.quietMs > 0 then Some(w.quietSince + w.quietMs) else None
+    (byDeadline, byQuiet) match
+      (Some(a), Some(b)) -> Some(if a < b then a else b)
+      (a, None) -> a
+      (None, b) -> b
+  Sampling(_) -> Some(now)
+  Terming(_, termAt) -> Some(termAt + graceMs)
+  Killed(_) -> None
+
+// The reason a phase is stopping its job for, `learn.TimedOut` or `learn.QuietOut`; None while running.
+reason(p: Phase) -> Option[string] = p match
+  Running -> None
+  Sampling(why) -> Some(why)
+  Terming(why, _) -> Some(why)
+  Killed(why) -> Some(why)
+
+// The job to stop: the home its runs are recorded under, its id, the group it was started in, and
+// the groups it was found in before (`marshal.groupsOf`, `marshal.jobTree`).
+data Target(home: string, id: long, pgid: long, known: Vector[long])
+
+// The process of `tree` that has used the most processor time in `table` (`marshal.liveProcesses`),
+// the first listed of those that tie; None where the listing holds none of it.
+busiestOf(table: Vector[GroupedCpu], tree: JobTree) -> Option[long]
+  var best: Option[GroupedCpu] = None
+  for row in table
+    if tree.pids.contains(row.sample.pid) && best.forall(b -> row.sample.cpu > b.sample.cpu) then best = Some(row)
+  best.map(b -> b.sample.pid)
+
+// One act done: what, when on the daemon's clock, and the process sampled (0 for none).
+data Done(act: Act, atMs: long, pid: long = 0)
+
+// Does `acts` to `target` through the platform `p`, at `now`, the sample written to `sampleFile`
+// over `sampleSeconds`. Signals reach the whole tree as it is when each is sent.
+carryOut(
+    target: Target,
+    acts: Vector[Act],
+    sampleFile: string,
+    now: long,
+    p: Platform = Native,
+    sampleSeconds: int = SampleSeconds
+) -> Vector[Done] =
+  acts.map(a -> a match
+    Sample ->
+      val table = marshal.liveProcesses(p)
+      val tree = marshal.treeOf(target.home, target.id, target.pgid, table, target.known)
+      val pid = busiestOf(table, tree)
+      pid.foreach(q -> val _ = p.sample(q, sampleSeconds, sampleFile))
+      Done(Sample, now, pid.getOrElse(0))
+    Term ->
+      marshal.signalGroups(target.home, target.id, target.pgid, target.known, signal.Terminate, p)
+      Done(Term, now)
+    Kill ->
+      marshal.signalGroups(target.home, target.id, target.pgid, target.known, signal.Kill, p)
+      Done(Kill, now))
+
+// Stops `target` from `w`'s state on the calling thread, sleeping until each step is due, and
+// answers what was done and when; returns once SIGKILL has been sent, or at once for a job not out
+// of time. The daemon runs it on a thread of its own.
+stopNow(
+    target: Target,
+    w: Watched,
+    sampleFile: string,
+    graceMs: long = KillGraceMs,
+    p: Platform = Native,
+    sampleSeconds: int = SampleSeconds
+) -> Vector[Done]
+  var phase = w.phase
+  var done: Vector[Done] = []
+  loop
+    val now = time.monotonic().toMillis
+    val s = step(Watched(w.startedMs, w.deadlineMs, w.quietMs, w.quietSince, phase), now, graceMs)
+    done = done ++ carryOut(target, s.acts, sampleFile, now, p, sampleSeconds)
+    phase = s.phase
+    phase match
+      Running -> break
+      Killed(_) -> break
+      Terming(_, termAt) ->
+        val wait = termAt + graceMs - time.monotonic().toMillis
+        if wait > 0 then threads.sleep(millis(wait))
+      Sampling(_) -> ()
+  done

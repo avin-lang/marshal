@@ -1,0 +1,96 @@
+module tests
+
+// The stopping sequence against a real job that ignores SIGTERM: the sample comes first, SIGTERM
+// leaves the job running, and SIGKILL after the grace ends its whole tree. A deadline and a quiet
+// timeout stop it the same way.
+import avin.fs
+import avin.process.Command
+import avin.threads
+import avin.time
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{deadlines as dlns}
+import dev.avinlang.marshal.deadlines.{Watched, Done, Sample, Term, Kill, Target}
+import dev.avinlang.marshal.learn
+
+// Whether process `pid` is still running (a zombie waiting to be reaped is not).
+private dlRunning(pid: long) -> bool
+  val st = Command("ps", "-p", pid.toString(), "-o", "stat=").output().getOrElse("").trim
+  st.nonEmpty && !st.startsWith("Z")
+
+// Starts a job of two processes in a group of its own, both ignoring SIGTERM, stops it from `w`
+// (made with the time now) with a one-second grace, and checks the sequence: the sample, then TERM
+// with the job still running after it, then KILL at least the grace later, with nothing left.
+private dlStopsIgnoringTerm(make: (long) -> Watched, why: string, tag: string)
+  val child = Command("sh", "-c", "trap '' TERM; sleep 300 & sleep 300; wait").inNewGroup.start().ok.get
+  val leader = child.pid()
+  val pgid = child.group().getOrElse(leader)
+  var members: Vector[long] = []
+  for _ in 0 ..< 100
+    members = marshal.groupMembers(pgid)
+    if members.length >= 3 then break
+    threads.sleep(time.millis(50))
+  assert(members.length >= 3, s"$members")
+  val dir = fs.createTempDir("marshal-deadlines-").ok.get
+  val sample = s"$dir/$tag.sample.txt"
+  val target = Target("/nonexistent-marshal-home", 1, pgid, [])
+  val w = make(time.monotonic().toMillis)
+  assertEq(dlns.step(w, time.monotonic().toMillis).phase, dlns.Sampling(why))
+  // checking between TERM and KILL needs the sequence one step at a time
+  var phase = w.phase
+  var done: Vector[Done] = []
+  var aliveAfterTerm = false
+  loop
+    val now = time.monotonic().toMillis
+    val s = dlns.step(Watched(w.startedMs, w.deadlineMs, w.quietMs, w.quietSince, phase), now, 1000)
+    done = done ++ dlns.carryOut(target, s.acts, sample, now, sampleSeconds = 1)
+    phase = s.phase
+    if s.acts == [Term]
+      threads.sleep(time.millis(300))
+      aliveAfterTerm = members.forall(dlRunning)
+    if dlns.nextWake(Watched(w.startedMs, w.deadlineMs, w.quietMs, w.quietSince, phase), now, 1000).isEmpty
+      break
+    threads.sleep(time.millis(50))
+  val _ = child.waitFor()
+  for _ in 0 ..< 50
+    if !members.exists(dlRunning) then break
+    threads.sleep(time.millis(100))
+  assertEq(done.map(d -> d.act), [Sample, Term, Kill])
+  assert(members.contains(done(0).pid), s"sampled ${done(0).pid}, not one of $members")
+  assert(aliveAfterTerm, "the job ended on SIGTERM, which it ignores")
+  assert(done(2).atMs - done(1).atMs >= 1000, s"KILL ${done(2).atMs - done(1).atMs}ms after TERM")
+  assert(done(2).atMs - done(1).atMs < 3000, s"KILL ${done(2).atMs - done(1).atMs}ms after TERM")
+  for pid in members do assert(!dlRunning(pid), s"process $pid outlived the KILL")
+  assertEq(dlns.reason(phase), Some(why))
+  val _ = fs.removeDirAll(dir)
+
+@test("stopping: a real job at its deadline: sample, TERM it ignores, KILL after the grace")
+deadlineStopsIgnoringTerm()
+  dlStopsIgnoringTerm(now -> Watched(now - 2000, 1000), learn.TimedOut, "deadline")
+
+@test("stopping: a real job at its quiet timeout: the same sequence, outcome quiet")
+quietStopsIgnoringTerm()
+  dlStopsIgnoringTerm(now -> Watched(now, 3600000, 1000, now - 2000), learn.QuietOut, "quiet")
+
+@test("stopping: stopNow drives the whole sequence on its own clock, KILL the grace after TERM")
+stopNowDrives()
+  val child = Command("sh", "-c", "trap '' TERM; sleep 300").inNewGroup.start().ok.get
+  val leader = child.pid()
+  val pgid = child.group().getOrElse(leader)
+  for _ in 0 ..< 100
+    if marshal.groupMembers(pgid).length >= 2 then break
+    threads.sleep(time.millis(50))
+  val now = time.monotonic().toMillis
+  val done = dlns.stopNow(
+    Target("/nonexistent-marshal-home", 1, pgid, []),
+    Watched(now - 2000, 1000),
+    "/dev/null",
+    800,
+    sampleSeconds = 1
+  )
+  val _ = child.waitFor()
+  assertEq(done.map(d -> d.act), [Sample, Term, Kill])
+  assert(done(2).atMs - done(1).atMs >= 800, s"KILL ${done(2).atMs - done(1).atMs}ms after TERM")
+  for _ in 0 ..< 50
+    if marshal.groupMembers(pgid).isEmpty then break
+    threads.sleep(time.millis(100))
+  assertEq(marshal.groupMembers(pgid), [])
