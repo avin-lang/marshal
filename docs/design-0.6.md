@@ -37,9 +37,10 @@ clock, and the e2e ones against a real daemon.
   after `kill_grace`.
 - **I10 A lost client loses nothing.** A `marshal run`, `wait` or `top` whose terminal or ssh
   connection dies leaves its job running; `marshal wait <id>` picks it up again.
-- **I11 Learning is per command.** A job's reservation and deadline come from runs of its own key
-  (4.1) or from the defaults; never from another command's runs.
-- **I12 Description is inert.** Changing a job's owner or label changes no decision.
+- **I11 Learning is per key.** A job's reservation and deadline come from runs of its own key (4.1)
+  or from the defaults; never from another key's runs.
+- **I12 Description is inert.** Changing a job's label changes no decision. Owner and kind only
+  choose the learning key (4.1); they never order or admit a job by themselves.
 
 ## 2. Precedents
 
@@ -89,7 +90,11 @@ Config   { budget (polite applied), memFloor, killFloor, evictInterval }
 
 `borrower` is recorded at start: true when some eligible job ahead was waiting. R is
 **preemptible by J** iff `R.borrower && J ahead of R && J.eligibleSince < R.startedAt`.
-`nominated` maps a waiting job to the memory freed for it by preemption, held until it starts.
+`nominated` maps a waiting job to memory held for it from the moment it preempts until it starts.
+The amount held is the waiting job's own reservation, not just its victims' memory. Holding only
+the victims' memory would let a borrower take the remaining slack during the grace, so the job
+would no longer fit, and that could repeat every grace with I3 unbounded. The scheduler core found
+this and implements the job's own reservation.
 
 ### 3.2 One pass
 
@@ -108,7 +113,7 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
           start(J, borrower = blockedAhead); continue
       if not blockedAhead:                           // only the first blocked job preempts
           V = minimalVictims(J)
-          if V != none: preempt(V); nominate(J, Σ held(V))
+          if V != none: preempt(V); nominate(J, J.resv)
       blockedAhead = true                            // later jobs may still borrow what is left
   return actions
 
@@ -202,10 +207,45 @@ to `peak × 1.25`. A second eviction or OOM ends it for good (outcome `evicted` 
 
 ### 4.1 Key
 
-The key is `signature + "\n" + place`.
+**Final (owner, 2026-12-12): learning is keyed on owner + kind.** A job is described by three names,
+each with one purpose:
 
-- **signature** is the argv exactly, joined with NUL. There is no normalising of numbers, no script
-  stripping, and no kind.
+- **owner**: the project or release the work is for (`sysl`, `fettle`). It is what `kill --owner`
+  and `reserve` act on, and it scopes kinds: `sysl/compiler-gate` and `fettle/compiler-gate` are
+  different things.
+- **kind**: a fine-grained, free-form category of work, chosen by the submitter and stable across
+  runs (`compiler-gate`, `stage2-build`, `train`, `emit-tests`). It is what marshal learns from. It
+  is not a fixed list, and it carries no built-in defaults. 0.5's kinds failed by being a handful of
+  coarse names (`test`, `build`) with one average each.
+- **label**: a readable description of this one run (`ip3 helpers, 4 files`). It may differ every
+  run, and it is never learned from.
+
+The key is `owner + "/" + kind` when a kind is given. Otherwise it is `signature + "\n" + place`,
+where:
+
+Precedents: LSF application profiles (a named category per type of work, carrying its resource
+needs), Borg Autopilot (resources learned per named job), and the Slurm prediction tools that key
+on account and job name. Neither the exact command nor a coarse category works. Agents' throwaway
+scripts make every command new, and a coarse category averages unlike work together.
+
+Helping submitters converge (the names only help if they are reused):
+
+- Submitting a kind marshal has not seen for that owner prints, on stderr, `new kind "ip3-group"
+  for owner sysl (reserving 8G until learned); known: compiler-gate 21G ~6m, train 17G ~25m, …`.
+- `marshal kinds [--owner o]` lists each learned kind with its reservation, typical duration, run
+  count and spread.
+- A kind whose recent peaks spread widely (the highest more than 3× the median, over at least 5
+  runs) is flagged in both places: `kind gate varies 1–21G: split it?`. Until it is split, its
+  reservation follows the high end (4.2), so a mixed kind wastes room but is never unsafe.
+- `marshal --help` opens with "How marshal learns": `--owner` is the project; `--kind` names the
+  type of work, the same kind for the same work every time; start a new kind only when the size
+  really differs (`gate-full` versus `gate-one-file`); `--label` describes this run for people,
+  and anything instance-specific (a ticket, a branch, a file list) goes there, never in the kind.
+
+For a job without a kind:
+
+- **signature** is the argv exactly, joined with NUL. There is no normalising of numbers, and no
+  script stripping.
 - **place** is where the job ran. Inside a git repository it is the repository's identity (the
   absolute path of `git rev-parse --git-common-dir`) plus the path within the worktree. Outside one
   it is the absolute canonical directory. So `~/dev/sysl-lang/sysl-fix-x/compiler` and
@@ -380,7 +420,8 @@ macOS, `avahi-publish` on Linux where it is installed, otherwise not at all.
 
 ## 8. Every existing command and flag
 
-Kinds and job types are dropped. The firm recommendation and its reasons are below the table.
+Job types are dropped. Kinds are kept, as fine-grained free-form categories that key learning
+(4.1). The reasons are below the table.
 
 | Command / flag | Verdict | Reason |
 | --- | --- | --- |
@@ -391,7 +432,7 @@ Kinds and job types are dropped. The firm recommendation and its reasons are bel
 | `--quick`, `--quick-anyway` | drop: accepted, ignored, warns | a short job fits by memory like any other; the lane admitted by guessed duration outside the budget |
 | `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
 | `--quiet-load` | drop: refused | waiting on load outside marshal blocks every job behind it, for a reason marshal cannot control |
-| `--kind` | drop: accepted, ignored, warns | learning is per command; kinds were the fallback chain that poisoned estimates |
+| `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
 | `--units`, `--units-exact` | drop: accepted, ignored, warns | CPU is a soft share by level, never admission |
 | `--mem` | change: the reservation exactly, for this job | still learned from; one meaning instead of a "ceiling" |
 | `--mem-exact` | drop: accepted, ignored | `--mem` is exact now |
@@ -401,8 +442,8 @@ Kinds and job types are dropped. The firm recommendation and its reasons are bel
 | `--after`, `--after-ok`, `--after-any` | keep | plain dependencies (Slurm `--dependency`) |
 | `--retries`, `--retry-delay` | drop: refused (exit 2) | retrying on failure is the caller's policy; marshal requeues only what it killed itself. Drops the waiting-to-retry state |
 | `run-type`, `train` | drop: print the replacement, exit 2 | see below |
-| `wait`, `events` | keep | `landing-done` becomes `critical-done` (old name accepted); filter `kind=` becomes `level=`; new events `preempted`, `requeued`, `evicted`, `oom` |
-| `ls` | keep | `--lane` becomes `--level`; `--kind` dropped; columns lose UNITS, KIND, FROM; gain LEVEL and a WHY for each queued job (`blocked (needs 20G, 12G free)`, `behind #12`, `pressure (warn)`, `nominated (preempting #31)`, `after #5`, `held`) |
+| `wait`, `events` | keep | `landing-done` becomes `critical-done` (old name accepted); filter `kind=` keeps its name (the new kind) and `level=` is added; new events `preempted`, `requeued`, `evicted`, `oom` |
+| `ls` | keep | `--lane` becomes `--level`; `--kind` filters by the new kind; columns lose UNITS and FROM; KIND shows the kind; gain LEVEL and a WHY for each queued job (`blocked (needs 20G, 12G free)`, `behind #12`, `pressure (warn)`, `nominated (preempting #31)`, `after #5`, `held`) |
 | `kill` (+ `--owner`, `--label`, `--all`) | keep | `--include-landing` becomes `--include-critical` |
 | `rerun` | keep; `--quick-anyway` ignored | |
 | `clean` | keep | also removes the `runs/`, `steps/` and `typed/` directories 0.5 left behind |
@@ -417,7 +458,7 @@ Kinds and job types are dropped. The firm recommendation and its reasons are bel
 | `reserve`, `unreserve` | drop | a second priority system; release work is `--urgent`, trains `--critical` |
 | `tail`, `grep` | keep | |
 | `status` | keep | drops units; adds pressure, available, containment mode, nominations |
-| `history`, `stats` | keep | `--kind` becomes `--level`; `stats` groups by learning key (shown by label) instead of kind |
+| `history`, `stats` | keep | `--level` added, `--kind` filters by the new kind; `stats` groups by learning key (owner/kind, or the command when there is no kind) |
 | `top` | keep | section 7; meters for memory held, reserved and machine available instead of units |
 | `stop`, `restart` (+ `--wait`, `--force`) | keep | guard: refused while a critical or exclusive job runs |
 | `remote token` / `rotate` | keep | |
@@ -426,11 +467,13 @@ Kinds and job types are dropped. The firm recommendation and its reasons are bel
 | config `units`, `raise_after`, `drain_after`, `low_promote_after`, `load_wait`, `deadline_margin` | drop | warned in `daemon.log`, never fatal, so a 0.5 config still starts |
 | config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind` |
 
-**Recommendation: drop kinds and job types.**
+**Kinds kept and redefined; job types dropped.**
 
-- *Kinds* did three jobs: they keyed fallback learning (now forbidden by I11), they chose default
-  deadlines (now one generous default), and they grouped `stats` (labels do this better). Nothing
-  is left for them to do. A kind kept as decoration would invite the next fallback.
+- *Kinds*, as 0.5 had them, did three jobs: they keyed a fallback chain of learning, chose default
+  deadlines, and grouped `stats`. Each went wrong because there were a handful of coarse kinds.
+  0.6's kind has one job: with the owner, it names a type of work to learn from (4.1). It has no
+  built-in defaults and no fallback, and a never-seen kind gets the conservative defaults. `stats`,
+  `history` and `ls` show it, and `--kind` filters by it.
 - *Job types and the runner*: `jobtype`, `runner`, `steps`, `stepgroup`, `snapshot`, the step
   protocol and the compiled-step cache are a second program inside marshal. They exist to run steps
   that a shell script runs equally well, and scheduling never needed to know steps. The train
@@ -461,7 +504,9 @@ Kinds and job types are dropped. The firm recommendation and its reasons are bel
   `events.jsonl`, whose ending events record `cmd`, `dir`, `peak_rss`, `run_ms` and `peak_cores`,
   using 4.1's key. 0.5 already does this for older versions.
 - **`events.jsonl`** is append-only and read as is. In old events `landing: true` reads as critical,
-  `urgent` as urgent, `low` as low, else normal; `kind` is ignored. New events are only added.
+  `urgent` as urgent, `low` as low, else normal. Old kinds (`test`, `build`…) are coarse, so the
+  rebuild learns nothing from them: an old event is learned under its command key only. New events
+  are only added.
   `rerun` of an old job maps its spec through the same rules.
 - **The CLI** names each removed flag once on stderr and goes on, or refuses with exit 2, exactly as
   section 8 says. For example: `marshal: --units is ignored since 0.6: memory decides admission and
@@ -484,8 +529,9 @@ Kinds and job types are dropped. The firm recommendation and its reasons are bel
 3. **Preemption grace.** Recommend **15s** before SIGKILL. A borrower loses its work either way, so
    waiting longer only delays the waiting job and the memory it needs. Deadlines keep 30s, for the
    sample and the job's own cleanup.
-4. **Job types and kinds.** Recommend **drop both** (section 8), and ship the train as a script
-   that runs its gate as a critical marshal job.
+4. **Job types and kinds.** Job types are dropped, and the train ships as a script that runs its
+   gate as a critical marshal job. **Kinds: final, owner, 2026-12-12**: kept as fine-grained
+   free-form categories, which with the owner are the learning key (4.1).
 5. **Multi-machine scheduling.** Recommend **not in 0.6**. HTCondor flocking and Slurm need a
    shared view of every host, plus file systems and credentials 0.6 does not have. A later
    step-wise path: a client-side `marshal hosts` that reads each host's read-only `/v1/status` and
@@ -526,11 +572,15 @@ in parallel.
    per invariant I1–I7 and per case in 3.4; a randomized property test over event sequences checking
    I1, I3, I4, I6 and I7; the 0.5 incident replayed (an urgent 20G gate and three small normal
    jobs) where the gate starts as soon as memory allows.
-5. **Learning v7.** The exact key with repository identity, the window, margin and defaults of
-   section 4, lower-bound recording, and `memory.json` v7 rebuilt from `events.jsonl` with v6 set
-   aside. Tests: never-seen gets `default_mem` while a neighbour key is known; an overrun raises the
-   next reservation; a spike decays after 10 runs; two worktrees share a key; the rebuild from a 0.5
-   event log.
+5. **Learning v7.** The owner + kind key, and the exact-command key with repository identity for a
+   job without a kind; the window, margin and defaults of section 4; lower-bound recording; the
+   spread flag; and `memory.json` v7 rebuilt from `events.jsonl` with v6 set aside. Tests:
+   - never-seen gets `default_mem` while a neighbour key is known, and a new kind under a known
+     owner gets nothing from the owner's other kinds;
+   - an overrun raises the next reservation, and a spike decays after 10 runs;
+   - two worktrees share a command key, and the same kind from two owners is two keys;
+   - a kind spread past 3× is flagged;
+   - the rebuild from a 0.5 event log.
 6. **Deadlines.** The formula of section 5, the after-timeout widening, and the kill sequence with
    sample and grace through the platform. Tests: each branch of the formula; SIGTERM then SIGKILL
    timing on a job that ignores TERM; `quiet` the same.
@@ -541,8 +591,10 @@ in parallel.
    I10 (kill the client, the job survives).
 8. **CLI and protocol surface.** Every row of section 8, the removed-flag messages and aliases, the
    `ls`/`status`/`history`/`stats` columns and WHY texts, config key warnings, and rewrites of
-   `protocol.md` and the README. Tests: the usage tests for every kept, changed, ignored and refused
-   flag; `--json` shapes.
+   `protocol.md` and the README. Also `marshal kinds [--owner o]`, the "new kind" line on
+   submission, and "How marshal learns" at the head of `marshal --help` (4.1). Tests: the usage
+   tests for every kept, changed, ignored and refused flag; `--json` shapes; the new-kind line with
+   the owner's known kinds; `--help` begins with the learning section.
 9. **Terminal over ssh.** Colour and width rules for non-TTY output, `top` key decoding (CSI, SS3,
    tilde forms, ESC timeout), resize, terminal restore on signals, and memory meters. Tests: decoder
    tables; a pty-driven `top` session under `TERM=screen` and `xterm`, resize included; piped `ls`
