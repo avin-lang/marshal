@@ -84,3 +84,4 @@ A new decision is a new file in this directory, added to the end of this list.
 - [0.4.8: priorities from `top`, and moving a job one place (branch `top-priority`)](0-4-8-priorities-from-top-and-moving-a-job-one-place.md)
 - [A tenth more on a learned deadline (branch `deadline-margin`)](a-tenth-more-on-a-learned-deadline.md)
 - [`marshal amend` changes a job's lane (branch `amend-lane`)](marshal-amend-changes-a-jobs-lane.md)
+- [The release script, and one place for the version (branch `release-script`)](release-script.md)
