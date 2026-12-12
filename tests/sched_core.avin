@@ -1,0 +1,490 @@
+module tests
+
+// The scheduler core (sched/core.avin): one test per invariant I1-I7 of the 0.6 design, one per case
+// of its section 3.4, eviction order, the 0.5 incident replayed, and a randomized run of event
+// sequences checking I1, I3, I4, I6 and I7 after every step against fit rules written out again here.
+import avin.random.Random
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Nomination, Action, Start, Preempt, Nominate, Evict}
+import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical}
+import dev.avinlang.marshal.sched.{Pressure, PressureNormal, PressureWarn, PressureCritical, PressureUnknown}
+
+val scG: long = 1073741824
+
+// A 32G budget, the default 2G memory floor and 1G kill floor.
+val scCfg: Config = Config(32 * scG)
+
+// A job of `resvG` gigabytes at `level`, eligible since `since`, its seq its id unless given.
+scJob(
+    id: long,
+    level: Level,
+    resvG: long,
+    since: long = 0,
+    seq: long = 0,
+    exclusive: bool = false,
+    noBorrow: bool = false
+) -> Job = Job(id, if seq == 0 then id else seq, level, resvG * scG, since, exclusive, noBorrow)
+
+// `j` running since `at`, measured at `measuredG` gigabytes.
+scRun(j: Job, at: long, measuredG: long = 0, borrower: bool = false, stopping: bool = false) -> Running =
+  Running(j, at, measuredG * scG, borrower, stopping)
+
+// A calm machine with `availG` gigabytes available.
+scCalm(availG: long = 64) -> Reading = Reading(PressureNormal, availG * scG)
+
+scDecide(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    noms: Vector[Nomination] = [],
+    reading: Reading = scCalm(),
+    now: long = 100,
+    evictAfter: long = 0
+) -> Vector[Action] = sched.decide(jobs, running, noms, reading, scCfg, now, evictAfter)
+
+// ---- invariants ----
+
+@test("sched core I1: a job starts only when it fits beside held and nominated memory and the live check")
+scI1MemoryFit()
+  // held is the larger of reservation and measured: 20G reserved, measured 24G
+  val r = [scRun(scJob(1, Normal, 20), 0, measuredG = 24)]
+  assertEq(scDecide([scJob(2, Normal, 10, since = 1)], r), [])
+  assertEq(scDecide([scJob(2, Normal, 8, since = 1)], r), [Start(2, false)])
+  // the room nominated for another waiting job is not free
+  val noms = [Nomination(9, 6 * scG)]
+  assertEq(scDecide([scJob(2, Normal, 4, since = 1)], r, noms), [])
+  assertEq(scDecide([scJob(2, Normal, 2, since = 1)], r, noms), [Start(2, false)])
+  // starts in one pass count against each other
+  assertEq(scDecide([scJob(2, Normal, 6), scJob(3, Normal, 6)], r), [Start(2, false)])
+  // the live check: 12G available, 4G of it reserved but untouched by a running job, 2G floor
+  val r2 = [scRun(scJob(1, Normal, 6), 0, measuredG = 2)]
+  assertEq(scDecide([scJob(2, Normal, 7)], r2, reading = scCalm(12)), [])
+  assertEq(scDecide([scJob(2, Normal, 6)], r2, reading = scCalm(12)), [Start(2, false)])
+
+@test("sched core I2: nothing starts under warn or critical pressure; unknown counts as normal")
+scI2NoPressureStarts()
+  val q = [scJob(1, Critical, 1)]
+  assertEq(scDecide(q, [], reading = Reading(PressureWarn, 64 * scG)), [])
+  assertEq(scDecide(q, [], reading = Reading(PressureCritical, 64 * scG)), [])
+  assertEq(scDecide(q, [], reading = Reading(PressureUnknown, 64 * scG)), [Start(1, false)])
+  // under critical pressure the pass evicts and starts nothing
+  val r = [scRun(scJob(2, Low, 4), 0)]
+  assertEq(scDecide(q, r, reading = Reading(PressureCritical, 64 * scG)), [Evict(2)])
+
+@test("sched core I3: a borrower is preempted the moment the job it borrowed from would fit without it")
+scI3StrictOrder()
+  // urgent 20G gate eligible at 10; a non-borrower of 8G from before; a borrower of 14G since 20
+  val gate = scJob(1, Urgent, 20, since = 10)
+  val old = scRun(scJob(2, Normal, 8), 0)
+  val borrower = scRun(scJob(3, Normal, 14, since = 15), 20, borrower = true)
+  assertEq(scDecide([gate], [old, borrower]), [Preempt(3, 1), Nominate(1, 20 * scG)])
+  // a borrower that started before the gate became eligible is not its borrower
+  val earlier = scRun(scJob(3, Normal, 14), 5, borrower = true)
+  assertEq(scDecide([gate], [old, earlier]), [])
+  // one that started in the very instant the gate became eligible is
+  val same = scRun(scJob(3, Normal, 14), 10, borrower = true)
+  assertEq(scDecide([gate], [old, same]), [Preempt(3, 1), Nominate(1, 20 * scG)])
+  // while it stops, nothing more is preempted, and the gate starts once it is gone
+  val stopping = scRun(scJob(3, Normal, 14), 20, borrower = true, stopping = true)
+  val noms = [Nomination(1, 20 * scG)]
+  assertEq(scDecide([gate], [old, stopping], noms), [])
+  assertEq(scDecide([gate], [old], noms), [Start(1, false)])
+
+@test("sched core I4: first come first served within a level among jobs that do not borrow")
+scI4Fcfs()
+  val a = scJob(1, Normal, 20)
+  val b = scJob(2, Normal, 20)
+  // listed in any order, the job ahead goes first
+  assertEq(scDecide([b, a], []), [Start(1, false)])
+  assertEq(scDecide([b, a], [], reading = scCalm(100)), [Start(1, false)])
+  // room for both: both, in order
+  val small = scJob(3, Normal, 4)
+  assertEq(scDecide([small, a], []), [Start(1, false), Start(3, false)])
+  // a job behind a blocked one starts only as a borrower
+  val r = [scRun(scJob(9, Normal, 16), 0)]
+  assertEq(scDecide([b, small, a], r), [Start(3, true)])
+
+@test("sched core I5: decide takes no duration, ETA or deadline, and shifting the clock changes nothing")
+scI5NoDuration()
+  // the signature, written out: its only time is `now` and the eviction instant, both instants
+  val f: (
+    Vector[Job],
+    Vector[Running],
+    Vector[Nomination],
+    Reading,
+    Config,
+    long,
+    long
+  ) -> Vector[Action] = sched.decide
+  val gate = scJob(1, Urgent, 20, since = 10)
+  val r = [scRun(scJob(2, Normal, 8), 0), scRun(scJob(3, Normal, 14), 20, borrower = true)]
+  val shift: long = 1000000000
+  val gate2 = scJob(1, Urgent, 20, since = 10 + shift)
+  val r2 = [scRun(scJob(2, Normal, 8), shift), scRun(scJob(3, Normal, 14), 20 + shift, borrower = true)]
+  assertEq(f([gate], r, [], scCalm(), scCfg, 100, 0), f([gate2], r2, [], scCalm(), scCfg, 100 + shift, 0))
+
+@test("sched core I6: preemption kills a minimal set of the waiting job's borrowers, and only to make it fit")
+scI6MinimalPreemption()
+  val gate = scJob(1, Urgent, 12, since = 10)
+  val old = scRun(scJob(2, Normal, 8), 0)
+  // victim order: the low 2G first, then the newest normal (10G); the low one is spared again
+  val low = scRun(scJob(3, Low, 2), 30, borrower = true)
+  val older = scRun(scJob(4, Normal, 10), 20, borrower = true)
+  val newer = scRun(scJob(5, Normal, 10), 40, borrower = true)
+  assertEq(scDecide([gate], [old, low, older, newer]), [Preempt(5, 1), Nominate(1, 12 * scG)])
+  // a bigger job needs both normal borrowers; the low one is still spared
+  val gate22 = scJob(1, Urgent, 22, since = 10)
+  assertEq(scDecide([gate22], [old, low, older, newer]), [Preempt(5, 1), Preempt(4, 1), Nominate(1, 22 * scG)])
+  // never a non-borrower, and never when killing every borrower would not make it fit
+  val big = scRun(scJob(6, Normal, 20), 0)
+  assertEq(scDecide([gate22], [big, low]), [])
+  // held memory counts: a borrower measured over its reservation frees what it holds
+  val grown = scRun(scJob(7, Normal, 4), 50, measuredG = 12, borrower = true)
+  assertEq(scDecide([gate], [old, grown, newer]), [Preempt(7, 1), Nominate(1, 12 * scG)])
+
+@test("sched core I7: a job preempted once never starts as a borrower, so it is never preempted twice")
+scI7AtMostOnce()
+  val r = [scRun(scJob(9, Normal, 16), 0)]
+  val head = scJob(1, Urgent, 20)
+  val again = scJob(2, Normal, 4, noBorrow = true)
+  assertEq(scDecide([head, again], r), [])
+  // a fresh job of the same size borrows
+  assertEq(scDecide([head, scJob(3, Normal, 4)], r), [Start(3, true)])
+  // with nothing blocked ahead it starts, as a non-borrower nobody can preempt
+  assertEq(scDecide([again], r), [Start(2, false)])
+  val running = scRun(again, 100)
+  assert(!sched.preemptible(running, head))
+
+// ---- the cases of section 3.4 ----
+
+@test("sched core case: a job reserving the whole budget runs alone")
+scCaseWholeBudget()
+  val whole = scJob(1, Normal, 32)
+  assertEq(scDecide([whole], [scRun(scJob(2, Low, 1), 0)]), [])
+  assertEq(scDecide([whole], [], [Nomination(3, scG)]), [])
+  assertEq(scDecide([whole], []), [Start(1, false)])
+
+@test("sched core case: a critical job needing the whole machine waits only for jobs started before it")
+scCaseCriticalWhole()
+  val crit = scJob(1, Critical, 32, since = 10)
+  val before = scRun(scJob(2, Normal, 8), 0)
+  // nothing behind it starts except as a borrower
+  val q = [crit, scJob(3, Normal, 4, since = 20), scJob(4, Low, 2, since = 20)]
+  assertEq(scDecide(q, [before], now = 20), [Start(3, true), Start(4, true)])
+  // when the job from before ends, the borrowers are preempted and the room nominated for it
+  val b3 = scRun(scJob(3, Normal, 4, since = 20), 20, borrower = true)
+  val b4 = scRun(scJob(4, Low, 2, since = 20), 20, borrower = true)
+  assertEq(scDecide([crit], [b3, b4], now = 50), [Preempt(4, 1), Preempt(3, 1), Nominate(1, 32 * scG)])
+  // once they are gone it starts, ahead of them, requeued with noBorrow
+  val back = [crit, scJob(3, Normal, 4, since = 60, noBorrow = true), scJob(4, Low, 2, since = 60, noBorrow = true)]
+  assertEq(scDecide(back, [], [Nomination(1, 32 * scG)], now = 60), [Start(1, false)])
+
+@test("sched core case: two critical jobs, the second borrowing until the first needs the room")
+scCaseTwoCritical()
+  val n1 = scRun(scJob(1, Normal, 12), 0)
+  val n2 = scRun(scJob(2, Normal, 4), 0)
+  val c1 = scJob(3, Critical, 24, since = 10)
+  val c2 = scJob(4, Critical, 8, since = 20)
+  // first come first served; the second borrows what the first cannot use yet
+  assertEq(scDecide([c2, c1], [n1, n2], now = 20), [Start(4, true)])
+  // the first then needs that room: the second is preempted
+  val b = scRun(c2, 20, borrower = true)
+  assertEq(scDecide([c1], [n2, b], now = 30), [Preempt(4, 3), Nominate(3, 24 * scG)])
+  // the first starts; the second, back with noBorrow, waits until it fits beside the first
+  val back = scJob(4, Critical, 8, since = 40, noBorrow = true)
+  assertEq(scDecide([c1, back], [n2], [Nomination(3, 24 * scG)], now = 40), [Start(3, false)])
+  val first = scRun(c1, 40)
+  assertEq(scDecide([back], [n2, first], now = 50), [])
+  assertEq(scDecide([back], [first], now = 60), [Start(4, false)])
+
+@test("sched core case: low jobs borrow, go first among victims and in eviction, and never age")
+scCaseLow()
+  val r = [scRun(scJob(9, Normal, 16), 0)]
+  val head = scJob(1, Urgent, 18, since = 10)
+  assertEq(scDecide([head, scJob(2, Low, 4, since = 10)], r, now = 20), [Start(2, true)])
+  // first among victims, though a normal borrower started after it
+  val low = scRun(scJob(2, Low, 6), 20, borrower = true)
+  val normal = scRun(scJob(3, Normal, 6), 30, borrower = true)
+  assertEq(scDecide([head], [scRun(scJob(9, Normal, 8), 0), low, normal]), [Preempt(2, 1), Nominate(1, 18 * scG)])
+  // first in eviction among jobs within their reservations, though a normal one started later
+  assertEq(
+    scDecide(
+      [],
+      [scRun(scJob(5, Normal, 4), 30), scRun(scJob(6, Low, 4), 10)],
+      reading = Reading(PressureCritical, 8 * scG)
+    ),
+    [Evict(6)]
+  )
+  // a low job waiting since long ago stays behind a normal job submitted just now
+  val old = scJob(7, Low, 20, since = 0)
+  val fresh = scJob(8, Normal, 20, since = 999999999)
+  assertEq(scDecide([old, fresh], [], now = 1000000000), [Start(8, false)])
+
+@test("sched core case: an exclusive job starts only when nothing runs, holds every start, and keeps its place")
+scCaseExclusive()
+  val u = scJob(1, Urgent, 8)
+  val e = scJob(2, Normal, 4, exclusive = true)
+  val later = scJob(3, Normal, 2)
+  // it waits behind urgent work; later normal work only borrows
+  assertEq(scDecide([later, e, u], []), [Start(1, false), Start(3, true)])
+  // it starts only when nothing runs
+  assertEq(scDecide([e, later], [scRun(u, 0)]), [Start(3, true)])
+  assertEq(scDecide([e, later], []), [Start(2, false)])
+  // while it runs nothing starts, whatever its level
+  assertEq(scDecide([scJob(4, Critical, 1)], [scRun(e, 0)]), [])
+  // a borrower is preempted for it: it needs the machine empty
+  val b = scRun(later, 50, borrower = true)
+  assertEq(scDecide([scJob(2, Normal, 4, since = 10, exclusive = true)], [b]), [Preempt(3, 2), Nominate(2, 32 * scG)])
+
+@test(
+  "sched core case: when accounting allows and the live check refuses, the job waits and preemption counts measured memory"
+)
+scCasePressureVsReservations()
+  // accounting: 8G + 10G within 32G; live: 9G available less 2G untouched is 7G, under 10G + 2G floor
+  val j = scJob(1, Urgent, 10, since = 10)
+  val b = scRun(scJob(2, Normal, 8), 20, measuredG = 6, borrower = true)
+  val nb = scRun(scJob(2, Normal, 8), 0, measuredG = 6)
+  assertEq(scDecide([j], [nb], reading = scCalm(9)), [])
+  // with the borrower gone 9G + its 6G measured is available: it is preempted for the live check
+  assertEq(scDecide([j], [b], reading = scCalm(9)), [Preempt(2, 1), Nominate(1, 10 * scG)])
+
+// ---- eviction ----
+
+@test("sched core eviction: over-reservation first by excess, then borrowers, then the rest; one per quiet interval")
+scEvictionOrder()
+  val over1 = scRun(scJob(1, Normal, 4), 10, measuredG = 6)
+  val over2 = scRun(scJob(2, Normal, 4), 10, measuredG = 9)
+  val overUrgent = scRun(scJob(3, Urgent, 1), 10, measuredG = 20)
+  val borrower = scRun(scJob(4, Normal, 8), 5, borrower = true)
+  val oldLow = scRun(scJob(5, Low, 8), 1)
+  val newLow = scRun(scJob(6, Low, 8), 2)
+  val crit = Reading(PressureCritical, 20 * scG)
+  assertEq(scDecide([], [overUrgent, over1, over2, borrower, oldLow], reading = crit), [Evict(2)])
+  assertEq(scDecide([], [overUrgent, borrower, oldLow], reading = crit), [Evict(3)])
+  assertEq(scDecide([], [borrower, oldLow], reading = crit), [Evict(4)])
+  assertEq(scDecide([], [oldLow, newLow], reading = crit), [Evict(6)])
+  // free memory under the kill floor evicts too
+  assertEq(scDecide([scJob(7, Normal, 1)], [oldLow], reading = Reading(PressureNormal, scG / 2)), [Evict(5)])
+  // within the quiet interval nothing is evicted and nothing starts; a job already stopping is not chosen
+  assertEq(scDecide([scJob(7, Normal, 1)], [oldLow], reading = crit, now = 100, evictAfter = 110), [])
+  assertEq(scDecide([], [scRun(scJob(6, Low, 8), 2, stopping = true), oldLow], reading = crit), [Evict(5)])
+
+// ---- the 0.5 incident ----
+
+@test("sched core: the 0.5 incident, an urgent 20G gate and three small normal jobs, replayed")
+scIncident05()
+  // a normal 16G build has run since 0; the urgent 20G gate queues at 10
+  val build = scRun(scJob(1, Normal, 16), 0)
+  val gate = scJob(2, Urgent, 20, since = 10)
+  assertEq(scDecide([gate], [build], now = 10), [])
+  // three small normal jobs arrive: each starts only as a borrower
+  val s3 = scJob(3, Normal, 5, since = 20)
+  val s4 = scJob(4, Normal, 5, since = 30)
+  val s5 = scJob(5, Normal, 5, since = 40)
+  assertEq(scDecide([gate, s3], [build], now = 20), [Start(3, true)])
+  val r3 = scRun(s3, 20, borrower = true)
+  assertEq(scDecide([gate, s4], [build, r3], now = 30), [Start(4, true)])
+  val r4 = scRun(s4, 30, borrower = true)
+  assertEq(scDecide([gate, s5], [build, r3, r4], now = 40), [Start(5, true)])
+  val r5 = scRun(s5, 40, borrower = true)
+  // the build ends: 15G of borrowers beside the 20G gate is over 32G, so the newest borrower whose
+  // going makes it fit is preempted in that very pass, whatever the borrowers' expected lengths
+  assertEq(scDecide([gate], [r3, r4, r5], now = 50), [Preempt(5, 2), Nominate(2, 20 * scG)])
+  // while it stops nothing refills the room, and the gate starts as soon as it is gone
+  val noms = [Nomination(2, 20 * scG)]
+  val back = scJob(5, Normal, 5, since = 55, noBorrow = true)
+  assertEq(scDecide([gate, scJob(6, Normal, 1, since = 51)], [r3, r4, sched.stopped(r5)], noms, now = 52), [])
+  assertEq(
+    scDecide([gate, back, scJob(6, Normal, 1, since = 51)], [r3, r4], noms, now = 55),
+    [Start(2, false), Start(6, true)]
+  )
+  // borrowers that fit beside the gate are not touched: it starts the moment the build ends
+  assertEq(scDecide([gate], [r3, r4], now = 50), [Start(2, false)])
+
+// ---- randomized event sequences ----
+
+// The fit rule written out again for the checks: `j` beside `running` less the ids in `gone`, and
+// the nominations of other jobs.
+private scFits(j: Job, running: Vector[Running], gone: Vector[long], noms: Vector[Nomination], reading: Reading) -> bool
+  var heldSum: long = 0
+  var untouched: long = 0
+  var freed: long = 0
+  var exclusiveLeft = false
+  var anyLeft = false
+  for r in running
+    if gone.contains(r.job.id)
+      freed = freed + r.measured
+    else
+      heldSum = heldSum + (if r.measured > r.job.resv then r.measured else r.job.resv)
+      untouched = untouched + (if r.job.resv > r.measured then r.job.resv - r.measured else 0)
+      anyLeft = true
+      if r.job.exclusive then exclusiveLeft = true
+  var nominated: long = 0
+  for n in noms
+    if n.id != j.id then nominated = nominated + n.memory
+  val charge = if j.exclusive then scCfg.budget else j.resv
+  val calm = reading.pressure == PressureNormal || reading.pressure == PressureUnknown
+  heldSum + nominated + charge <= scCfg.budget && calm && reading.diskOk
+    && reading.available + freed - untouched - nominated >= j.resv + scCfg.memFloor
+    && !exclusiveLeft && (!j.exclusive || !anyLeft)
+
+private scAheadOf(a: Job, b: Job) -> bool = sched.ahead(a, b)
+
+private scPick(rng: Random, n: int) -> int = rng.nextInt(n)
+
+// Checks one pass's actions against the state it was given, failing with `step` in the message.
+private scCheckPass(
+    step: int,
+    actions: Vector[Action],
+    jobs: Vector[Job],
+    running: Vector[Running],
+    noms: Vector[Nomination],
+    reading: Reading,
+    evicting: bool
+) -> unit
+  val eligible = jobs.filter(j -> sched.eligible(j))
+  var cur = running
+  var curNoms = noms
+  val started = Buffer[long]()
+  var preemptFor: long = 0
+  val victims = Buffer[long]()
+  var stateAtPreempt = running
+  var nomsAtPreempt = noms
+  for a in actions
+    a match
+      Start(id, borrower) ->
+        val j = jobs.find(x -> x.id == id).get
+        // I1 and I2
+        assert(!evicting, s"step $step: job $id started in an eviction pass")
+        assert(scFits(j, cur, [], curNoms, reading), s"step $step: job $id started without fitting")
+        // I4: a non-borrower starts only once every eligible job ahead of it has
+        if !borrower
+          for x in eligible
+            if scAheadOf(x, j) then assert(started.contains(x.id), s"step $step: job $id started before job ${x.id}")
+        // I7
+        if borrower then assert(!j.noBorrow, s"step $step: job $id borrowed again after a preemption")
+        started += id
+        cur = cur ++ [Running(j, 0, 0, borrower)]
+        curNoms = curNoms.filter(n -> n.id != id)
+      Preempt(id, forJob) ->
+        if victims.isEmpty
+          stateAtPreempt = cur
+          nomsAtPreempt = curNoms
+        assert(preemptFor == 0 || preemptFor == forJob, s"step $step: two jobs preempted for in one pass")
+        preemptFor = forJob
+        victims += id
+      Nominate(id, memory) ->
+        curNoms = curNoms.filter(n -> n.id != id) ++ [Nomination(id, memory)]
+      Evict(id) -> assert(evicting, s"step $step: job $id evicted without pressure")
+  // I6: the victims are borrowers of the job they die for, they make it fit, and none could survive
+  if preemptFor != 0
+    val j = jobs.find(x -> x.id == preemptFor).get
+    val stopping = stateAtPreempt.filter(r -> r.stopping).map(r -> r.job.id)
+    val v = victims.toVector
+    for id in v
+      val r = stateAtPreempt.find(x -> x.job.id == id).get
+      assert(!r.stopping && sched.preemptible(r, j), s"step $step: job $id is no borrower of job ${j.id}")
+      assert(
+        !scFits(j, stateAtPreempt, stopping ++ v.filter(x -> x != id), nomsAtPreempt, reading),
+        s"step $step: job $id need not have died"
+      )
+    assert(
+      scFits(j, stateAtPreempt, stopping ++ v, nomsAtPreempt, reading),
+      s"step $step: the victims do not make job ${j.id} fit"
+    )
+  // I3: the first eligible job not started, if its borrowers' removal would make it fit, preempts
+  // (or its victims are already stopping)
+  if !evicting && reading.pressure != PressureWarn
+    val waiting = sched.inOrder(eligible).filter(j -> !started.contains(j.id))
+    if waiting.nonEmpty
+      val j = waiting(0)
+      val atJ = running ++ eligible.filter(
+        x -> started.contains(x.id) && scAheadOf(x, j)
+      ).map(x -> Running(x, 0, 0, false))
+      val stopping = atJ.filter(r -> r.stopping).map(r -> r.job.id)
+      val borrowers = atJ.filter(r -> !r.stopping && sched.preemptible(r, j)).map(r -> r.job.id)
+      val nomsAtJ = noms.filter(n -> !started.contains(n.id))
+      if scFits(j, atJ, stopping ++ borrowers, nomsAtJ, reading) && !scFits(j, atJ, stopping, nomsAtJ, reading)
+        assertEq(preemptFor, j.id)
+
+@test("sched core property: random submits, ends, readings and growth keep I1, I3, I4, I6 and I7")
+scProperty()
+  val rng = Random(20261212)
+  val sizes: Vector[long] = [1, 2, 4, 6, 8, 12, 16, 20, 32]
+  val levels: Vector[Level] = [Low, Normal, Normal, Urgent, Critical]
+  var jobs: Vector[Job] = []
+  var running: Vector[Running] = []
+  var noms: Vector[Nomination] = []
+  val preempted = Buffer[long]()
+  val evicted = Buffer[long]()
+  var now: long = 1000
+  var evictAfter: long = 0
+  var nextId: long = 1
+  var outside: long = 4 * scG
+  var pressure: Pressure = PressureNormal
+  var starts = 0
+  var preemptions = 0
+  var evictions = 0
+  var step = 0
+  while step < 4000
+    now = now + 1 + rng.nextLong(3)
+    val e = rng.nextInt(100)
+    if e < 30
+      val ex = rng.nextInt(100) < 3
+      jobs = jobs ++ [
+        Job(nextId, nextId, levels(scPick(rng, levels.length)), sizes(scPick(rng, sizes.length)) * scG, now, ex)
+      ]
+      nextId = nextId + 1
+    else if e < 48
+      val live = running.filter(r -> !r.stopping)
+      if live.nonEmpty
+        val gone = live(scPick(rng, live.length)).job.id
+        running = running.filter(r -> r.job.id != gone)
+    else if e < 63
+      // every job being stopped is gone; one preempted, or evicted the first time, is requeued
+      for r in running.filter(r -> r.stopping)
+        val again = preempted.contains(r.job.id) || evicted.count(x -> x == r.job.id) == 1
+        if again
+          jobs = jobs ++ [Job(r.job.id, r.job.seq, r.job.level, r.job.resv, now, r.job.exclusive, true)]
+      running = running.filter(r -> !r.stopping)
+    else if e < 78
+      if running.nonEmpty
+        val i = scPick(rng, running.length)
+        val r = running(i)
+        val m = rng.nextLong(r.job.resv * 3 / 2 + 1)
+        running = running.updated(i, Running(r.job, r.startedAt, m, r.borrower, r.stopping))
+    else if e < 90
+      outside = rng.nextLong(12 * scG)
+    else
+      val p = rng.nextInt(100)
+      pressure = if p < 80 then PressureNormal else if p < 88 then PressureWarn else if p < 94 then PressureUnknown else PressureCritical
+    var inUse: long = 0
+    for r in running do inUse = inUse + r.measured
+    val reading = Reading(pressure, 44 * scG - outside - inUse)
+    val evicting = pressure == PressureCritical || reading.available < scCfg.killFloor
+    val actions = sched.decide(jobs, running, noms, reading, scCfg, now, evictAfter)
+    scCheckPass(step, actions, jobs, running, noms, reading, evicting)
+    for a in actions
+      a match
+        Start(id, borrower) ->
+          val j = jobs.find(x -> x.id == id).get
+          jobs = jobs.filter(x -> x.id != id)
+          running = running ++ [Running(j, now, 0, borrower)]
+          noms = noms.filter(n -> n.id != id)
+          starts = starts + 1
+        Preempt(id, _) ->
+          // I7: never twice
+          assert(!preempted.contains(id), s"step $step: job $id preempted twice")
+          preempted += id
+          preemptions = preemptions + 1
+          running = running.map(r -> if r.job.id == id then sched.stopped(r) else r)
+        Nominate(id, memory) -> noms = noms.filter(n -> n.id != id) ++ [Nomination(id, memory)]
+        Evict(id) ->
+          evicted += id
+          evictions = evictions + 1
+          evictAfter = now + 10
+          running = running.map(r -> if r.job.id == id then sched.stopped(r) else r)
+    step = step + 1
+  // the run exercised what it checks
+  assert(starts > 500, s"only $starts starts")
+  assert(preemptions > 10, s"only $preemptions preemptions")
+  assert(evictions > 10, s"only $evictions evictions")
