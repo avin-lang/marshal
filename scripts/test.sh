@@ -7,8 +7,6 @@ avin=${AVIN:-avin}
 mkdir -p .avin/test
 # Never the real take-slot directory: each end-to-end test gives its daemon one of its own.
 export MARSHAL_TAKE_SLOT_DIR=
-# marshal's own steps and types are this tree's, and the stock steps are compiled with $AVIN.
-export MARSHAL_STOCK="$PWD/stock"
 export AVIN="$avin"
 
 # The end-to-end tests record each home they make in .avin/test/homes. However this script ends
@@ -49,5 +47,7 @@ trap 'exit 143' TERM
 [ -n "$STUB_ROOT" ] || sh scripts/exit_trap_test.sh || exit $?
 # So is scripts/release.sh, against a stub of the compiler: what it stages and what it refuses.
 [ -n "$STUB_ROOT" ] || sh scripts/release_test.sh || exit $?
+# And the merge train, against a stub of marshal, in throwaway repositories.
+[ -n "$STUB_ROOT" ] || sh scripts/train_test.sh || exit $?
 "$avin" build . -o .avin/test/marshal || exit $?
 MARSHAL_BIN="$bin" "$avin" test . "$@"
