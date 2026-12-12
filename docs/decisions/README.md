@@ -89,3 +89,5 @@ A new decision is a new file in this directory, added to the end of this list.
 - [A deadline learned from other commands never stops a job sooner than its kind's default (branch `deadline-load`)](deadline-load.md)
 - [`marshal ls`: filters, and rows fitted to the terminal (branch `ls-filters`)](ls-filters.md)
 - [Only jobs that fit the quick lane get into it (branch `quick-fit`)](quick-fit.md)
+- [A drain that converges, and an expected start that says how sure it is (branch `start-eta`)](start-eta.md)
+- [Units that match what a job holds (branch `units-truth`)](units-truth.md)
