@@ -103,6 +103,8 @@ private now() -> long = time.now().epochMillis
 
 private larger(a: long, b: long) -> long = if a > b then a else b
 
+private val MiB: long = 1024 * 1024
+
 class Daemon(val home: string, val config: Config, val events: Channel[Message])
   val jobs: MutableMap[long, Job] = MutableMap[long, Job]()
   val waiters: MutableMap[long, Buffer[Channel[Reply]]] = MutableMap[long, Buffer[Channel[Reply]]]()
@@ -120,6 +122,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // set once the daemon is to end: after the reply it owes is written
   var leaving: bool = false
   var finished: bool = false
+  // how the daemon is ending, for its `daemon_stopped` event
+  var stopHow: string = "stop"
+  // the pressure level last logged (`pressure` events are written on a change of it)
+  var pressureSeen: string = "normal"
   // the program a restart becomes, once its reply is written
   var execAfter: Option[string] = None
   // a `stop --wait` or `restart --wait` waiting for its moment, with the reply it owes
@@ -173,6 +179,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       if leaving then leave()
     Terminate ->
       // a TERM, or the tests' watched process gone: nothing of marshal's is left running
+      stopHow = "terminated"
       for j in jobs.values.toVector
         if alive(j.state)
           marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
@@ -265,6 +272,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
           finish(j, learn.Killed, 0)
         reply.send(Done("marshal: the daemon has stopped"))
+        stopHow = if force then "stop --force" else "stop"
         leaving = true
       elif wait
         stopWhenIdle = Some(reply)
@@ -401,6 +409,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     // a critical job takes the landing lane first; one taken since the pass looked waits for the next
     val takesLanding = slots.isDefined && j.level == "critical" && landingPid == 0
     if takesLanding && !slots.get.takeLanding() then return
+    // what the scheduler judged this start against, and why the job waited, before either changes
+    val facts = startFacts(j)
     val t = now()
     val n = niceOf(j.level, j.spec.exclusive)
     val argv = j.spec.argv
@@ -430,6 +440,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.known = []
     j.stopWhy = ""
     j.why = ""
+    j.memMiBMs = 0
+    j.holdMiBMs = 0
+    j.sampledAt = t
     j.meter = marshal.startMeter(t)
     j.quiet = marshal.quietStart(fs.size(j.log).getOrElse(0), t)
     nominations = nominations.filter(x -> x.id != j.id)
@@ -442,12 +455,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         if takesLanding
           slots.get.landed(j.pid)
           landingPid = j.pid
-        record("started", j)
+        record("started", j, facts)
         awaitExit(j.id, j.pid)
       Err(e) ->
         if takesLanding then slots.get.releaseLanding(0)
         val _ = fs.appendText(j.log, s"marshal: could not start `${argv(0)}` in ${j.spec.dir}: ${e.message}\n")
-        record("started", j)
+        record("started", j, facts)
         finish(j, learn.Exited, 127)
 
   // Why a job that runs again stopped last.
@@ -545,7 +558,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // Puts job `j`, which marshal stopped itself, back in the queue in its place (same seq), never to
   // borrow again.
   requeue(j: Job, why: string)
-    record(why, j, [("learn_key", Json.str(j.learnKey))])
+    accrue(j, now(), j.measured)
+    record(why, j, [("learn_key", Json.str(j.learnKey))] ++ runTotals(j))
     j.state = "queued"
     j.noBorrow = true
     j.borrower = false
@@ -558,6 +572,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // Ends job `j` with outcome `how` and `code`, answering whoever waits for it.
   finish(j: Job, how: string, code: long)
     val outcome = if notStarted(j.state) && how == learn.Killed then "killed" else how
+    val ran = alive(j.state)
+    accrue(j, now(), j.measured)
     j.state = "ended"
     j.outcome = outcome
     j.code = code
@@ -571,7 +587,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       [
         ("learn_key", Json.str(j.learnKey)),
         ("run_ms", Json.num(if j.startedAt > 0 then j.endedAt - j.startedAt else 0))
-      ]
+      ] ++ (if ran then runTotals(j) else [])
     )
     val view = viewOf(j)
     for b in waiters.remove(j.id).toList
@@ -657,6 +673,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val ncpu = Native.machine().cpus
     for (id, bytes) in sizes
       for j in jobs.get(id).filter(j -> alive(j.state)).toList
+        accrue(j, at, bytes)
         j.measured = bytes
         if bytes > j.peak then j.peak = bytes
         settleSize(j, at)
@@ -669,6 +686,17 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     reading = r
     if r.swapUsed >= 0 then swaps = (swaps ++ [(at, r.swapUsed)]).filter(s -> s.0 >= at - marshal.SwapWindowMs)
     diskFree = disk
+    val level = pressureName()
+    if level != pressureSeen
+      recordRaw(
+        "pressure",
+        [
+          ("from", Json.str(pressureSeen)),
+          ("to", Json.str(level)),
+          ("available", Json.num(if r.available < 0 then -1 else r.available))
+        ]
+      )
+      pressureSeen = level
 
   // What the scheduler core is told of the machine. A reading that failed is `unknown`, which never
   // holds the queue, and memory that could not be read never refuses a start.
@@ -876,8 +904,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         cfg.budget < config.budget
       )
       if why != j.why
+        val kind = whyKind(why)
+        val changed = kind != whyKind(j.why)
         j.why = why
         dirty = true
+        // one event for a change of reason, none for a change of wording within it
+        if changed then record("waiting", j, [("why_kind", Json.str(kind))])
       if sched.eligible(sj) && blocker.isEmpty then blocker = Some(sj.id)
 
   // A `stop --wait` once nothing runs, and a `restart --wait` once no critical or exclusive job runs.
@@ -886,6 +918,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       if !jobs.values.exists(j -> alive(j.state))
         stopWhenIdle = None
         reply.send(Done("marshal: the daemon has stopped"))
+        stopHow = "stop --wait"
         leaving = true
     for (program, reply) in restartWhenClear.toList
       if !jobs.values.exists(j -> alive(j.state) && (j.level == "critical" || j.spec.exclusive))
@@ -900,9 +933,50 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   record(name: string, j: Job, extra: Vector[(string, Json)] = [])
     dirty = true
     val tree = json.toTree(viewOf(j))
-    val members = [("ts", Json.num(now())), ("event", Json.str(name))] ++ tree.asMembers.getOrElse([]) ++ extra
+    recordRaw(name, tree.asMembers.getOrElse([]) ++ extra)
+
+  // Adds an event of the daemon itself, or `members` after `ts` and `event`, to the event log.
+  recordRaw(name: string, members: Vector[(string, Json)])
     // a line the log cannot take is lost; the job is not affected
-    val _ = fs.appendText(home + "/" + EventsFileName, Json.Obj(members).render + "\n")
+    val line = Json.Obj([("ts", Json.num(now())), ("event", Json.str(name))] ++ members).render
+    val _ = fs.appendText(home + "/" + EventsFileName, line + "\n")
+
+  // What the audit judges a start by (`marshal audit`): the budget in force (polite mode applied),
+  // what running jobs hold and have not yet touched, the room nominated for waiting jobs, the live
+  // reading (`available` -1 where unread), the floor and the disk; with `why_before`, what the job
+  // waited for, since its WHY is cleared as it starts. Read before the job is counted as running.
+  startFacts(j: Job) -> Vector[(string, Json)]
+    val running = schedRunningAll()
+    val r = schedReading()
+    val untouched = running.map(x -> larger(0, sched.holding(x) - x.measured)).sum
+    val noms = nominations.map(n -> Json.obj(("id", Json.num(n.id)), ("memory", Json.num(n.memory))))
+    [
+      ("why_before", Json.str(j.why)),
+      ("budget", Json.num(budgetNow(self))),
+      ("holds", Json.num(running.map(x -> sched.held(x)).sum)),
+      ("untouched", Json.num(untouched)),
+      ("nominated", Json.Arr(noms)),
+      ("available", Json.num(if reading.available < 0 then -1 else reading.available)),
+      ("pressure", Json.str(pressureName())),
+      ("mem_floor", Json.num(config.memFloor)),
+      ("disk_ok", Json.Bool(r.diskOk))
+    ]
+
+  // Adds what running job `j` was measured using (`bytes`) and held in the books over the time since
+  // it was last sampled, up to `at`, to its run's totals.
+  accrue(j: Job, at: long, bytes: long)
+    if !alive(j.state) || j.sampledAt <= 0 || at <= j.sampledAt then return
+    val dt = at - j.sampledAt
+    j.memMiBMs += bytes * dt / MiB
+    j.holdMiBMs += sched.holding(schedRunning(j)) * dt / MiB
+    j.sampledAt = at
+
+  // The totals of job `j`'s run, in MiB-seconds: `mem_seconds` of what it was measured using and
+  // `hold_seconds` of what it held in the books.
+  runTotals(j: Job) -> Vector[(string, Json)] = [
+    ("mem_seconds", Json.num(j.memMiBMs / 1000)),
+    ("hold_seconds", Json.num(j.holdMiBMs / 1000))
+  ]
 
   // Writes the state file when anything changed since it was last written.
   save()
@@ -949,6 +1023,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       jobs(j.id) = j
       if !alive(j.state) then continue
       j.meter = marshal.resumedMeter(t, j.cores, 0)
+      j.sampledAt = t
       j.quiet = marshal.quietStart(fs.size(j.log).getOrElse(0), t)
       if !mine && !(j.pid > 0 && process.signal(j.pid, 0).isOk)
         finish(j, "lost", 0)
@@ -969,6 +1044,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   leave()
     shareSlots()
     save()
+    recordRaw("daemon_stopped", [("how", Json.str(stopHow)), ("pid", Json.num(process.pid()))])
     val _ = fs.remove(home + "/sock")
     finished = true
 
@@ -977,6 +1053,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     execAfter = None
     dirty = true
     save()
+    recordRaw("daemon_stopped", [("how", Json.str("restart")), ("pid", Json.num(process.pid()))])
     val _ = fs.remove(home + "/sock") // the new image binds it again
     stopRemote() // the new image binds its port again
     val e = process.exec(program, ["daemon", "--resume"]).err.get
@@ -1101,6 +1178,30 @@ run(home: string, resumed: bool = false) -> int
   val files = if nofile > 0 then s", open files $nofile" else ""
   eprintln(
     s"marshal: daemon ${process.pid()} ${if resumed then "restarted" else "listening"} at $home/sock; memory ${marshal.formatSize(config.budget)}$files; $running running and $queued queued jobs taken over"
+  )
+  d.pressureSeen = d.pressureName()
+  d.recordRaw(
+    "daemon_started",
+    [
+      ("version", Json.str(reportedVersion())),
+      ("pid", Json.num(process.pid())),
+      ("resumed", Json.Bool(resumed)),
+      ("budget", Json.num(config.budget)),
+      (
+        "config",
+        Json.obj(
+          ("default_mem", Json.num(config.defaultMem)),
+          ("mem_floor", Json.num(config.memFloor)),
+          ("kill_floor", Json.num(config.killFloor)),
+          ("disk_min", Json.num(config.diskMin)),
+          ("preempt_grace_ms", Json.num(config.preemptGraceMs)),
+          ("settle_window_ms", Json.num(config.settleWindowMs)),
+          ("polite_scheduled", Json.Bool(config.politeSchedule.nonEmpty))
+        )
+      ),
+      ("running", Json.num(running)),
+      ("queued", Json.num(queued))
+    ]
   )
   d.pass()
   d.save()

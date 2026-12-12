@@ -1,0 +1,153 @@
+module tests
+
+// What the daemon logs for `marshal audit`, against a real daemon: the WHY a job started with, a
+// `waiting` event only on a change of reason, the facts of each start, pressure transitions, the
+// daemon's own start and stop, an amend, and the memory a run used and held.
+import avin.threads
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.json.Json
+
+// The events of `home` named `name`.
+named(home: string, name: string) -> Vector[Json] = events(home).filter(e -> e("event").asString == Some(name))
+
+// Whether an event named `name` comes to be in the log of `home` within `ms`.
+logged(home: string, name: string, ms: long = 20000) -> bool = within(ms, () -> named(home, name).nonEmpty)
+
+@test("audit log: a job that waited starts with the WHY it waited for, and its waiting is one event")
+auditLogWhyBefore()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 30 * G)
+  val a = sleeper(home, "--mem", "6G")
+  assert(reaches(home, a, "running"), "a runs")
+  val b = sleeper(home, "--mem", "6G")
+  assert(within(10000, () -> view(home, b).why.startsWith("blocked")), m(home, "ls").out)
+  // another job takes room b did not need: its WHY is worded differently, in the same reason
+  val c = sleeper(home, "--mem", "1G")
+  assert(reaches(home, c, "running"), "c borrows")
+  assert(
+    within(10000, () -> view(home, b).why.contains("3.0G free") || view(home, b).why.contains("3G free")),
+    view(home, b).why
+  )
+  assertEq(m(home, "kill", c.toString()).code, 0)
+  assertEq(m(home, "kill", a.toString()).code, 0)
+  assert(reaches(home, b, "running"), "b runs once a is gone")
+  val waiting = named(home, "waiting").filter(e -> e("id").asLong == Some(b))
+  assertEq(waiting.length, 1)
+  assertEq(waiting(0)("why_kind").asString, Some("memory"))
+  val start = named(home, "started").filter(e -> e("id").asLong == Some(b))(0)
+  assert(start("why_before").asString.get.startsWith("blocked"), start.render)
+  assertEq(start("budget").asLong, Some(10 * G))
+  assertEq(start("holds").asLong, Some(0))
+  assertEq(start("pressure").asString, Some("normal"))
+  assertEq(start("disk_ok").asBool, Some(true))
+  assert(start("available").asLong.isDefined, start.render)
+  assertEq(start("mem_floor").asLong, Some(2 * G))
+  // the first job started with nothing to wait for
+  val first = named(home, "started").filter(e -> e("id").asLong == Some(a))(0)
+  assertEq(first("why_before").asString, Some(""))
+
+@test("audit log: a pressure event is written when the reading's level changes, and only then")
+auditLogPressure()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 8 * G)
+  val a = sleeper(home, "--mem", "1G")
+  assert(reaches(home, a, "running"), "a runs")
+  setPressure(home, 2, 0, 7 * G)
+  assert(within(15000, () -> named(home, "pressure").exists(e -> e("to").asString == Some("warn"))), "warn logged")
+  val warn = named(home, "pressure").filter(e -> e("to").asString == Some("warn"))(0)
+  assertEq(warn("from").asString, Some("normal"))
+  assertEq(warn("available").asLong, Some(7 * G))
+  // the same level again writes nothing
+  setPressure(home, 2, 0, 6 * G)
+  threads.sleep(millis(5000))
+  assertEq(named(home, "pressure").filter(e -> e("to").asString == Some("warn")).length, 1)
+  setPressure(home, 1, 0, 8 * G)
+  assert(
+    within(
+      15000,
+      () -> named(home, "pressure").exists(
+        e -> e("to").asString == Some("normal") && e("from").asString == Some("warn")
+      )
+    ),
+    "normal logged"
+  )
+  val r = m(home, "audit")
+  assert(r.out.contains("1 periods of memory pressure (warn 1, critical 0)"), r.out)
+
+@test("audit log: the daemon logs its start, with its version, budget and config, and its stop")
+auditLogDaemonLifecycle()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val a = submitted(home, "--mem", "1G", "--", "true")
+  assertEq(m(home, "wait", a.toString()).code, 0)
+  val started = named(home, "daemon_started")
+  assertEq(started.length, 1)
+  assertEq(started(0)("budget").asLong, Some(10 * G))
+  assertEq(started(0)("resumed").asBool, Some(false))
+  assert(started(0)("version").asString.exists(v -> v.nonEmpty), started(0).render)
+  assertEq(started(0)("config")("mem_floor").asLong, Some(2 * G))
+  assertEq(m(home, "stop").code, 0)
+  assert(logged(home, "daemon_stopped"), "stop logged")
+  assertEq(named(home, "daemon_stopped")(0)("how").asString, Some("stop"))
+  // a new daemon opens a new window: the audit counts only what it did
+  val b = submitted(home, "--mem", "1G", "--", "true")
+  assertEq(m(home, "wait", b.toString()).code, 0)
+  assertEq(named(home, "daemon_started").length, 2)
+  val r = m(home, "audit", "--json")
+  val j = json.parse(r.out.trim).ok.get
+  assertEq(j("ended").asLong, Some(1))
+  assertEq(j("daemon")("starts").asLong, Some(1))
+
+@test("audit log: an amend's level change is logged and the audit applies it to the queue it rebuilds")
+auditLogAmend()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val a = sleeper(home, "--mem", "6G")
+  assert(reaches(home, a, "running"), "a runs")
+  val b = sleeper(home, "--low", "--mem", "6G")
+  assertEq(view(home, b).level, "low")
+  assertEq(m(home, "amend", b.toString(), "--level", "urgent").code, 0)
+  val amended = named(home, "amended").filter(e -> e("id").asLong == Some(b))
+  assertEq(amended.length, 1)
+  assertEq(amended(0)("level").asString, Some("urgent"))
+  assertEq(amended(0)("changes")("level")("to").asString, Some("urgent"))
+  // a normal job now passes an urgent one: b was low when it was submitted, so only the amend says so
+  val c = sleeper(home, "--mem", "1G")
+  assert(reaches(home, c, "running"), "c borrows past b")
+  val j = json.parse(m(home, "audit", "--json").out.trim).ok.get
+  assertEq(j("order")("inversions")(0)("waiting").asLong, Some(b))
+  assertEq(j("order")("inversions")(0)("fit").asString, Some("not fitted"))
+  assertEq(j("amended")(0).asString, Some("level"))
+  val text = m(home, "audit").out
+  assert(text.contains("amended: 1 changes (level)"), text)
+  assert(text.contains("not fitted 1 (memory 1)"), text)
+  assert(text.contains("order ok;"), text)
+
+@test("audit log: an ended job carries the memory it used and held over its run, in MiB-seconds")
+auditLogMemorySeconds()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val id = submitted(
+    home,
+    "--mem",
+    "1G",
+    "--",
+    "python3",
+    "-c",
+    "import time; b = bytearray(200 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096]); time.sleep(9)"
+  )
+  assertEq(m(home, "wait", id.toString()).code, 0)
+  val end = named(home, "finished").filter(e -> e("id").asLong == Some(id))(0)
+  val runMs = end("run_ms").asLong.get
+  val used = end("mem_seconds").asLong.get
+  val held = end("hold_seconds").asLong.get
+  val runS = runMs / 1000
+  // a 200 MiB buffer and the interpreter, from the first sample on
+  assert(used >= 200 * runS * 6 / 10 && used <= 240 * (runS + 1), s"used $used MiB-seconds over $runMs ms")
+  // the 1G it was given, all the run
+  assert(held >= 1024 * runS * 95 / 100 && held <= 1024 * (runS + 1), s"held $held MiB-seconds over $runMs ms")
+  val r = m(home, "audit")
+  assert(r.out.contains("GiB-hours measured"), r.out)

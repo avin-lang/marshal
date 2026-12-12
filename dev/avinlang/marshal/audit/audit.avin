@@ -5,11 +5,14 @@ module dev.avinlang.marshal.audit
 // had it is rebuilt from each job's events: a job's `state` field says whether it was queued,
 // waiting for another job, held, running or stopping when the event was written.
 //
-// Whether a waiting job "would have fitted" is decided from what the log holds: the budget given
-// to `audit` and the reservations of the jobs running at that moment. That is an upper bound on
-// what fitted (measured memory above a reservation, the live reading and polite mode are not in
-// the log), so a start the audit calls a problem may be one the live check refused. The report
-// says what is not logged.
+// Whether a waiting job "would have fitted" is decided as the scheduler decided it: each `started`
+// event carries the budget in force (polite mode applied), what running jobs held and had not
+// touched, the room nominated for waiting jobs, the live reading, the floor and the disk, so the
+// audit applies the accounting and the live check of design 3.3 and 3.6 to the waiting job. A start
+// from an older log, without those fields, is judged by the budget given to `audit` and the
+// reservations of the jobs running then, an upper bound on what fitted; the report says so.
+//
+// A report covers the log since the last `daemon_started` event, unless `--since` says otherwise.
 import avin.collections.mutable.{Map as MutableMap}
 import avin.fs
 import dev.avinlang.json
@@ -27,6 +30,9 @@ private rank(level: string) -> int = level match
   "normal" -> 1
   _ -> 0
 
+// Whether a pressure level `warn` or `critical` is one that holds the queue.
+private strained(level: string) -> bool = level == "warn" || level == "critical"
+
 private str(ev: Json, key: string) -> string = ev.get(key).flatMap(v -> v.asString).getOrElse("")
 
 private num(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong).getOrElse(0)
@@ -34,15 +40,35 @@ private num(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong).
 private flag(ev: Json, key: string) -> bool = ev.get(key).flatMap(v -> v.asBool).getOrElse(false)
 
 // A start while a job of a higher level was queued: whether that job `fit` by reservations
-// (`fitted`, `not fitted`, or `unknown` where no budget was given).
-data Inversion(starter: long, waiting: long, fit: string)
+// (`fitted`, `not fitted`, or `unknown` where no budget was given and the start logged none). A job
+// that did not fit says `because`: `memory`, `polite`, `machine` (the live reading), `pressure`,
+// `disk` or `exclusive`; empty where the log of that start could not say.
+data Inversion(starter: long, waiting: long, fit: string, because: string = "")
 
 // A start that passed a job of its own level which came first: `reason` is `borrowing`,
 // `dependency` or `held` where the earlier job could not be started, else `unexplained`.
 data Jump(starter: long, earlier: long, reason: string)
 
-// How long a job waited from submit to its first start.
+// How long a job waited from submit to its first start, and its last WHY before it started: empty
+// where the log did not say.
 data Wait(id: long, level: string, ms: long, why: string)
+
+// What a `started` event says the scheduler judged that start against: the budget in force, what
+// running jobs held (`holds`) and had not touched, the room nominated for jobs (id, bytes), the
+// bytes available (-1 unread), whether the machine was calm and the disk had room, and the floor.
+data Facts(
+    budget: long,
+    holds: long,
+    untouched: long,
+    nominated: Vector[(long, long)],
+    available: long,
+    calm: bool,
+    diskOk: bool,
+    floor: long
+)
+
+// A stretch of memory pressure: its level, when it began and, where the log shows it, when it ended.
+data Period(level: string, began: long, ended: long)
 
 // A job marshal stopped itself: `preempted`, `evicted` or `oom`.
 data Disruption(id: long, how: string, ts: long)
@@ -61,10 +87,27 @@ class Track(val id: long)
   var preempts = 0
 
 // What the log said, gathered a line at a time with `add`.
-// - `budget`: the memory budget the daemon admitted against, 0 where unknown (fit is then `unknown`).
+// - `budget`: the memory budget the daemon admitted against, 0 where unknown; a `daemon_started` event
+//   names the daemon's own, and a start that logged none is judged against it (fit is `unknown` with none).
 // - `since`: events before this wall clock instant (ms) change the rebuilt queue but are not counted.
 class Audit(val budget: long, val since: long)
+  // the budget the daemon was started with, the whole of it when polite mode is not in force
+  var fullBudget: long = budget
   val live = MutableMap[long, Track]()
+  // lifecycle and pressure events, in the window
+  var daemonStarts = 0
+  var resumedStarts = 0
+  val daemonStops = Buffer[string]()
+  val periods = Buffer[Period]()
+  var pressureNow = "normal"
+  var pressureSince: long = 0
+  // what the window's events did and did not say
+  var startsExact = 0
+  var startsBare = 0
+  var whyMissing = 0
+  var endsMeasured = 0
+  var endsEstimated = 0
+  val amends = Buffer[string]()
   var unreadable = 0
   var events = 0
   var first: long = 0
@@ -88,7 +131,8 @@ class Audit(val budget: long, val since: long)
         return
     val name = str(ev, "event")
     val id = num(ev, "id")
-    if name.isEmpty || id == 0
+    val ofDaemon = name == "daemon_started" || name == "daemon_stopped" || name == "pressure"
+    if name.isEmpty || (id == 0 && !ofDaemon)
       unreadable += 1
       return
     val ts = num(ev, "ts")
@@ -97,6 +141,9 @@ class Audit(val budget: long, val since: long)
       events += 1
       if first == 0 || ts < first then first = ts
       if ts > last then last = ts
+    if ofDaemon
+      daemonEvent(name, ev, ts, counted)
+      return
     val state = str(ev, "state")
     val j = live.get(id) match
       Some(x) -> x
@@ -111,8 +158,13 @@ class Audit(val budget: long, val since: long)
     j.external = flag(ev, "external")
     j.submittedAt = num(ev, "submittedAt")
     if str(ev, "why").nonEmpty then j.lastWhy = str(ev, "why")
+    if name == "amended"
+      // the event's job view already carries the new level and reservation, set above; what it
+      // changed is listed
+      for c in ev.get("changes").flatMap(c -> c.asMembers).getOrElse([])
+        if counted then amends += c.0
     if name == "started" && state == "running"
-      if !j.external then started(j, ts, counted)
+      if !j.external then started(j, ev, ts, counted)
       j.started = true
     if state == "ended"
       ended(j, ev, ts, counted)
@@ -133,23 +185,63 @@ class Audit(val budget: long, val since: long)
         n += 1
     (sum, n)
 
-  // `fitted`, `not fitted` or `unknown`: whether queued job `q` fit beside what ran.
-  private fit(q: Track, held: long, n: int) -> string
-    if budget <= 0 then return "unknown"
-    val fits = if q.exclusive then n == 0 else held + q.resv <= budget
-    if fits then "fitted" else "not fitted"
+  // What start `ev` says it was judged against, None for a start from an older log.
+  private factsOf(ev: Json) -> Option[Facts]
+    if ev.get("holds").isEmpty then return None
+    val noms = ev.get("nominated").flatMap(a -> a.asVector).getOrElse([]).map(x -> (num(x, "id"), num(x, "memory")))
+    Some(
+      Facts(
+        num(ev, "budget"),
+        num(ev, "holds"),
+        num(ev, "untouched"),
+        noms,
+        ev.get("available").flatMap(v -> v.asLong).getOrElse(-1),
+        str(ev, "pressure") != "warn" && str(ev, "pressure") != "critical",
+        ev.get("disk_ok").flatMap(v -> v.asBool).getOrElse(true),
+        num(ev, "mem_floor")
+      )
+    )
 
-  // Job `j` starts: what it passed, and how long it waited.
-  private started(j: Track, ts: long, counted: bool)
+  // Whether queued job `q` fit when a job started, as the scheduler judged it: the fit and, where it
+  // did not, because of what. `held` and `n` are the reservations and count of the jobs running, which
+  // an older log's start is judged by.
+  private fit(q: Track, held: long, n: int, facts: Option[Facts]) -> (string, string)
+    facts match
+      None ->
+        if fullBudget <= 0 then return ("unknown", "")
+        val fits = if q.exclusive then n == 0 else held + q.resv <= fullBudget
+        (if fits then "fitted" else "not fitted", "")
+      Some(f) ->
+        val others = f.nominated.filter(x -> x.0 != q.id).map(x -> x.1).sum
+        val charge = if q.exclusive then f.budget else q.resv
+        val used = f.holds + others + charge
+        if !f.calm then return ("not fitted", "pressure")
+        if !f.diskOk then return ("not fitted", "disk")
+        if q.exclusive && (n > 0 || f.holds > 0) then return ("not fitted", "exclusive")
+        if used > f.budget
+          val polite = f.budget < fullBudget && used <= fullBudget
+          return ("not fitted", if polite then "polite" else "memory")
+        if f.available >= 0 && f.available - f.untouched - others < q.resv + f.floor then return (
+          "not fitted",
+          "machine"
+        )
+        ("fitted", "")
+
+  // Job `j` starts (`ev`): what it passed, and how long it waited.
+  private started(j: Track, ev: Json, ts: long, counted: bool)
     val (held, n) = running(j)
+    val facts = factsOf(ev)
+    if counted
+      if facts.isDefined then startsExact += 1 else startsBare += 1
     for q in live.values.toVector.sortBy(x -> x.id)
       if q.id == j.id || q.external then continue
       val ahead = rank(q.level) > rank(j.level)
       val earlier = q.level == j.level && q.id < j.id
       if q.state == "queued" && ahead
-        if counted then inversions += Inversion(j.id, q.id, fit(q, held, n))
+        val (f, because) = fit(q, held, n, facts)
+        if counted then inversions += Inversion(j.id, q.id, f, because)
       elif q.state == "queued" && earlier
-        val f = fit(q, held, n)
+        val (f, _) = fit(q, held, n, facts)
         val reason = if j.borrower && f != "fitted" then "borrowing" else "unexplained"
         if counted then jumps += Jump(j.id, q.id, reason)
       elif earlier && q.state == "waiting"
@@ -158,7 +250,10 @@ class Audit(val budget: long, val since: long)
         if counted then jumps += Jump(j.id, q.id, "held")
     if counted && !j.started
       val from = if j.submittedAt > 0 then j.submittedAt else ts
-      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, j.lastWhy)
+      // the WHY the job started with, else the last one an event of it showed
+      val why = if ev.get("why_before").isDefined then str(ev, "why_before") else j.lastWhy
+      if ev.get("why_before").isEmpty && j.lastWhy.isEmpty then whyMissing += 1
+      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why)
 
   // Job `j` ends: how, its reservation against its peak, and a disruption it was.
   private ended(j: Track, ev: Json, ts: long, counted: bool)
@@ -169,10 +264,48 @@ class Audit(val budget: long, val since: long)
     val peak = num(ev, "peak")
     val runMs = num(ev, "run_ms")
     if num(ev, "startedAt") <= 0 || peak <= 0 || j.resv <= 0 then return
-    val ratio = j.resv * 100 / peak
+    // what it held: `hold_seconds` (MiB-seconds) where logged, else its reservation over the run
+    val measuredHold = ev.get("hold_seconds").isDefined && runMs > 0
+    val held = if measuredHold then num(ev, "hold_seconds") * Mi * 1000 / runMs else j.resv
+    val ratio = held * 100 / peak
     if str(ev, "resvFrom") == "learned" then ratiosLearned += ratio else ratiosUnlearned += ratio
-    reservedMiBs += j.resv / Mi * runMs / 1000
-    usedMiBs += peak / Mi * runMs / 1000
+    reservedMiBs += if measuredHold then num(ev, "hold_seconds") else j.resv / Mi * runMs / 1000
+    if ev.get("mem_seconds").isDefined
+      endsMeasured += 1
+      usedMiBs += num(ev, "mem_seconds")
+    else
+      endsEstimated += 1
+      usedMiBs += peak / Mi * runMs / 1000
+
+  // A `daemon_started`, `daemon_stopped` or `pressure` event: what the daemon's life and the machine's
+  // memory did, counted in the window.
+  private daemonEvent(name: string, ev: Json, ts: long, counted: bool)
+    if name == "daemon_started"
+      fullBudget = num(ev, "budget")
+      if counted
+        daemonStarts += 1
+        if flag(ev, "resumed") then resumedStarts += 1
+    elif name == "daemon_stopped"
+      if counted then daemonStops += str(ev, "how")
+    else
+      val to = str(ev, "to")
+      if counted && pressureSince > 0 && strained(pressureNow)
+        periods += Period(pressureNow, if pressureSince > since then pressureSince else since, ts)
+      pressureNow = to
+      pressureSince = if strained(to) then ts else 0
+
+  // The pressure periods in the window; one the log ends in is closed at the log's last instant.
+  pressurePeriods() -> Vector[Period] =
+    val open = if pressureSince > 0 && strained(pressureNow)
+      [
+        Period(
+          pressureNow,
+          if pressureSince > since then pressureSince else since,
+          if last > pressureSince then last else pressureSince
+        )
+      ]
+    else []
+    periods.toVector ++ open
 
   // Problems of order: a higher level that fitted, and a jump with no reason.
   orderProblems() -> int =
@@ -190,9 +323,23 @@ class Audit(val budget: long, val since: long)
 
   allRatios() -> Vector[long] = (ratiosLearned ++ ratiosUnlearned).toVector
 
-// The audit of the event log `file` (an absent log audits as empty).
+// When the daemon last started, in the event log `file`: 0 for a log that records no start.
+lastDaemonStart(file: string) -> long
+  var at: long = 0
+  for f in fs.open(file).ok.toList
+    loop
+      f.readLine() match
+        Ok(Some(line)) ->
+          if line.contains("\"event\":\"daemon_started\"")
+            at = json.parse(line).ok.map(e -> num(e, "ts")).getOrElse(at)
+        _ -> break
+    val _ = f.close()
+  at
+
+// The audit of the event log `file` (an absent log audits as empty), of what happened since `since`
+// or, where that is 0, since the daemon last started.
 readAudit(file: string, budget: long, since: long) -> Audit
-  val a = Audit(budget, since)
+  val a = Audit(budget, if since > 0 then since else lastDaemonStart(file))
   for f in fs.open(file).ok.toList
     loop
       f.readLine() match
@@ -205,6 +352,12 @@ readAudit(file: string, budget: long, since: long) -> Audit
 hundredths(h: long) -> string = s"${h / 100}." + (if h % 100 < 10 then s"0${h % 100}" else s"${h % 100}")
 
 private count(xs: Vector[Inversion], fit: string) -> int = xs.filter(i -> i.fit == fit).length
+
+// ` (polite 2, memory 1)`: why the higher jobs that did not fit did not, where the log says.
+private notFittedWhy(a: Audit) -> string
+  val reasons = ["memory", "polite", "machine", "pressure", "disk", "exclusive"]
+  val counted = reasons.map(b -> (b, a.inversions.filter(i -> i.because == b).length)).filter(p -> p.1 > 0)
+  if counted.isEmpty then "" else " (" + counted.map(p -> s"${p.0} ${p.1}").mkString(", ") + ")"
 
 private countJumps(xs: Vector[Jump], reason: string) -> int = xs.filter(x -> x.reason == reason).length
 
@@ -222,14 +375,35 @@ private ratioP50(a: Audit) -> string =
   val r = a.allRatios()
   if r.isEmpty then "-" else hundredths(pct(r, 50))
 
-// What the log lacks, which the audit would use.
-val NotLogged: Vector[string] = [
-  "why a job waited (the WHY text is cleared when it starts)",
-  "the budget in force at a start (polite mode), the measured memory of the running jobs and the live reading, so fit is judged by reservations only",
-  "memory-pressure transitions (warn, critical), so their periods and lengths are unknown",
-  "the daemon's own start and stop, so the default window is the whole log",
-  "memory over time (only the peak), so used-memory-seconds are peak times run time"
-]
+// What the window's events do not say, which the audit would use: only what is really absent, so a
+// log from the current daemon has nothing here.
+notLogged(a: Audit) -> Vector[string]
+  val out = Buffer[string]()
+  if a.startsBare > 0
+    out += s"${a.startsBare} starts logged no budget, holds or live reading, so their fit is judged by reservations only"
+  if a.whyMissing > 0 then out += s"${a.whyMissing} first starts logged no WHY for the wait"
+  if a.daemonStarts == 0
+    out += "the daemon's own start (so the window is the whole log) and the pressure transitions, so pressure periods are unknown"
+  if a.endsEstimated > 0
+    out += s"${a.endsEstimated} ended jobs logged no mem_seconds, so their used memory is peak times run time"
+  out.toVector
+
+// What was seen of the daemon's life in the window: starts and how it stopped.
+private lifeText(a: Audit) -> string
+  val resumed = if a.resumedStarts > 0 then s" (${a.resumedStarts} resumed)" else ""
+  val stops = if a.daemonStops.isEmpty then "" else ", stopped: " + a.daemonStops.toVector.distinct.map(
+    h -> s"$h ${a.daemonStops.filter(x -> x == h).length}"
+  ).mkString(", ")
+  s"${a.daemonStarts} starts$resumed$stops"
+
+// Pressure in the window: its periods, and the time in them.
+private pressureText(a: Audit) -> string
+  val ps = a.pressurePeriods()
+  if ps.isEmpty then return "no memory pressure"
+  val total = ps.map(p -> p.ended - p.began).sum
+  val warn = ps.filter(p -> p.level == "warn").length
+  val critical = ps.filter(p -> p.level == "critical").length
+  s"${ps.length} periods of memory pressure (warn $warn, critical $critical), ${dur(total)} in all"
 
 private shown(ids: Vector[long]) -> string = ids.map(i -> i.toString()).mkString(", ")
 
@@ -240,9 +414,11 @@ text(a: Audit) -> string
   out += s"marshal audit: ${a.events} events over ${dur(span)}" + (
     if a.unreadable > 0 then s", ${a.unreadable} lines skipped" else ""
   )
+  if a.daemonStarts > 0 then out += s"  daemon: ${lifeText(a)}"
+  if a.amends.nonEmpty then out += s"  amended: ${a.amends.length} changes (${a.amends.toVector.distinct.sorted.mkString(", ")})"
   out += ""
   out += "order"
-  out += s"  higher level queued at a start: ${a.inversions.length} (fitted ${count(a.inversions.toVector, "fitted")}, not fitted ${count(a.inversions.toVector, "not fitted")}, unknown ${count(a.inversions.toVector, "unknown")})"
+  out += s"  higher level queued at a start: ${a.inversions.length} (fitted ${count(a.inversions.toVector, "fitted")}, not fitted ${count(a.inversions.toVector, "not fitted")}${notFittedWhy(a)}, unknown ${count(a.inversions.toVector, "unknown")})"
   val js = a.jumps.toVector
   out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, unexplained ${countJumps(js, "unexplained")})"
   for i in a.inversions.filter(i -> i.fit == "fitted")
@@ -257,20 +433,29 @@ text(a: Audit) -> string
       out += s"  $level: ${w.length} p50 ${dur(pct(w, 50))} p90 ${dur(pct(w, 90))} max ${dur(maxOf(w))}"
   if a.waits.isEmpty then out += "  no job started"
   for w in a.waits.sortBy(x -> 0 - x.ms).take(3)
-    out += s"  longest: job ${w.id} (${w.level}) ${dur(w.ms)}, why: " + (if w.why.isEmpty then "not logged" else w.why)
+    out += s"  longest: job ${w.id} (${w.level}) ${dur(w.ms)}, why: " + (if w.why.isEmpty then "none" else w.why)
   out += ""
   out += "sizing (reservation / peak, ended jobs that ran)"
   for (label, rs) in [("learned", a.ratiosLearned.toVector), ("unlearned", a.ratiosUnlearned.toVector)]
     if rs.nonEmpty
       out += s"  $label: ${rs.length} p50 ${hundredths(pct(rs, 50))} p90 ${hundredths(pct(rs, 90))} max ${hundredths(maxOf(rs))}"
   if a.allRatios().isEmpty then out += "  no ended job had a measured peak"
-  else out += s"  reserved ${hundredths(a.reservedMiBs * 100 / 1024 / 3600)} GiB-hours, peak times run time ${hundredths(a.usedMiBs * 100 / 1024 / 3600)} GiB-hours"
+  elif a.endsMeasured == 0
+    out += s"  reserved ${hundredths(a.reservedMiBs * 100 / 1024 / 3600)} GiB-hours, peak times run time ${hundredths(a.usedMiBs * 100 / 1024 / 3600)} GiB-hours"
+  else
+    val rest = if a.endsEstimated > 0 then s" (${a.endsEstimated} of ${a.endsMeasured + a.endsEstimated} jobs at peak times run time)" else ""
+    out += s"  held ${hundredths(a.reservedMiBs * 100 / 1024 / 3600)} GiB-hours, used ${hundredths(a.usedMiBs * 100 / 1024 / 3600)} GiB-hours measured$rest"
   out += ""
   out += "disruption"
   val preempted = a.disruptions.filter(d -> d.how == "preempted").length
   val evicted = a.disruptions.filter(d -> d.how == "evicted").length
   val oom = a.disruptions.filter(d -> d.how == "oom").length
-  out += s"  preempted $preempted, evicted $evicted, oom $oom; pressure periods unknown (not logged)"
+  out += s"  preempted $preempted, evicted $evicted, oom $oom"
+  out += "  " + (
+    if a.daemonStarts > 0 || a.pressurePeriods().nonEmpty then pressureText(
+      a
+    ) else "pressure periods unknown (the daemon's start is not logged)"
+  )
   val twice = a.twicePreempted()
   if twice.nonEmpty then out += s"  PROBLEM preempted more than once (I7): job ${shown(twice)}"
   for d in a.disruptions.take(10)
@@ -283,9 +468,11 @@ text(a: Audit) -> string
   val words = ["ok", "failed", "timeout", "killed", "cancelled", "signal", "quiet", "evicted", "oom", "lost"]
   val tally = words.map(w -> (w, a.ends.filter(e -> e == w).length)).filter(p -> p.1 > 0)
   if tally.nonEmpty then out += "  " + tally.map(p -> s"${p.0} ${p.1}").mkString(", ")
-  out += ""
-  out += "not logged"
-  for m in NotLogged do out += s"  $m"
+  val missing = notLogged(a)
+  if missing.nonEmpty
+    out += ""
+    out += "not logged"
+    for m in missing do out += s"  $m"
   out += ""
   out += verdict(a)
   out.mkString("\n")
@@ -380,6 +567,23 @@ toJson(a: Audit) -> Json = Json.obj(
   ),
   ("ended", Json.num(a.ends.length)),
   ("outcomes", Json.obj(a.ends.toVector.distinct.sorted.map(w -> (w, Json.num(a.ends.filter(e -> e == w).length)))*)),
-  ("not_logged", Json.Arr(NotLogged.map(m -> Json.str(m)))),
+  (
+    "daemon",
+    Json.obj(
+      ("starts", Json.num(a.daemonStarts)),
+      ("resumed", Json.num(a.resumedStarts)),
+      ("stops", Json.Arr(a.daemonStops.toVector.map(h -> Json.str(h))))
+    )
+  ),
+  (
+    "pressure",
+    Json.Arr(
+      a.pressurePeriods().map(
+        p -> Json.obj(("level", Json.str(p.level)), ("began", Json.num(p.began)), ("ended", Json.num(p.ended)))
+      )
+    )
+  ),
+  ("amended", Json.Arr(a.amends.toVector.map(c -> Json.str(c)))),
+  ("not_logged", Json.Arr(notLogged(a).map(m -> Json.str(m)))),
   ("verdict", Json.str(verdict(a)))
 )

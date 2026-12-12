@@ -2,6 +2,7 @@ module tests
 
 // `marshal audit`: what it judges from crafted event logs (an inversion, borrows, jumps, a double
 // preemption, waits and sizing with known percentiles), its JSON, and a real daemon's three jobs.
+import avin.fs
 import dev.avinlang.json
 import dev.avinlang.marshal.audit
 import dev.avinlang.marshal.audit.Audit
@@ -139,7 +140,8 @@ auditWaits()
   val t = audit.text(a)
   assert(t.contains("normal: 10 p50 5s p90 9s max 10s"), t)
   assert(t.contains("urgent: 1 p50 0ms p90 0ms max 0ms"), t)
-  assert(t.contains("longest: job 10 (normal) 10s, why: not logged"), t)
+  assert(t.contains("longest: job 10 (normal) 10s, why: none"), t)
+  assert(t.contains("11 first starts logged no WHY for the wait"), t)
   assert(t.contains("longest: job 9 (normal) 9s"), t)
   assert(t.contains("longest: job 8 (normal) 8s"), t)
   assert(!t.contains("longest: job 7 "), t)
@@ -218,7 +220,7 @@ auditJson()
   assertEq(j("wait_ms")("low")("count").asLong, Some(1))
   assertEq(j("disruption")("preempted").asLong, Some(0))
   assertEq(j("verdict").asString, Some(audit.verdict(a)))
-  assert(j("not_logged").asVector.get.length >= 4)
+  assertEq(j("not_logged").asVector.get.length, 3)
 
 @test("audit: a real daemon's three jobs end, and the audit finds the order ok")
 auditEndToEnd()
@@ -239,3 +241,191 @@ auditEndToEnd()
   assertEq(j("ended").asLong, Some(3))
   assertEq(j("order")("problems").asLong, Some(0))
   assertEq(m(home, "audit", "--bogus").code, 2)
+
+// A `started` line of job `id` carrying what the daemon logs at a start: the budget in force (in GiB),
+// what running jobs hold and have not touched, the bytes available (-1 unread), the pressure level and
+// the WHY it waited for; `extra` is more members, starting with a comma.
+facted(
+    ts: long,
+    id: long,
+    level: string,
+    gib: long,
+    budgetGib: long,
+    holdsGib: long,
+    availableGib: long,
+    why: string = "",
+    extra: string = "",
+    untouchedGib: long = 0,
+    nominated: string = ""
+) -> string =
+  au(
+    ts,
+    "started",
+    id,
+    "running",
+    level,
+    gib,
+    s",\"why_before\":\"$why\",\"budget\":${budgetGib * Gb},\"holds\":${holdsGib * Gb},\"untouched\":${untouchedGib * Gb},\"nominated\":[$nominated],\"available\":${if availableGib < 0 then -1 else availableGib * Gb},\"pressure\":\"normal\",\"mem_floor\":${2 * Gb},\"disk_ok\":true$extra"
+  )
+
+@test("audit: a start judged by what it logged: an inversion the reservations called fitted is not fitted, polite")
+auditExactFitPolite()
+  val setup = [
+    au(1000, "submitted", 1, "queued", "normal", 2),
+    au(1001, "started", 1, "running", "normal", 2),
+    au(1002, "submitted", 2, "queued", "urgent", 4),
+    au(1003, "submitted", 3, "queued", "low", 1)
+  ]
+  // by reservations alone, 2G running and 4G wanted fit a 10G budget
+  val old = auditOf(setup ++ [au(1004, "started", 3, "running", "low", 1, ",\"borrower\":true")])
+  assertEq(old.inversions.toVector.map(i -> i.fit), ["fitted"])
+  // polite mode held the budget in force to 5G, and the running jobs held 2G of it
+  val exact = auditOf(setup ++ [facted(1004, 3, "low", 1, 5, 2, 8, "", ",\"borrower\":true")])
+  assertEq(exact.inversions.toVector.map(i -> i.fit), ["not fitted"])
+  assertEq(exact.inversions.toVector.map(i -> i.because), ["polite"])
+  assertEq(exact.orderProblems(), 0)
+  assert(audit.text(exact).contains("not fitted 1 (polite 1)"), audit.text(exact))
+  assertEq(old.orderProblems(), 1)
+
+@test("audit: the live check and what running jobs held but had not touched decide fit; nominated room counts")
+auditExactFitLive()
+  val setup = [
+    au(1000, "submitted", 1, "queued", "urgent", 3),
+    au(1001, "submitted", 2, "queued", "low", 1)
+  ]
+  // 10G budget, nothing held; the machine has 4G free and the floor is 2G: 3G + 2G > 4G
+  val machine = auditOf(setup ++ [facted(1002, 2, "low", 1, 10, 0, 4, "", ",\"borrower\":true")])
+  assertEq(machine.inversions.toVector.map(i -> i.because), ["machine"])
+  // with 6G free it fitted
+  val free = auditOf(setup ++ [facted(1002, 2, "low", 1, 10, 0, 6)])
+  assertEq(free.inversions.toVector.map(i -> i.fit), ["fitted"])
+  // untouched reservations are kept out of what is free
+  val untouched = auditOf(setup ++ [facted(1002, 2, "low", 1, 10, 0, 6, "", "", 2)])
+  assertEq(untouched.inversions.toVector.map(i -> i.because), ["machine"])
+  // 3G nominated for another job fills the accounting, but not for the job it is nominated for
+  val room = (id: long) -> facted(1002, 2, "low", 1, 10, 6, 20, "", "", 0, s"{\"id\":$id,\"memory\":${3 * Gb}}")
+  assertEq(auditOf(setup ++ [room(9)]).inversions.toVector.map(i -> i.because), ["memory"])
+  assertEq(auditOf(setup ++ [room(1)]).inversions.toVector.map(i -> i.fit), ["fitted"])
+  // an unread machine (-1) passes the live check, and pressure or a full disk does not
+  assertEq(auditOf(setup ++ [facted(1002, 2, "low", 1, 10, 0, -1)]).inversions.toVector.map(i -> i.fit), ["fitted"])
+  val warn = au(
+    1002,
+    "started",
+    2,
+    "running",
+    "low",
+    1,
+    s",\"budget\":${10 * Gb},\"holds\":0,\"untouched\":0,\"available\":-1,\"pressure\":\"warn\",\"mem_floor\":0,\"disk_ok\":true"
+  )
+  assertEq(auditOf(setup ++ [warn]).inversions.toVector.map(i -> i.because), ["pressure"])
+  val disk = warn.replace("\"warn\"", "\"normal\"").replace("\"disk_ok\":true", "\"disk_ok\":false")
+  assertEq(auditOf(setup ++ [disk]).inversions.toVector.map(i -> i.because), ["disk"])
+  // only the logged starts count as exact; fit is unknown only with neither facts nor a budget
+  assertEq(machine.startsExact, 1)
+  assertEq(
+    auditOf(setup ++ [au(1002, "started", 2, "running", "low", 1)], 0).inversions.toVector.map(i -> i.fit),
+    ["unknown"]
+  )
+
+@test("audit: a job waited with the WHY it started with; a log of the current daemon has nothing not logged")
+auditWhyBeforeAndNothingMissing()
+  val a = auditOf(
+    [
+      s"{\"ts\":1000,\"event\":\"daemon_started\",\"budget\":${10 * Gb},\"resumed\":false}",
+      au(1000, "submitted", 1, "queued", "normal", 1),
+      facted(1001, 1, "normal", 1, 10, 0, 8, "behind #7"),
+      au(
+        1002,
+        "finished",
+        1,
+        "ended",
+        "normal",
+        1,
+        s",\"outcome\":\"exit\",\"code\":0,\"resvFrom\":\"given\",\"peak\":${Gb / 2},\"startedAt\":1001,\"run_ms\":10000,\"mem_seconds\":4000,\"hold_seconds\":10240"
+      )
+    ]
+  )
+  val t = audit.text(a)
+  assert(t.contains("longest: job 1 (normal) 0ms, why: behind #7"), t)
+  assert(!t.contains("not logged"), t)
+  // 4000 MiB-seconds used against 10240 held over 10 s: held 1G for the run, peak 512M
+  assertEq(a.ratiosUnlearned.toVector, [200])
+  assert(t.contains("held 0.00 GiB-hours, used 0.00 GiB-hours measured"), t)
+  assertEq(a.usedMiBs, 4000)
+  assertEq(a.reservedMiBs, 10240)
+
+@test("audit: the default window is since the last daemon_started; --since overrides it; a stop is counted")
+auditWindowFromDaemonStart()
+  val dir = fs.createTempDir("marshal-audit-").ok.get
+  defer fs.removeDirAll(dir)
+  val file = dir + "/events.v7.jsonl"
+  val started = (
+      ts: long,
+      resumed: bool
+  ) -> s"{\"ts\":$ts,\"event\":\"daemon_started\",\"version\":\"x\",\"resumed\":$resumed,\"budget\":${10 * Gb}}"
+  val end = (ts: long, id: long) -> au(ts, "finished", id, "ended", "normal", 1, ",\"outcome\":\"exit\",\"code\":0")
+  val lines = [
+    started(1000, false),
+    end(1100, 1),
+    s"{\"ts\":1200,\"event\":\"daemon_stopped\",\"how\":\"terminated\"}",
+    started(5000, true),
+    end(5100, 2),
+    end(5200, 3),
+    s"{\"ts\":6000,\"event\":\"daemon_stopped\",\"how\":\"stop\"}"
+  ]
+  fs.writeText(file, lines.mkString("\n") + "\n").ok.get
+  val a = audit.readAudit(file, 0, 0)
+  assertEq(a.since, 5000)
+  assertEq(a.ends.length, 2)
+  assertEq(a.daemonStarts, 1)
+  assertEq(a.resumedStarts, 1)
+  assertEq(a.daemonStops.toVector, ["stop"])
+  assertEq(a.fullBudget, 10 * Gb)
+  assert(audit.text(a).contains("daemon: 1 starts (1 resumed), stopped: stop 1"), audit.text(a))
+  val whole = audit.readAudit(file, 0, 1)
+  assertEq(whole.ends.length, 3)
+  assertEq(whole.daemonStarts, 2)
+  assertEq(whole.daemonStops.toVector, ["terminated", "stop"])
+  assertEq(audit.readAudit(dir + "/none", 0, 0).events, 0)
+
+@test("audit: pressure events make periods, one still open at the end of the log is closed there")
+auditPressurePeriods()
+  val p = (
+      ts: long,
+      from: string,
+      to: string
+  ) -> s"{\"ts\":$ts,\"event\":\"pressure\",\"from\":\"$from\",\"to\":\"$to\",\"available\":1}"
+  val a = auditOf(
+    [
+      p(1000, "normal", "warn"),
+      p(3000, "warn", "critical"),
+      p(6000, "critical", "normal"),
+      p(10000, "normal", "warn"),
+      au(12000, "submitted", 1, "queued", "normal", 1)
+    ]
+  )
+  val ps = a.pressurePeriods()
+  assertEq(ps.map(x -> x.level), ["warn", "critical", "warn"])
+  assertEq(ps.map(x -> x.ended - x.began), [2000, 3000, 2000])
+  val t = audit.text(a)
+  assert(t.contains("3 periods of memory pressure (warn 2, critical 1), 7s in all"), t)
+
+@test("audit: a level change by amend is applied when the queue is rebuilt")
+auditAppliesAmend()
+  val base = [
+    au(1000, "submitted", 1, "queued", "low", 1),
+    au(1001, "submitted", 2, "queued", "normal", 1),
+    au(1002, "started", 2, "running", "normal", 1)
+  ]
+  assertEq(auditOf(base).inversions.length, 0)
+  val amended = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "low", 1),
+      au(1001, "submitted", 2, "queued", "normal", 1),
+      au(1001, "amended", 1, "queued", "urgent", 1, ",\"changes\":{\"level\":{\"from\":\"low\",\"to\":\"urgent\"}}"),
+      au(1002, "started", 2, "running", "normal", 1)
+    ]
+  )
+  assertEq(amended.inversions.toVector.map(i -> i.waiting), [1])
+  assertEq(amended.amends.toVector, ["level"])
+  assert(audit.text(amended).contains("amended: 1 changes (level)"), audit.text(amended))
