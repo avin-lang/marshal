@@ -1,0 +1,96 @@
+module dev.avinlang.marshal.platform
+
+// What marshal asks of the operating system, in one place. Everything above this module (the
+// scheduler, learning, deadlines, the protocol) is the same on every system; what only one system
+// can answer is supplied by that system's file, `platform.macos.avin` or `platform.linux.avin`, each
+// of which declares the private `read…` and `list…` functions `Native` calls.
+//
+// The rest of marshal reads the machine through a `Platform`, `Native` unless a test hands it a
+// fake, so what is decided from a reading can be tried without the machine having to be in that
+// state.
+import avin.c.Errno
+import avin.io.IoError
+
+// The machine: its logical processors and its RAM in bytes, each 0 where it cannot be read.
+data Machine(cpus: int, memTotal: long)
+
+// The machine's memory now: the kernel's pressure level (1 normal, 2 warn, 4 critical), the bytes
+// still available to a new program without anything being swapped out, and the bytes of swap in
+// use; each -1 where it could not be read.
+data Reading(pressure: int, available: long, swapUsed: long)
+
+// The processor ticks of the whole machine since it started, each counter in [0, TickWrap): user
+// code, the kernel, idle, and user code at a lowered priority.
+data Ticks(user: long, system: long, idle: long, nice: long)
+
+// The kernel's tick counters wrap at 2^32: each is a 32-bit unsigned count.
+val TickWrap: long = 4294967296
+
+// A counter read through a C `int`, as the unsigned count it is.
+unsignedTicks(n: int) -> long = if n < 0 then long(n) + TickWrap else long(n)
+
+// Mach absolute time `t` at the timebase `numer / denom`, in hundredths of a second, rounded down;
+// the product is taken in two parts so that it does not overflow for any time a process can use.
+machToCenti(t: long, numer: long, denom: long) -> long
+  if t <= 0 || numer <= 0 || denom <= 0 then return 0
+  val ns = (t / denom) * numer + (t % denom) * numer / denom
+  ns / 10000000
+
+// How a job's processes are held together, as `status` and `version` name it.
+val ProcessGroup: string = "process-group"
+
+// What marshal reads of the system.
+trait Platform
+  // The machine's processors and memory.
+  machine() -> Machine
+
+  // The machine's memory pressure, available memory and swap in use.
+  memoryNow() -> Reading
+
+  // The machine's processor ticks; None where the kernel will not say.
+  cpuTicks() -> Option[Ticks]
+
+  // The memory the process `pid` holds that the system cannot simply take back, in bytes. A
+  // process that does not exist answers NotFound; one that may not be asked, PermissionDenied.
+  footprint(pid: long) -> Result[long, IoError]
+
+  // The processor time process `pid` has used, in hundredths of a second: its own and that of the
+  // children it has reaped; `ESRCH` for a process that has ended, `EPERM` for another user's.
+  processCpu(pid: long) -> Result[(long, long), Errno]
+
+  // Every process of the machine, one line each, `pid ppid pgid time` with the processor time as
+  // `ps -o time=` writes it; "" where they cannot be listed.
+  processListing() -> string
+
+  // Every process of the machine, one line each, `pid ppid pgid %cpu program`, the program as a
+  // path or a name; "" where they cannot be listed.
+  busyListing() -> string
+
+  // The 1, 5 and 15 minute load averages; empty where they cannot be read.
+  loadAverage() -> Vector[real]
+
+  // The most files the kernel lets one process hold open; None where it cannot be read.
+  noFileCeiling() -> Option[long]
+
+  // How a job's processes are held together: `cgroup`, `systemd-scope` or `process-group`.
+  containment() -> string
+
+// The system marshal runs on.
+object Native: Platform
+  override machine() -> Machine = readMachine()
+  override memoryNow() -> Reading = readMemory()
+  override cpuTicks() -> Option[Ticks] = readTicks()
+  override footprint(pid: long) -> Result[long, IoError] = readFootprint(pid)
+  override processCpu(pid: long) -> Result[(long, long), Errno] = readProcessCpu(pid)
+  override processListing() -> string = listProcesses()
+  override busyListing() -> string = listBusy()
+  override loadAverage() -> Vector[real] = readLoad()
+  override noFileCeiling() -> Option[long] = readNoFileCeiling()
+  override containment() -> string = containmentMode()
+
+// The load averages `text` holds, as `sysctl -n vm.loadavg` prints them (`{ 1.52 1.40 1.31 }`) or as
+// bare numbers; empty when it holds none.
+parseLoads(text: string) -> Vector[real] =
+  text.split(" ").map(w -> w.trim).filter(
+    w -> w.nonEmpty && w != "{" && w != "}"
+  ).map(w -> w.toRealOption()).takeWhile(r -> r.isDefined).map(r -> r.get).toVector

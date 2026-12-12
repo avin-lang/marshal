@@ -6,6 +6,9 @@ module dev.avinlang.marshal
 // the daemon raises its soft limit at start-up, before any job starts, and every job inherits the
 // raised one.
 //
+// The limits themselves are POSIX's (`getrlimit`, `setrlimit`); the kernel's per-process ceiling is
+// the platform's to read.
+//
 // The limit raised to is the hard limit where that is a number, held to `kern.maxfilesperproc`, the
 // most files the kernel lets one process open. Where the hard limit is unlimited, macOS reports an
 // unlimited soft limit if it is asked for one yet still opens no more than `kern.maxfilesperproc`
@@ -13,6 +16,7 @@ module dev.avinlang.marshal
 // the limit raised to there, or OPEN_MAX where the kernel will not say. A soft limit already higher
 // is kept. config.json's `nofile` asks for a limit of its own, at most the hard one; where the system
 // refuses what is asked, `min(OPEN_MAX, hard)` is asked instead.
+import dev.avinlang.marshal.platform.{Native, Platform}
 
 @c(struct: "struct rlimit")
 private data Rlimit(rlimCur: long, rlimMax: long)
@@ -37,22 +41,9 @@ private setrlimit(resource: int, rlp: Rlimit) -> Result[unit, int]
 // The process's soft and hard limits on open files, None where they cannot be read.
 nofileLimits() -> Option[(long, long)] = getrlimit(RlimitNofile).ok.map(r -> (r.rlimCur, r.rlimMax))
 
-@c(
-  "int sysctlbyname(const char *name, void *oldp, length(oldp) inout size_t *oldlenp, null void *newp, size_t newlen)"
-)
-private sysctlRaw(name: string, into: Array[int], newlen: long) -> (int, long)
-
-// The kernel's integer setting `name` (`sysctl -n name`), None where there is no such setting or it
-// is not a four-byte integer.
-sysctlInt(name: string) -> Option[int] =
-  val v = Array.fill(1, 0)
-  sysctlRaw(name, v, 0) match
-    (0, 4) -> Some(v(0))
-    _ -> None
-
-// The most files the kernel lets one process hold open, `kern.maxfilesperproc`; None where it
-// cannot be read or is not positive.
-maxFilesPerProc() -> Option[long] = sysctlInt("kern.maxfilesperproc").filter(n -> n > 0).map(n -> long(n))
+// The most files the kernel lets one process hold open (`kern.maxfilesperproc` on macOS), as the
+// platform `p` reads it; None where it cannot be read or is not positive.
+maxFilesPerProc(p: Platform = Native) -> Option[long] = p.noFileCeiling().filter(n -> n > 0)
 
 // The soft limit to ask for, given the current `soft` and `hard` limits, the kernel's per-process
 // ceiling `perProc` and what config.json's `nofile` asks for: that, held to `hard`; otherwise `hard`

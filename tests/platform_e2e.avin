@@ -1,0 +1,65 @@
+module tests
+
+// The system's own platform against real processes: what a child allocates is what is measured, and
+// a job's whole tree, a process that left its group among it, ends with one signal.
+import avin.process
+import avin.process.Command
+import avin.signal
+import avin.threads
+import avin.time.millis
+import dev.avinlang.marshal
+import dev.avinlang.marshal.platform.Native
+
+private val mib: long = 1024 * 1024
+
+// Whether process `pid` is still there, waiting to be reaped or not.
+private stillThere(pid: long) -> bool =
+  Command("ps", "-p", pid.toString(), "-o", "pid=").output().getOrElse("").trim.nonEmpty
+
+@test("a child that allocates 300 MiB is measured within 10%, alone and as its job's tree")
+allocationMeasured()
+  val n = mib * 300
+  val child = Command(
+    "python3",
+    "-c",
+    s"import time; b = b'x' * $n; time.sleep(60)"
+  ).inNewGroup.start().ok.get
+  val pid = child.pid()
+  val pgid = child.group().getOrElse(pid)
+  var alone: long = 0
+  for _ in 0 ..< 150
+    alone = Native.footprint(pid).getOrElse(0)
+    if alone >= n then break
+    threads.sleep(millis(100))
+  val tree = marshal.treeOf("/nonexistent-marshal-home", 1, pgid, marshal.processTimes(), [])
+  val whole = marshal.jobResident(tree)
+  val _ = process.signal(-pgid, signal.Kill)
+  val _ = child.waitFor()
+  assert(n * 9 / 10 <= alone <= n * 11 / 10, s"footprint $alone of $n")
+  assert(tree.pids.contains(pid), s"${tree.pids}")
+  assert(n * 9 / 10 <= whole <= n * 11 / 10, s"tree $whole of $n")
+
+@test("a tree of three, one of them in a process group of its own, is killed whole")
+treeOfThreeKilled()
+  val script = "python3 -c 'import os, time; os.setpgid(0, 0); time.sleep(300)' & sleep 300 & wait"
+  val child = Command("sh", "-c", script).inNewGroup.start().ok.get
+  val leader = child.pid()
+  val pgid = child.group().getOrElse(leader)
+  var others: Vector[long] = []
+  var own: Vector[long] = []
+  for _ in 0 ..< 100
+    val table = marshal.liveProcesses()
+    others = table.filter(g -> g.ppid == leader).map(g -> g.sample.pid)
+    own = table.filter(g -> g.ppid == leader && g.pgid != pgid).map(g -> g.sample.pid)
+    if others.length == 2 && own.length == 1 then break
+    threads.sleep(millis(100))
+  assertEq(others.length, 2)
+  // the python process has left the job's group, so only the tree reaches it
+  assertEq(own.length, 1)
+  marshal.signalGroups("/nonexistent-marshal-home", 1, pgid, [], signal.Kill)
+  val _ = child.waitFor()
+  for _ in 0 ..< 50
+    if !others.exists(stillThere) then break
+    threads.sleep(millis(100))
+  for pid in others do assert(!stillThere(pid), s"process $pid outlived the kill")
+  assertEq(marshal.groupMembers(pgid), [])

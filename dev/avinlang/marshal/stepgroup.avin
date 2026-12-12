@@ -14,6 +14,7 @@ import avin.collections.mutable.{Map as MutableMap, Set as MutableSet}
 import avin.fs
 import avin.process
 import avin.process.Command
+import dev.avinlang.marshal.platform.{Native, Platform}
 
 // Where job `id`'s current step group is recorded.
 stepGroupFile(home: string, id: long) -> string = s"$home/runs/$id/step.pgid"
@@ -122,7 +123,7 @@ jobCpu(
     tree: JobTree,
     table: Vector[GroupedCpu],
     asked: bool = true,
-    ask: long -> Result[(long, long), Errno] = processCpuAsked
+    ask: long -> Result[(long, long), Errno] = pid -> processCpuAsked(pid)
 ) -> Vector[CpuSample]
   val out = Buffer[CpuSample]()
   for g in parentsFirst(table.filter(g -> tree.pids.contains(g.sample.pid)))
@@ -166,22 +167,21 @@ measuredByRusage() -> bool = process.env("MARSHAL_TEST_PS").forall(p -> p.isEmpt
 // used, as one `ps` lists them; none where `ps` cannot be run. One listing serves every running job.
 // A test names a program that prints the same lines instead (`$MARSHAL_TEST_PS`), so what it
 // measures does not hang on how much of the machine the test's jobs are given.
-processTimes() -> Vector[GroupedCpu]
+processTimes(p: Platform = Native) -> Vector[GroupedCpu]
   val listing = process.env("MARSHAL_TEST_PS") match
-    Some(program) if program.nonEmpty -> Command(program)
-    _ -> Command("ps", "-A", "-o", "pid=,ppid=,pgid=,time=")
-  groupedCpuTable(listing.output().getOrElse(""))
+    Some(program) if program.nonEmpty -> Command(program).output().getOrElse("")
+    _ -> p.processListing()
+  groupedCpuTable(listing)
 
-// The processes of the machine as `ps` lists them now, always the real `ps`: what a signal is sent
-// by, which a test's stand-in for measuring must not decide.
-liveProcesses() -> Vector[GroupedCpu] =
-  groupedCpuTable(Command("ps", "-A", "-o", "pid=,ppid=,pgid=,time=").output().getOrElse(""))
+// The processes of the machine as the platform `p` lists them now, never a test's stand-in for `ps`:
+// what a signal is sent by, which a test's stand-in for measuring must not decide.
+liveProcesses(p: Platform = Native) -> Vector[GroupedCpu] = groupedCpuTable(p.processListing())
 
 // Signals the whole tree of job `id` as it is now: every group of it, and each of its processes
 // that is in a group of someone else's by itself. `known` are the groups it was found in before.
 // The errors of a group nobody is in, and of a process that has ended, are not an error.
-signalGroups(home: string, id: long, pgid: long, known: Vector[long], sig: int)
-  val table = liveProcesses()
+signalGroups(home: string, id: long, pgid: long, known: Vector[long], sig: int, p: Platform = Native)
+  val table = liveProcesses(p)
   // the job's own groups are in it even where the listing could not be made
   val tree = treeOf(home, id, pgid, table, known)
   for g in tree.groups do val _ = process.signal(-g, sig)

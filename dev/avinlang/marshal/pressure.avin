@@ -13,6 +13,7 @@ module dev.avinlang.marshal
 // is not pressure: the guard never holds the queue on a guess.
 import avin.fs
 import avin.process
+import dev.avinlang.marshal.platform.{Native, Platform}
 
 // The kernel's pressure levels (`kern.memorystatus_vm_pressure_level`).
 val PressureNormal: int = 1
@@ -83,22 +84,11 @@ memoryReadingOf(text: string) -> MemoryReading
   val swap = (if words.length > 1 then words(1).toLongOption() else None).getOrElse(long(-1))
   MemoryReading(level, swap)
 
-@c(
-  "int sysctlbyname(const char *name, void *oldp, length(oldp) inout size_t *oldlenp, null void *newp, size_t newlen)"
-)
-private sysctlLongs(name: string, into: Array[long], newlen: long) -> (int, long)
-
-// The bytes of swap in use, `vm.swapusage`'s `xsu_used` (the third of its 64-bit fields); -1 where it
-// cannot be read.
-private swapUsed() -> long
-  val v = Array.fill(4, long(0))
-  sysctlLongs("vm.swapusage", v, 0) match
-    (0, n) if n >= 24 -> v(2)
-    _ -> -1
-
-// The machine's memory now. A test names a file that holds a reading as text instead
-// (`$MARSHAL_TEST_PRESSURE`, `memoryReadingOf`), so the guard can be tried without starving the
-// machine; a file that cannot be read is no reading.
-readMemory() -> MemoryReading = process.env("MARSHAL_TEST_PRESSURE") match
+// The machine's memory now, as the platform `p` reads it. A test names a file that holds a reading
+// as text instead (`$MARSHAL_TEST_PRESSURE`, `memoryReadingOf`), so the guard can be tried without
+// starving the machine; a file that cannot be read is no reading.
+readMemory(p: Platform = Native) -> MemoryReading = process.env("MARSHAL_TEST_PRESSURE") match
   Some(file) if file.nonEmpty -> fs.readText(file).ok.map(t -> memoryReadingOf(t)).getOrElse(Unread)
-  _ -> MemoryReading(sysctlInt("kern.memorystatus_vm_pressure_level").getOrElse(-1), swapUsed())
+  _ ->
+    val r = p.memoryNow()
+    MemoryReading(r.pressure, r.swapUsed)

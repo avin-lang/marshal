@@ -1,0 +1,62 @@
+module tests
+
+// macOS's platform against the system's own tools: the settings `sysctl` prints and the pages
+// `vm_stat` counts.
+import avin.process.Command
+import dev.avinlang.marshal
+import dev.avinlang.marshal.platform
+import dev.avinlang.marshal.platform.Native
+
+private sysctlText(name: string) -> string = Command("sysctl", "-n", name).output().getOrElse("").trim
+
+@test("the kernel's settings are read: kern.maxfilesperproc and hw.ncpu are positive, an unknown name is None")
+sysctlSettings()
+  for name in ["kern.maxfilesperproc", "hw.ncpu"]
+    val n = platform.sysctlInt(name)
+    assert(n.isDefined, name)
+    assert(n.get > 0, name)
+  assertEq(platform.sysctlInt("kern.no_such_setting_marshal"), None)
+  assertEq(platform.sysctlInt(""), None)
+  val perProc = marshal.maxFilesPerProc()
+  assert(perProc.isDefined)
+  assertEq(perProc, platform.sysctlInt("kern.maxfilesperproc").map((n: int) -> long(n)))
+
+@test("the machine is hw.ncpu processors and hw.memsize bytes, as sysctl prints them")
+machineAsSysctl()
+  val m = Native.machine()
+  assertEq(m.cpus.toString(), sysctlText("hw.ncpu"))
+  assertEq(m.memTotal.toString(), sysctlText("hw.memsize"))
+  assertEq(marshal.logicalCpus(), Some(m.cpus))
+  assertEq(marshal.coreCount(), Some(m.cpus))
+
+// The bytes `vm_stat` counts free, inactive, purgeable and speculative.
+private vmStatAvailable() -> long
+  val text = Command("vm_stat").output().getOrElse("")
+  var page: long = 0
+  var pages: long = 0
+  for line in text.lines
+    val words = line.split(" ").filter(w -> w.nonEmpty).toVector
+    if line.contains("page size of")
+      page = words.dropWhile(w -> w != "of").drop(1).headOption.flatMap(w -> w.toLongOption()).getOrElse(0)
+    val counted = ["Pages free:", "Pages inactive:", "Pages purgeable:", "Pages speculative:"]
+    if counted.exists(c -> line.startsWith(c))
+      pages += words.last.stripSuffix(".").toLongOption().getOrElse(0)
+  pages * page
+
+@test("the memory reading is the pressure level, vm_stat's available pages and the swap in use")
+memoryAsVmStat()
+  val r = Native.memoryNow()
+  assert([1, 2, 4].contains(r.pressure), s"level ${r.pressure}")
+  assertEq(r.pressure.toString(), sysctlText("kern.memorystatus_vm_pressure_level"))
+  assert(r.swapUsed >= 0, s"swap ${r.swapUsed}")
+  val total = Native.machine().memTotal
+  assert(0 < r.available <= total, s"available ${r.available} of $total")
+  // two readings a moment apart: the machine's free pages move, by far less than a gigabyte
+  val seen = vmStatAvailable()
+  val gap = if seen > r.available then seen - r.available else r.available - seen
+  assert(gap < long(1024) * 1024 * 1024, s"available ${r.available}, vm_stat $seen")
+  assertEq(marshal.readMemory().level, r.pressure)
+
+@test("macOS holds a job together by its process groups")
+macosContainment()
+  assertEq(Native.containment(), platform.ProcessGroup)

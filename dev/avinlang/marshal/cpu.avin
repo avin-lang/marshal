@@ -11,28 +11,12 @@ module dev.avinlang.marshal
 //   the ticks counted in it, times the processor count;
 // - a process's use is its own processor time and that of the children it has reaped
 //   (`proc_pid_rusage`), so a shell's loop of short programs counts in full while the shell lives.
-import avin.c.{Errno, ESRCH}
-
-@c(const: "HOST_CPU_LOAD_INFO")
-private val hostCpuLoadInfo: int
-
-// The tick counters `HOST_CPU_LOAD_INFO` answers: user, system, idle and nice, in that order.
-@c(const: "CPU_STATE_MAX")
-private val cpuStates: int
-
-@c("mach_port_t mach_host_self(void)")
-private machHostSelf() -> long
-
-@c(
-  "kern_return_t host_statistics(host_t host_priv, host_flavor_t flavor, integer_t *host_info_out, length(host_info_out) inout mach_msg_type_number_t *host_info_outCnt)"
-)
-private hostStatistics(host: long, flavor: int, info: Array[int]) -> (int, int)
-
-// The host port, asked for once: each call of `mach_host_self` takes another reference to it.
-private val hostPort: long = machHostSelf()
+import avin.c.Errno
+import dev.avinlang.marshal.platform
+import dev.avinlang.marshal.platform.{Native, Platform}
 
 // The kernel's counters wrap at 2^32: each is a 32-bit unsigned count.
-val TickWrap: long = 4294967296
+val TickWrap: long = platform.TickWrap
 
 // The processor ticks of the whole machine as the kernel has counted them since it started, each
 // counter in [0, TickWrap): the ticks every processor spent running user code, the kernel's, idle,
@@ -40,7 +24,7 @@ val TickWrap: long = 4294967296
 data CpuTicks(user: long, system: long, idle: long, nice: long)
 
 // A counter read through a C `int`, as the unsigned count it is.
-unsignedTicks(n: int) -> long = if n < 0 then long(n) + TickWrap else long(n)
+unsignedTicks(n: int) -> long = platform.unsignedTicks(n)
 
 // The ticks counted from `before` to `after` of one counter: a counter that wrapped in between
 // counts past the wrap. An interval longer than a whole wrap (weeks, for the idle ticks of a big
@@ -60,16 +44,11 @@ busyCores(before: CpuTicks, after: CpuTicks, ncpu: int) -> long
   (busy * long(ncpu) * Centi + all / 2) / all
 
 // The machine's processor ticks now; None where the kernel will not say.
-machineTicks() -> Option[CpuTicks]
-  val info = Array.fill(cpuStates, 0)
-  hostStatistics(hostPort, hostCpuLoadInfo, info) match
-    (0, n) if n >= 4 -> Some(
-      CpuTicks(unsignedTicks(info(0)), unsignedTicks(info(1)), unsignedTicks(info(2)), unsignedTicks(info(3)))
-    )
-    _ -> None
+machineTicks(p: Platform = Native) -> Option[CpuTicks] =
+  p.cpuTicks().map(t -> CpuTicks(t.user, t.system, t.idle, t.nice))
 
-// The machine's logical processors, `hw.ncpu`; None where it cannot be read.
-logicalCpus() -> Option[int] = sysctlInt("hw.ncpu").filter(n -> n >= 1)
+// The machine's logical processors; None where they cannot be read.
+logicalCpus(p: Platform = Native) -> Option[int] = Some(p.machine().cpus).filter(n -> n >= 1)
 
 // The processor use of the whole machine as measured: the last two readings of its ticks, newest
 // first, and the cores kept busy over the two intervals they end (`now`, in hundredths, -1 until two
@@ -89,51 +68,16 @@ impl MachineMeter
 // A meter for a machine of `ncpu` processors with nothing read yet.
 startMachineMeter(ncpu: int) -> MachineMeter = MachineMeter(None, None, ncpu, -1)
 
-@c(struct: "struct mach_timebase_info")
-private data Timebase(numer: long, denom: long)
-
-@c("kern_return_t mach_timebase_info(out struct mach_timebase_info *info)")
-private timebaseRaw() -> Result[Timebase, int]
-
-// The units of `proc_pid_rusage`'s times, as nanoseconds `numer / denom` each: Mach absolute time,
-// which is a nanosecond on an Intel processor and 125/3 of one on Apple silicon.
-private val timebase: (long, long) = timebaseRaw() match
-  Ok(t) if t.numer > 0 && t.denom > 0 -> (t.numer, t.denom)
-  _ -> (1, 1)
-
-// The `long`s of `struct rusage_info_v2` (after `ri_uuid`'s 16 bytes, two of them) that hold the
-// process's own user and system time, and the user and system time of the children it has reaped.
-private val userTimeAt = 2
-private val systemTimeAt = 3
-private val childUserTimeAt = 12
-private val childSystemTimeAt = 13
-
-// Mach absolute time `t` at the timebase `numer / denom`, in hundredths of a second, rounded down;
-// the product is taken in two parts so that it does not overflow for any time a process can use.
-machToCenti(t: long, numer: long, denom: long) -> long
-  if t <= 0 || numer <= 0 || denom <= 0 then return 0
-  val ns = (t / denom) * numer + (t % denom) * numer / denom
-  ns / 10000000
+// Mach absolute time `t` at the timebase `numer / denom`, in hundredths of a second, rounded down.
+machToCenti(t: long, numer: long, denom: long) -> long = platform.machToCenti(t, numer, denom)
 
 // The processor time process `pid` has used, in hundredths of a second: its own (user and system)
 // and that of the children it has reaped, each of them with what it reaped in turn; or why it
 // cannot be asked: `ESRCH` for a process that has ended (or a `pid` no process has), `EPERM` for one
 // of another user's. A process that has ended and waits to be reaped still answers.
-processCpuAsked(pid: long) -> Result[(long, long), Errno]
-  if pid <= 0 || pid > long(int.MaxValue) then return Err(ESRCH)
-  rusage(int(pid), rusageInfoV2) match
-    Ok(info) ->
-      val (numer, denom) = timebase
-      val own = machToCenti(info(userTimeAt), numer, denom) + machToCenti(info(systemTimeAt), numer, denom)
-      val reaped = machToCenti(info(childUserTimeAt), numer, denom) + machToCenti(
-        info(childSystemTimeAt),
-        numer,
-        denom
-      )
-      Ok((own, reaped))
-    Err(e) -> Err(e)
+processCpuAsked(pid: long, p: Platform = Native) -> Result[(long, long), Errno] = p.processCpu(pid)
 
 // `processCpuAsked`'s times; None where the process cannot be asked.
-processCpu(pid: long) -> Option[(long, long)] = processCpuAsked(pid) match
+processCpu(pid: long, p: Platform = Native) -> Option[(long, long)] = processCpuAsked(pid, p) match
   Ok(times) -> Some(times)
   Err(_) -> None

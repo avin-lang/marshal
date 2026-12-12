@@ -1,0 +1,102 @@
+module tests
+
+// What marshal decides from the platform's readings, tried on a fake platform that answers what a
+// test tells it, so no machine has to be in that state. Runs the same on every system.
+import avin.c.{Errno, EPERM, ESRCH}
+import avin.io
+import avin.io.IoError
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{CpuTicks, MemoryReading}
+import dev.avinlang.marshal.platform
+import dev.avinlang.marshal.platform.{Machine, Platform, Reading, Ticks}
+
+// A platform that answers what it is made with. Process 10 holds 100 bytes and has used 5 and 7
+// hundredths; 11 is another user's; every other process has ended.
+class FakePlatform(
+    cpus: int = 8,
+    reading: Reading = Reading(1, 1000, 0),
+    ticks: Option[Ticks] = None,
+    listing: string = "",
+    busy: string = "",
+    loads: Vector[real] = [],
+    ceiling: Option[long] = None
+): Platform
+  override machine() -> Machine = Machine(cpus, 64)
+  override memoryNow() -> Reading = reading
+  override cpuTicks() -> Option[Ticks] = ticks
+  override footprint(pid: long) -> Result[long, IoError] = pid match
+    10 -> Ok(100)
+    11 -> Err(IoError(io.PermissionDenied))
+    _ -> Err(IoError(io.NotFound))
+  override processCpu(pid: long) -> Result[(long, long), Errno] = pid match
+    10 -> Ok((5, 7))
+    11 -> Err(EPERM)
+    _ -> Err(ESRCH)
+  override processListing() -> string = listing
+  override busyListing() -> string = busy
+  override loadAverage() -> Vector[real] = loads
+  override noFileCeiling() -> Option[long] = ceiling
+  override containment() -> string = "fake"
+
+@test("the pressure guard reads the platform's level and swap, and an unread one stays unread")
+fakeMemory()
+  assertEq(marshal.readMemory(FakePlatform(reading = Reading(2, 5000, 4096))), MemoryReading(2, 4096))
+  assertEq(marshal.readMemory(FakePlatform(reading = Reading(4, -1, -1))), MemoryReading(4, -1))
+  assertEq(marshal.readMemory(FakePlatform(reading = Reading(-1, -1, -1))), marshal.Unread)
+
+@test("the processor count is the platform's, and a machine that cannot say has none")
+fakeCpus()
+  assertEq(marshal.logicalCpus(FakePlatform(cpus = 12)), Some(12))
+  assertEq(marshal.logicalCpus(FakePlatform(cpus = 0)), None)
+  assertEq(marshal.coreCount(FakePlatform(cpus = 6)), Some(6))
+  assertEq(marshal.coreCount(FakePlatform(cpus = 0)), None)
+
+@test("the machine's ticks are the platform's, and none where it will not say")
+fakeTicks()
+  assertEq(marshal.machineTicks(FakePlatform(ticks = Some(Ticks(1, 2, 3, 4)))), Some(CpuTicks(1, 2, 3, 4)))
+  assertEq(marshal.machineTicks(FakePlatform()), None)
+
+@test("a process's time and footprint are the platform's; one that has ended or is not ours counts nothing")
+fakeProcess()
+  val p = FakePlatform()
+  assertEq(marshal.processCpuAsked(10, p), Ok((long(5), long(7))))
+  assertEq(marshal.processCpuAsked(11, p), Err(EPERM))
+  assertEq(marshal.processCpu(12, p), None)
+  assertEq(marshal.footprintBytes(10, p), Ok(long(100)))
+  assertEq(marshal.footprintBytes(11, p).err.map(e -> e.kind), Some(io.PermissionDenied))
+  assertEq(marshal.residentOf([10, 11, 12], pid -> marshal.footprintBytes(pid, p)), 100)
+
+@test("the per-process file ceiling is the platform's, and one that is not positive is none")
+fakeCeiling()
+  assertEq(marshal.maxFilesPerProc(FakePlatform(ceiling = Some(245760))), Some(long(245760)))
+  assertEq(marshal.maxFilesPerProc(FakePlatform(ceiling = Some(0))), None)
+  assertEq(marshal.maxFilesPerProc(FakePlatform()), None)
+
+@test("the load and the process listings are the platform's, read as the daemon reads them")
+fakeListings()
+  val p = FakePlatform(
+    listing = "  100     1   100   0:01.50\n  101   100   100   1:00.00\nnot a row\n",
+    busy = "  100     1   100  12.5 /usr/bin/cc\n",
+    loads = [1.5, 1.25, 1.0]
+  )
+  assertEq(marshal.loadAverages(p), [1.5, 1.25, 1.0])
+  assertEq(marshal.loadAverages(FakePlatform()), [])
+  val procs = marshal.listProcs(p)
+  assertEq(procs.map(r -> (r.pid, r.ppid, r.pgid, r.name)), [(long(100), long(1), long(100), "cc")])
+  val times = marshal.processTimes(p)
+  assertEq(
+    times.map(g -> (g.sample.pid, g.ppid, g.pgid, g.sample.cpu)),
+    [
+      (long(100), long(1), long(100), long(150)),
+      (long(101), long(100), long(100), long(6000))
+    ]
+  )
+  assertEq(marshal.liveProcesses(p), times)
+  assertEq(marshal.processTimes(FakePlatform()), [])
+
+@test("the platform's shared arithmetic: ticks read through an int, Mach time in hundredths, loads parsed")
+platformArithmetic()
+  assertEq(platform.unsignedTicks(-1), long(4294967295))
+  assertEq(platform.machToCenti(24000000, 125, 3), long(100))
+  assertEq(platform.parseLoads("{ 1.52 1.40 1.31 }"), [1.52, 1.4, 1.31])
+  assertEq(FakePlatform().containment(), "fake")

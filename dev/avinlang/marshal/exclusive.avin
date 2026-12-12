@@ -18,7 +18,8 @@ module dev.avinlang.marshal
 // (`outsiders`), so its result can say whether anything disturbed it.
 import avin.fs
 import avin.process
-import avin.process.Command
+import dev.avinlang.marshal.platform
+import dev.avinlang.marshal.platform.{Native, Platform}
 
 // What every line marshal writes into an exclusive job's log begins with.
 val ExclusiveMark: string = "marshal exclusive:"
@@ -57,16 +58,14 @@ exclusiveSpec(s: JobSpec, units: int) -> JobSpec = withUnits(s, units)
 
 // The load averages `text` holds, as `sysctl -n vm.loadavg` prints them (`{ 1.52 1.40 1.31 }`) or as
 // bare numbers; empty when it holds none.
-parseLoads(text: string) -> Vector[real] =
-  text.split(" ").map(w -> w.trim).filter(
-    w -> w.nonEmpty && w != "{" && w != "}"
-  ).map(w -> w.toRealOption()).takeWhile(r -> r.isDefined).map(r -> r.get).toVector
+parseLoads(text: string) -> Vector[real] = platform.parseLoads(text)
 
-// The machine's load averages (1, 5 and 15 minutes), or empty where they cannot be read. A test
-// names a file to read them from instead (`$MARSHAL_TEST_LOAD_FILE`), so no real load is needed.
-loadAverages() -> Vector[real] = process.env("MARSHAL_TEST_LOAD_FILE") match
+// The machine's load averages (1, 5 and 15 minutes) as the platform `p` reads them, or empty where
+// they cannot be read. A test names a file to read them from instead (`$MARSHAL_TEST_LOAD_FILE`),
+// so no real load is needed.
+loadAverages(p: Platform = Native) -> Vector[real] = process.env("MARSHAL_TEST_LOAD_FILE") match
   Some(file) -> parseLoads(fs.readText(file).getOrElse(""))
-  None -> parseLoads(Command("sysctl", "-n", "vm.loadavg").output().getOrElse(""))
+  None -> p.loadAverage()
 
 // Since when the load has stayed below `limit`, after it is read as `load` at `now`: unchanged while
 // it stays below, `now` when it falls below, None while it is at or above the limit. A load that
@@ -111,11 +110,9 @@ autoQuietLoad(cores: int) -> real
 
 // The machine's processor count, or None where it cannot be read. A test names it instead
 // (`$MARSHAL_TEST_NCPU`).
-coreCount() -> Option[int]
-  val text = process.env("MARSHAL_TEST_NCPU") match
-    Some(t) -> t
-    None -> Command("sysctl", "-n", "hw.ncpu").output().getOrElse("")
-  text.trim.toIntOption().filter(n -> n >= 1)
+coreCount(p: Platform = Native) -> Option[int] = process.env("MARSHAL_TEST_NCPU") match
+  Some(t) -> t.trim.toIntOption().filter(n -> n >= 1)
+  None -> Some(p.machine().cpus).filter(n -> n >= 1)
 
 // The quiet load `--quiet-load value` asks for: a number above 0, or `auto` for `autoQuietLoad` of
 // `cores` (the processor count, None where it could not be read).
@@ -172,10 +169,11 @@ private marshals(p: Proc, parent: Map[long, long], daemon: long, groups: Vector[
     steps += 1
   false
 
-// The processes as `ps` lists them now, or as the file `$MARSHAL_TEST_PS_FILE` holds them for a test.
-listProcs() -> Vector[Proc] = process.env("MARSHAL_TEST_PS_FILE") match
+// The processes as the platform `p` lists them now, or as the file `$MARSHAL_TEST_PS_FILE` holds them
+// for a test.
+listProcs(p: Platform = Native) -> Vector[Proc] = process.env("MARSHAL_TEST_PS_FILE") match
   Some(file) -> parseProcs(fs.readText(file).getOrElse(""))
-  None -> parseProcs(Command("ps", "-A", "-o", "pid=,ppid=,pgid=,%cpu=,comm=").output().getOrElse(""))
+  None -> parseProcs(p.busyListing())
 
 // The line a sample writes into an exclusive job's log: `ExclusiveMark`, the load averages, and the
 // busiest processes outside marshal as `name pid percent%`:
