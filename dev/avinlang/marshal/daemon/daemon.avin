@@ -1504,8 +1504,10 @@ class Daemon(
     Done
 
   // Changes the settings of job `id` in place (amend.avin). A job that has not started keeps its
-  // place in the queue, and its new values are checked as `submit` checks them; a running job may
-  // change only its deadline, label, retries and quiet timeout. A job that has ended is refused with
+  // place in the queue, and its new values are checked as `submit` checks them; moved into another
+  // lane, it keeps its arrival, priority and band and is sized, reserved and given a deadline as
+  // `submit` gives a job of that lane. A running job may change only its deadline, label, retries
+  // and quiet timeout. A job that has ended is refused with
   // `Over`. Logs `amended`, with each setting's old and new values and the spec as it now is.
   amend(id: long, a: marshal.Amendment) -> Reply
     val job = jobs.get(id) match
@@ -1525,7 +1527,15 @@ class Daemon(
     if job.state == "retrying" && a.after.isDefined then return Failed(
       s"job $id is waiting to retry: the jobs it waited for have ended, so --after is not amended"
     )
-    if a.units.isDefined && job.spec.exclusive then return Failed(
+    // a new lane, where it differs from the one the job has: only a job that has not started moves
+    val from = marshal.laneOf(job.spec)
+    val lane = a.lane.filter(l -> l != from)
+    for l in lane.toList
+      for why in marshal.runningLaneRefusal(id, runs, from).toList do return Failed(why)
+      for why in marshal.lowLaneRefusal(id, job.low, l).toList do return Failed(why)
+      if l == marshal.QuickLaneName && a.deadlineMs.isEmpty
+        for why in marshal.quickEntryRefusal(id, job.spec.deadlineMs).toList do return Failed(why)
+    if a.units.isDefined && a.lane.getOrElse(from) == marshal.ExclusiveLane then return Failed(
       s"job $id is exclusive: it weighs the whole unit budget, so its units are not amended"
     )
     val deadline = marshal.amendedDeadline(job.deadlineMs, a)
@@ -1545,8 +1555,13 @@ class Daemon(
       )
     // the spec as amended, sized and checked as `submit` sizes and checks a new one
     val given = marshal.amendedSpec(job.spec, a, deadline)
+    for why in marshal.exclusiveRefusal(given).toList do return Failed(why)
+    for why in marshal.lowRefusal(given).toList do return Failed(why)
     val sized = sizing(given)
-    val spec = if given.exclusive || runs then given else marshal.withSizing(given, sized.quarters, sized.asked)
+    val spec = if runs then given elif given.exclusive then marshal.exclusiveSpec(
+      given,
+      config.budget.units
+    ) else marshal.withSizing(given, sized.quarters, sized.asked)
     if !runs
       marshal.neverFits(config.budget, spec.units, spec.memory, spec.landing || spec.exclusive) match
         Some(why) -> return Failed(why)
@@ -1562,10 +1577,27 @@ class Daemon(
       job.deadlineMs = ms
       job.deadlineFrom = marshal.AmendedFrom
       if runs then armDeadline(job) else estimate(job)
-    if a.units.isDefined
-      job.unitsLearned = sized.learned
+    if lane.isDefined
+      // a deadline the lane gave (the quick cap) or learning gave is worked out again as `submit`
+      // works it out for the new lane; one given or amended stays
+      if deadline.isEmpty && job.deadlineFrom != marshal.AmendedFrom
+        if spec.quick
+          job.deadlineMs = marshal.quickDeadlineMs(spec)
+          job.deadlineFrom = "quick"
+        else
+          spec.deadlineMs match
+            Some(ms) ->
+              job.deadlineMs = ms
+              job.deadlineFrom = "given"
+            None ->
+              val d = learnedDeadline(spec)
+              job.deadlineMs = d.ms
+              job.deadlineFrom = d.from
+      estimate(job)
+    if a.units.isDefined || lane.isDefined
+      job.unitsLearned = sized.learned && !spec.exclusive
       job.unitsFrom = unitsFromOf(spec, sized)
-    if a.memory.isDefined then reserve(job)
+    if a.memory.isDefined || lane.isDefined then reserve(job)
     if a.label.isDefined then job.owner = ownerOf(spec)
     // a quiet timeout amended on a running job is counted from now, as on `resume`
     if runs && a.quietMs.isDefined then job.quiet = marshal.quietStart(marshal.fileBytes(job.log), now())

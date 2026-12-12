@@ -184,7 +184,7 @@ data Priority
 // What `amend` changes; None leaves a setting as it is. `deadlineMs` is a deadline measured from the
 // job's start, or, with `extend`, what is added to the deadline it has. `units` is in quarters and
 // `memory` in bytes, both as `submit` gives them. `after` replaces the jobs it waits for, `afterAny`
-// saying how (as `JobSpec`'s).
+// saying how (as `JobSpec`'s). `lane` moves it into a lane, one of amend.avin's `LaneNames`.
 data Amendment(
     deadlineMs: Option[long] = None,
     extend: bool = false,
@@ -194,15 +194,17 @@ data Amendment(
     retries: Option[int] = None,
     quietMs: Option[long] = None,
     after: Option[Vector[long]] = None,
-    afterAny: bool = false
+    afterAny: bool = false,
+    lane: Option[string] = None
 )
 
 // Whether an amendment changes nothing.
 emptyAmendment(a: Amendment) -> bool =
-  a.deadlineMs.isEmpty && a.units.isEmpty && a.memory.isEmpty && a.label.isEmpty && a.retries.isEmpty && a.quietMs.isEmpty && a.after.isEmpty
+  a.deadlineMs.isEmpty && a.units.isEmpty && a.memory.isEmpty && a.label.isEmpty && a.retries.isEmpty && a.quietMs.isEmpty && a.after.isEmpty && a.lane.isEmpty
 
 // Whether an amendment changes what only a job that has not started may change: what it was
-// admitted on (its units and memory), and what it waits for.
+// admitted on (its units and memory), and what it waits for. A lane is checked against the job's own,
+// since amending a running job to the lane it has changes nothing.
 startsOnly(a: Amendment) -> bool = a.units.isDefined || a.memory.isDefined || a.after.isDefined
 
 // Which jobs `kill` stops at once: those whose owner is `owner` and whose label contains `label`
@@ -797,6 +799,7 @@ private amendmentMembers(a: Amendment) -> Vector[(string, Json)]
   for ids in a.after.toList
     out += ("after", longs(ids))
     out += ("after_any", Json.Bool(a.afterAny))
+  for l in a.lane.toList do out += ("lane", Json.str(l))
   out.toVector
 
 // An `amend` request's amendment, each setting checked as `submit` checks it.
@@ -813,6 +816,9 @@ private decodeAmendment(j: Json) -> Result[Amendment, string]
   val quiet = if j.has("quiet_ms") && j("quiet_ms") != Json.Null then Some(quietOf(j)?) else None
   val after = optional(j, "after", v -> longVector(v).map(ids -> Some(ids)), "an array of job ids", None)?
   if after.exists(ids -> ids.isEmpty) then return Err("`after` names at least one job")
+  val lane = optional(j, "lane", v -> v.asString.map(l -> Some(l)), "a string", None)?
+  for l in lane.toList
+    if !LaneNames.contains(l) then return Err(s"`lane` is one of ${LaneNames.mkString(", ")}, not `$l`")
   val a = Amendment(
     deadline,
     optional(j, "extend", v -> v.asBool, "a bool", false)?,
@@ -822,7 +828,8 @@ private decodeAmendment(j: Json) -> Result[Amendment, string]
     retries,
     quiet,
     after.map(ids -> ids.distinct),
-    optional(j, "after_any", v -> v.asBool, "a bool", false)?
+    optional(j, "after_any", v -> v.asBool, "a bool", false)?,
+    lane
   )
   if emptyAmendment(a) then return Err("an amend changes at least one setting")
   Ok(a)
