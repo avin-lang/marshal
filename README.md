@@ -250,8 +250,30 @@ the terminal: its width where output is a terminal, else `$COLUMNS`, else 80. A 
 at the right with `…` (a newline or tab in a command or label shows as a space). Where COMMAND would
 be under 10 cells, LABEL is cut next (to 8 cells), and only then do columns go, one at a time: FROM,
 RESV, USED, OWNER, ETA, UNITS, STARTED, ELAPSED, KIND. ID, STATE, LABEL and COMMAND stay; below
-about 30 cells the line itself is cut with `…`. Without `--compact` the output is unchanged, for
-scripts.
+about 30 cells the line itself is cut with `…`.
+
+Without `--compact`, `ls` fits its rows to the terminal too, where standard output is one: COMMAND is
+cut at the right with `…`, down to 24 cells, and then LABEL, down to 24. No column is left out and
+no line is cut, so on a terminal too narrow for that a row runs past the edge. Where standard output
+is not a terminal (a pipe, a file, an agent's shell) `ls` prints every row whole, however wide and
+whatever `$COLUMNS` says: scripts read it.
+
+Filters choose the jobs listed; a job is listed when it passes every one given, and the header is
+printed even where none does:
+
+| Filter | Lists |
+|---|---|
+| `--running` | running jobs (a paused one runs) |
+| `--queued` | jobs that have not started: queued, settling, held, waiting for others or to retry |
+| `--ended` | the recently ended jobs |
+| `--owner <name>` | the jobs whose OWNER, as `ls` shows it (`-` for none), is `name` |
+| `--lane <lane>` | the jobs in that lane: `dev`, `quick`, `landing` or `exclusive` |
+| `--kind <kind>` | the jobs of that kind, written without the marks KIND shows after it |
+
+More than one of `--running`, `--queued` and `--ended` lists their union (`marshal ls --running
+--queued --owner sysl`). An option `ls` does not take, a missing value or a lane that is none is
+refused with exit 2. The filters are applied by the command line to the daemon's whole `ls` reply,
+so they work against any daemon.
 
 | State | Meaning | What to do |
 | --- | --- | --- |
@@ -310,7 +332,7 @@ marshal run-type <type> [parameters]       runs a job type's steps as one job an
 marshal train [parameters] <branch...>     run-type train: merges the branches, builds and tests them, lands them when green
 marshal wait <id> | --until <cond> [--timeout <t>] [--since <t>]  waits for the job (--timeout also with an id), prints one result line, exits with its status (at once for a job that has already ended); or waits for an event (--since only here), prints it, exits 0; 124 on timeout
 marshal events [--follow] [--since <t>] [<filter>]  the logged events as JSON lines; --follow goes on streaming them until killed
-marshal ls [--compact | -c]                jobs queued, running and recently ended, after a line naming the reservation while one stands; a queued job's state says why it waits: queued (draining); --compact: one line a job, no wider than the terminal ($COLUMNS, else 80, where output is not one): COMMAND is cut with …, then LABEL, then columns go (FROM, RESV, USED, OWNER, ETA, UNITS, STARTED, ELAPSED, KIND)
+marshal ls [--compact | -c] [filters]      jobs queued, running and recently ended, after a line naming the reservation while one stands; a queued job's state says why it waits: queued (draining); on a terminal COMMAND, then LABEL, is cut with … to fit its width, and a pipe or a file gets every row whole; filters, all of which a job passes to be listed: --running, --queued, --ended (their union), --owner <name>, --lane <dev|quick|landing|exclusive>, --kind <kind> (marshal ls --help); --compact: one line a job, no wider than the terminal ($COLUMNS, else 80, where output is not one): COMMAND is cut with …, then LABEL, then columns go (FROM, RESV, USED, OWNER, ETA, UNITS, STARTED, ELAPSED, KIND)
 marshal kill <id> | <selector>             stops the job's whole process tree (a queued or waiting job is cancelled); --owner <name>, --label <text> or --all stops every job selected (marshal kill --help)
 marshal rerun <id>                         submits an ended job again: its command, directory, environment, kind, label and resources; prints the new id
 marshal clean [--older-than <t>] [--keep <n>] [--dry-run]  removes the logs of ended jobs (never a job that is not over), stale run directories and unused compiled steps; prints what went and the bytes freed; --dry-run only lists them

@@ -51,33 +51,78 @@ padCells(text: string, width: int) -> string =
 
 // What `ls --compact` prints for `jobs` on a terminal `width` cells wide: `listing`'s header and one
 // row per job, each a single line of at most `width` cells.
-compactListing(jobs: Vector[JobInfo], whys: Vector[(long, Why)], width: int) -> string
+compactListing(jobs: Vector[JobInfo], whys: Vector[(long, Why)], width: int) -> string =
   // a queued job's reason in its short words: the full one is `ls`'s, `status <id>`'s and top's
-  val rows = listingRows(jobs, whys, true).map(r -> r.map(oneLine))
+  fittedRows(listingRows(jobs, whys, true), width, CompactDropOrder, CompactCommandMin, CompactLabelMin, true)
+
+// The fewest cells `ls` on a terminal cuts COMMAND and LABEL to: enough of each to tell one job from
+// the next. A cell already narrower is kept whole.
+val ListCommandMin: int = 24
+val ListLabelMin: int = 24
+
+// What `ls` without `--compact` prints for `jobs` on a terminal `width` cells wide: `listing`'s
+// header, columns and full reasons, each job on one line, with COMMAND cut at the right with `…` to
+// fit the width, down to `ListCommandMin` cells, and then LABEL, down to `ListLabelMin`. No column is
+// left out and no line is cut: where the width cannot hold the row with both at their least, the row
+// runs past it. A listing that fits is `listing`'s (a newline or tab in a cell aside, which is a
+// space here).
+fittedListing(jobs: Vector[JobInfo], whys: Vector[(long, Why)], width: int) -> string =
+  fittedRows(listingRows(jobs, whys), width, [], ListCommandMin, ListLabelMin, false)
+
+// What `ls` prints: `--compact`'s listing at `compactWidth`; else, where standard output is a
+// terminal that says its width (`terminal`), the listing fitted to it; else `listing`, whole, however
+// wide, which is what a pipe or a file gets whatever `$COLUMNS` (`columns`) says.
+listingFor(
+    jobs: Vector[JobInfo],
+    whys: Vector[(long, Why)],
+    compact: bool,
+    terminal: Option[int],
+    columns: Option[string]
+) -> string
+  if compact then return compactListing(jobs, whys, compactWidth(terminal, columns))
+  terminal match
+    Some(w) if w > 0 -> fittedListing(jobs, whys, w)
+    _ -> listing(jobs, whys)
+
+// The rows of a listing (`listingRows`, the header first) as lines fitted to `width` cells: COMMAND is
+// cut with `…` down to `commandMin` cells, then LABEL down to `labelMin`, then the columns of `drop`
+// go one at a time, COMMAND and LABEL getting the room again after each. With `cut`, a line still
+// wider than `width` is cut there with `…` and a COMMAND with no room left is left out; without it
+// COMMAND keeps its least width and the line runs past `width`.
+private fittedRows(
+    cells: Vector[Vector[string]],
+    width: int,
+    drop: Vector[int],
+    commandMin: int,
+    labelMin: int,
+    cut: bool
+) -> string
+  val rows = cells.map(r -> r.map(oneLine))
   val widths = (0 ..< rows(0).length).map(c -> rows.map(r -> textWidth(r(c))).max).toVector
   val labelNatural = widths(LabelColumn)
-  val commandNeed = minOf(CompactCommandMin, widths(CommandColumn))
+  val commandNeed = minOf(commandMin, widths(CommandColumn))
   var dropped = 0
   var labelWidth = labelNatural
   var commandWidth = 0
   var found = false
   while !found
-    val gone = CompactDropOrder.take(dropped)
+    val gone = drop.take(dropped)
     val kept = (0 ..< LabelColumn).filter(c -> !gone.contains(c)).toVector
     val room = width - kept.map(c -> widths(c) + 2).sum - 2
     labelWidth = labelNatural
     commandWidth = room - labelWidth
     if commandWidth < commandNeed
-      labelWidth = minOf(labelNatural, maxOf(CompactLabelMin, room - commandNeed))
+      labelWidth = minOf(labelNatural, maxOf(labelMin, room - commandNeed))
       commandWidth = room - labelWidth
-    found = commandWidth >= commandNeed || dropped == CompactDropOrder.length
+    found = commandWidth >= commandNeed || dropped == drop.length
     if !found then dropped += 1
-  val gone = CompactDropOrder.take(dropped)
+  if !cut && commandWidth < commandNeed then commandWidth = commandNeed
+  val gone = drop.take(dropped)
   val kept = (0 ..< LabelColumn).filter(c -> !gone.contains(c)).toVector
   rows.map(r ->
     val front = kept.map(c -> padCells(r(c), widths(c)) + "  ").mkString("")
     val label = padCells(fitted(r(LabelColumn), labelWidth), labelWidth)
     val command = if commandWidth > 0 then "  " + fitted(r(CommandColumn), commandWidth) else ""
     val line = (front + label + command).trim
-    if textWidth(line) > width then fitted(line, width) else line
+    if cut && textWidth(line) > width then fitted(line, width) else line
   ).mkString("\n")

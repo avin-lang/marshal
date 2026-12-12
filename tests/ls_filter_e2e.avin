@@ -1,0 +1,155 @@
+module tests
+
+// End to end, `marshal ls` with filters, and its width: whole where standard output is a file (as it
+// is for `m`), fitted where it is a terminal (a pty). The helpers are e2e.avin's.
+import avin.process.Command
+import dev.avinlang.tui.textWidth
+
+// The ids `marshal ls` with `args` lists, in its order: the first word of each row under the header.
+lsListed(home: string, args: string*) -> Vector[long]
+  val r = m(home, (["ls"] ++ args.toVector)*)
+  assertEq(r.code, 0)
+  val rows = r.out.lines.toVector
+  assert(rows(0).startsWith("ID  STATE"), r.out)
+  rows.drop(1).map(row -> row.trim.split(" ")(0).toLong())
+
+@test("ls lists the jobs that pass every filter given: state, owner, lane and kind")
+lsFiltersEndToEnd()
+  val home = newHome()
+  val done = submitted(home, "--", "true")
+  assert(within(5000, () -> ended(home, done)))
+  val run = submitted(home, "--owner", "sysl", "--kind", "test", "--label", "runner", "--", "sleep", "30")
+  assert(within(5000, () -> started(home, run)))
+  val waiting = submitted(home, "--owner", "avin", "--after", run.toString(), "--", "true")
+  val quick = submitted(home, "--quick", "--", "sleep", "30")
+  val all = lsListed(home)
+  for id in [done, run, waiting, quick] do assert(all.contains(id), s"$id in $all")
+
+  val running = lsListed(home, "--running")
+  assert(running.contains(run) && !running.contains(waiting) && !running.contains(done), running.toString())
+  val queued = lsListed(home, "--queued")
+  assert(queued.contains(waiting) && !queued.contains(run) && !queued.contains(done), queued.toString())
+  assertEq(lsListed(home, "--ended"), [done])
+  val either = lsListed(home, "--ended", "--running")
+  assert(either.contains(run) && either.contains(done) && !either.contains(waiting), either.toString())
+  assertEq(lsListed(home, "--running", "--queued", "--ended"), all)
+
+  assertEq(lsListed(home, "--owner", "sysl"), [run])
+  assertEq(lsListed(home, "--owner", "avin"), [waiting])
+  assertEq(lsListed(home, "--kind", "test"), [run])
+  assertEq(lsListed(home, "--lane", "quick"), [quick])
+  val dev = lsListed(home, "--lane", "dev")
+  assert(dev.contains(run) && dev.contains(waiting) && dev.contains(done) && !dev.contains(quick), dev.toString())
+  assertEq(lsListed(home, "--lane", "landing"), Vector[long]())
+
+  assertEq(lsListed(home, "--running", "--owner", "sysl", "--kind", "test", "--lane", "dev"), [run])
+  assertEq(lsListed(home, "--queued", "--owner", "sysl"), Vector[long]())
+  assertEq(lsListed(home, "--ended", "--owner", "avin"), Vector[long]())
+  // --compact lists the same jobs
+  assertEq(lsListed(home, "-c", "--owner", "sysl"), [run])
+  assertEq(lsListed(home, "--owner", "avin", "--compact"), [waiting])
+  m(home, "stop", "--force")
+  cleanUp(home)
+
+@test("ls with a filter no job passes prints the header alone and exits 0")
+lsFilterNoJob()
+  val home = newHome()
+  val id = submitted(home, "--", "sleep", "30")
+  assert(within(5000, () -> started(home, id)))
+  val none = m(home, "ls", "--owner", "nobody")
+  assertEq(none.code, 0)
+  assertEq(none.out.trim.lines.toVector.length, 1)
+  assert(none.out.startsWith("ID  STATE"), none.out)
+  assertEq(none.out, m(home, "ls", "--ended").out)
+  m(home, "stop", "--force")
+  cleanUp(home)
+
+@test("ls refuses an unknown lane, a filter without its value and a word it does not take, with exit 2")
+lsFilterRefusals()
+  val home = newHome()
+  val lane = m(home, "ls", "--lane", "fast")
+  assertEq(lane.code, 2)
+  assert(lane.out.contains("marshal: ls: `--lane fast`: a lane is dev, quick, landing, exclusive"), lane.out)
+  for option in ["--owner", "--lane", "--kind"] do
+    val r = m(home, "ls", "--running", option)
+    assertEq(r.code, 2)
+    assert(r.out.contains(s"marshal: ls: `$option` needs a value"), r.out)
+  val word = m(home, "ls", "--running", "17")
+  assertEq(word.code, 2)
+  assert(word.out.contains("not `17`"), word.out)
+  cleanUp(home)
+
+// The long command the width tests list: a shell's script ignores its arguments and keeps running.
+lsPadded(home: string) -> long = submitted(
+  home,
+  "--label",
+  "a label long enough to be worth cutting when the terminal is narrow",
+  "--",
+  "sh",
+  "-c",
+  "sleep 30",
+  "--padding-argument-one",
+  "--padding-argument-two",
+  "--padding-argument-three",
+  "--padding-argument-four",
+  "--padding-argument-five",
+  "--padding-argument-six"
+)
+
+@test("where standard output is not a terminal, ls prints the whole command and label whatever $COLUMNS says")
+lsPipeIsWhole()
+  val home = newHome()
+  val id = lsPadded(home)
+  assert(within(5000, () -> started(home, id)))
+  for columns in ["40", "80", ""] do
+    val out = mWith(home, [("COLUMNS", columns)], "ls").out
+    assert(out.contains("sh -c sleep 30 --padding-argument-one"), out)
+    assert(out.endsWith("--padding-argument-six\n") || out.endsWith("--padding-argument-six"), out)
+    assert(out.contains("a label long enough to be worth cutting when the terminal is narrow  sh -c"), out)
+    assert(!out.contains("…"), out)
+  // a filter does not change the form
+  val filtered = mWith(home, [("COLUMNS", "40")], "ls", "--running").out
+  assert(filtered.contains("--padding-argument-six"), filtered)
+  assert(!filtered.contains("…"), filtered)
+  m(home, "stop", "--force")
+  cleanUp(home)
+
+// What `marshal ls` with `args` writes to a pty `cols` cells wide: its lines, without the carriage
+// returns a terminal adds.
+lsInPty(home: string, cols: int, args: string) -> Vector[string]
+  val script = "(sleep 2) | script -q /dev/null sh -c 'stty cols "
+    + cols.toString()
+    + " rows 30; \"$M\" ls "
+    + args
+    + "'"
+  val out = Command("sh", "-c", script).withEnv("M", bin()).withEnv("MARSHAL_HOME", home).withEnv(
+    "MARSHAL_TAKE_SLOT_DIR",
+    slots(home)
+  ).output().getOrElse("")
+  out.replace("\r", "").lines.toVector.filter(row -> row.trim.nonEmpty)
+
+@test("on a terminal ls cuts COMMAND, then LABEL, to the terminal's width, and prints all of both where they fit")
+lsTerminalIsFitted()
+  val home = newHome()
+  val id = lsPadded(home)
+  assert(within(5000, () -> started(home, id)))
+  val narrow = lsInPty(home, 180, "")
+  assertEq(narrow.length, 2)
+  assert(narrow(0).startsWith("ID  STATE"), narrow(0))
+  for r in narrow do assert(textWidth(r) <= 180, r)
+  assert(narrow(1).endsWith("…"), narrow(1))
+  assert(narrow(1).contains("  sh -c sleep 30"), narrow(1))
+  assert(!narrow(1).contains("--padding-argument-six"), narrow(1))
+  for name in ["KIND", "UNITS", "USED", "RESV", "STARTED", "ELAPSED", "ETA", "OWNER", "FROM", "LABEL", "COMMAND"] do
+    assert(narrow(0).contains(name), narrow(0))
+  // a filter keeps the fitting
+  val filtered = lsInPty(home, 180, "--running")
+  assertEq(filtered.length, 2)
+  assert(filtered(1).endsWith("…"), filtered(1))
+  val wide = lsInPty(home, 400, "")
+  assertEq(wide.length, 2)
+  assert(wide(1).endsWith("--padding-argument-six"), wide(1))
+  assert(wide(1).contains("when the terminal is narrow  sh -c"), wide(1))
+  assert(!wide(1).contains("…"), wide(1))
+  m(home, "stop", "--force")
+  cleanUp(home)
