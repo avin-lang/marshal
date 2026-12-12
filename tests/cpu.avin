@@ -119,51 +119,139 @@ private window(pids: Vector[long], ms: long) -> (long, long)
   val wall = (time.monotonic() - w0).toMillis
   (marshal.busyCores(t0, t1, ncpu), marshal.coresOver((c1 - c0) * 10, wall))
 
-// One try at the burn test with `n` burners: the machine's busy cores without them before, with them,
-// and without them after, and the cores they used, in hundredths.
-private burnTry(n: int) -> (long, long, long, long)
-  val (baseline, _) = window([], 1000)
+// What one try at the burn test saw of `n` burners, in hundredths of a core: the machine's busy
+// cores over each of three half-second windows before them, with them, and after them, and the
+// cores the burners themselves used over each window with them. A window is -1 where the kernel
+// counted no tick.
+private data Burn(before: Vector[long], busy: Vector[long], used: Vector[long], after: Vector[long])
+
+private burnTry(n: int) -> Burn
+  val before = (1 .. 3).map(_ -> window([], 500).0).toVector
   val burners = (1 .. n).map(_ -> burner(4)).toVector
   threads.sleep(millis(300))
-  val (busy, used) = window(burners.map(b -> b.pid()), 1000)
+  val during = (1 .. 3).map(_ -> window(burners.map(b -> b.pid()), 500)).toVector
   for b in burners
     b.kill()
     val _ = b.waitFor()
-  val (after, _) = window([], 1000)
-  (baseline, busy, used, after)
+  val after = (1 .. 3).map(_ -> window([], 500).0).toVector
+  Burn(before, during.map(w -> w.0), during.map(w -> w.1), after)
+
+// The widest the other work on the machine is allowed to move, in hundredths of a core, for a try
+// to say anything: well inside the half core the rise is held to.
+private val Steady: long = 25
+
+private mean(xs: Vector[long]) -> long = xs.sum / long(xs.length)
+
+private spread(xs: Vector[long]) -> long = xs.max - xs.min
+
+// Whether the other work on the machine held still through a try, by the measurements taken to
+// tell: every window was read, the six windows without the burners lie within `Steady` of each
+// other, what the machine read beyond the burners' own use lies within `Steady` from one window
+// with them to the next, and the burners had a core each to spare above the rest. One piece of
+// other work that came or went during the try moves one of the two spreads.
+private steady(t: Burn, n: int, ncpu: long) -> bool
+  val idle = t.before ++ t.after
+  if (idle ++ t.busy).exists(w -> w < 0) then return false
+  val beyond = (0 .. 2).map(i -> t.busy(i) - t.used(i)).toVector
+  spread(idle) <= Steady && spread(beyond) <= Steady && mean(idle) + long(n) * 100 + 100 <= ncpu * 100
+
+// How far a try was from `n` cores: the machine's rise with the burners over without them, and the
+// burners' own use, each less n cores.
+private errors(t: Burn, n: int) -> (long, long) =
+  (mean(t.busy) - mean(t.before ++ t.after) - long(n) * 100, mean(t.used) - long(n) * 100)
+
+// What the steady tries say of the measurement, given each one's errors: nothing (None) unless
+// there are two or more; true when one of them had the burners near n cores and the machine that
+// much busier, both within half a core; false only when none did and they agree with one another
+// to within half a core on how far off both are. A wrong measurement is wrong the same way every
+// time, and other work that slipped past `steady` is not.
+private verdict(steadyErrors: Vector[(long, long)]) -> Option[bool]
+  if steadyErrors.exists(e -> e.0.abs <= 50 && e.1.abs <= 50) then return Some(true)
+  if steadyErrors.length < 2 then return None
+  if spread(steadyErrors.map(e -> e.0)) <= 50 && spread(steadyErrors.map(e -> e.1)) <= 50 then Some(false) else None
 
 @test(
-  "burning 2 and then 4 cores, the ticks read the machine that much busier than before, and no less than the burners used"
+  "burning 2 and then 4 cores, the ticks never read the machine below what the burners used, and read it that much busier wherever the other work held still"
 )
 ticksMeasureBurn()
   val ncpu = long(marshal.logicalCpus().get)
   for n in [2, 4]
     if long(n + 2) > ncpu then continue
-    // other work on the machine comes and goes: a try whose change is within half a core passes,
-    // and three tries are given
-    val seen = Buffer[(long, long, long, long)]()
-    var passed = false
-    for _ in 1 .. 3
-      val (baseline, busy, used, after) = burnTry(n)
-      seen += (baseline, busy, used, after)
+    val seen = Buffer[Burn]()
+    val judged = Buffer[(long, long)]()
+    for _ in 1 .. 4
+      val t = burnTry(n)
+      seen += t
       // whatever else runs: the machine is never read below what the burners alone used, or above
       // all of its processors
-      assert(busy + 50 >= used, s"$n burners: machine $busy below the burners' $used")
-      assert(busy <= ncpu * 100 + 5, s"$n burners: machine $busy above $ncpu cores")
-      // on a quiet machine, the burners got their cores, and the machine reads that much busier; on
-      // a busy one, other work moves by more than the half core this allows, so the try says nothing
-      if !quietFor(baseline, after, n, ncpu) then continue
-      if used >= long(n) * 100 - 50 && (busy - baseline - long(n) * 100).abs <= 50
-        passed = true
-        break
-    // a machine that was never quiet through any try says nothing of them
-    val quiet = seen.exists(s -> quietFor(s.0, s.3, n, ncpu))
-    assert(passed || !quiet, s"$n burners: (baseline, busy, used, after) $seen")
+      for i in 0 .. 2
+        if t.busy(i) < 0 then continue
+        assert(t.busy(i) + 50 >= t.used(i), s"$n burners: machine ${t.busy(i)} below the burners' ${t.used(i)}")
+        assert(t.busy(i) <= ncpu * 100 + 5, s"$n burners: machine ${t.busy(i)} above $ncpu cores")
+      // the rise is evidence only where the other work held still; a machine that never does says
+      // nothing, and neither does one steady try alone that is off
+      if steady(t, n, ncpu) then judged += errors(t, n)
+      if verdict(judged.toVector) == Some(true) then break
+    assert(verdict(judged.toVector) != Some(false), s"$n burners: steady tries' errors $judged of $seen")
 
-// Whether a try's burners change was readable: the machine was at most a quarter busy both before
-// and after them, so no other work stayed through the try, and they had room.
-private quietFor(before: long, after: long, n: int, ncpu: long) -> bool =
-  before <= ncpu * 25 && after <= ncpu * 25 && (after - before).abs <= 50 && before + long(n) * 100 + 100 <= ncpu * 100
+@test("steady tries fail the burn test only when two or more are off the same way, and one that is right passes it")
+burnVerdict()
+  // no steady try, or one alone that is off: nothing is said
+  assertEq(verdict([]), None)
+  assertEq(verdict([(63, -2)]), None)
+  // one that is right, alone or among others that are off
+  assertEq(verdict([(50, -50)]), Some(true))
+  assertEq(verdict([(63, -2), (-180, 0), (-12, -3)]), Some(true))
+  // two off by differing amounts: other work, not the measurement
+  assertEq(verdict([(63, -2), (-91, -1)]), None)
+  assertEq(verdict([(120, 0), (171, 0)]), None)
+  // the machine reading half of what it should, every time; and the burners' use doing so
+  assertEq(verdict([(-200, 0), (-195, -3)]), Some(false))
+  assertEq(verdict([(51, 0), (51, 0)]), Some(false))
+  assertEq(verdict([(0, -200), (4, -198), (-3, -201)]), Some(false))
+  // the burners' use off by differing amounts
+  assertEq(verdict([(0, -200), (0, -100)]), None)
+
+@test(
+  "a try is steady when its windows without the burners, and the machine beyond the burners with them, each hold within a quarter core"
+)
+burnSteady()
+  val calm = Burn([270, 277, 265], [672, 668, 675], [398, 397, 399], [262, 280, 271])
+  assert(steady(calm, 4, 18))
+  assertEq(errors(calm, 4), (long(1), long(-2)))
+  // other work that left between before and after
+  assert(!steady(Burn([357, 350, 349], [714, 700, 690], [398, 398, 398], [284, 290, 281]), 4, 18))
+  // other work that came and went while the burners ran
+  assert(!steady(Burn([277, 270, 275], [740, 690, 672], [397, 398, 398], [265, 270, 272]), 4, 18))
+  // a window the kernel counted no tick over
+  assert(!steady(Burn([270, -1, 265], [672, 668, 675], [398, 397, 399], [262, 280, 271]), 4, 18))
+  assert(!steady(Burn([270, 277, 265], [672, -1, 675], [398, 397, 399], [262, 280, 271]), 4, 18))
+  // no core to spare above the rest: 4 burners over 2.7 busy cores need 7.7 of 8, not of 7
+  assert(steady(calm, 4, 8))
+  assert(!steady(calm, 4, 7))
+
+@test(
+  "synthetic ticks of other work with and without burners read the machine busier by the burners' cores, whatever the other work"
+)
+syntheticBurn()
+  // 18 processors at 100 ticks a second, a second a reading: `other` and then `other + n` cores busy
+  for other in [0, 1, 3, 14]
+    for n in [2, 4]
+      val t0 = CpuTicks(5000, 700, 90000, 40)
+      val t1 = CpuTicks(t0.user + long(other) * 70, t0.system + long(other) * 30, t0.idle + long(18 - other) * 100, 40)
+      val t2 = CpuTicks(
+        t1.user + long(other) * 70 + long(n) * 100,
+        t1.system + long(other) * 30,
+        t1.idle + long(18 - other - n) * 100,
+        40
+      )
+      val without = marshal.busyCores(t0, t1, 18)
+      val with = marshal.busyCores(t1, t2, 18)
+      assertEq(without, long(other) * 100)
+      assertEq(with - without, long(n) * 100)
+      // the burners' own processor time over the same second, as the kernel counts it for them
+      assertEq(marshal.coresOver(long(n) * 1000, 1000), long(n) * 100)
+      assert(with >= marshal.coresOver(long(n) * 1000, 1000))
 
 @test("a process's own time by rusage is ps's time= to within 5%, and its reaped children's count apart")
 rusageMatchesPs()
