@@ -1,0 +1,52 @@
+module dev.avinlang.marshal.cli
+
+// How a listing (`ls`, `status`, `kinds`, `history`, `stats`) reaches standard output. It never
+// carries an escape sequence: marshal writes no colour outside `top`, and a control character in a
+// cell (a label or a command given with one) is shown as `?`. A pipe gets whole rows; on a terminal
+// each row is cut to the terminal's width, its last column `…` (`...` outside a UTF-8 locale), so a
+// wide table does not wrap into a mess. The width comes from the terminal, else `$COLUMNS`, else 80.
+import avin.process
+import dev.avinlang.tui.{Glyphs, detectGlyphs, fallbackSize, fitted, textWidth}
+
+@sysl("sysl.posix.tty.is_tty")
+private isTerminal(fd: int) -> bool
+
+@sysl("sysl.posix.tty.WindowSize")
+private data WindowSize(rows: int, cols: int)
+
+@sysl("sysl.posix.tty.window_size")
+private windowSize(fd: int) -> Option[WindowSize]
+
+private val StdoutFd: int = 1
+
+// Where a listing goes: a terminal `width` columns wide drawn in `glyphs`, or (`width` None) a pipe
+// or a file, which takes whole rows.
+data Sink(width: Option[int], glyphs: Glyphs)
+
+// Standard output as a listing's sink.
+stdoutSink() -> Sink
+  val glyphs = detectGlyphs(process.env("LC_ALL"), process.env("LC_CTYPE"), process.env("LANG"))
+  if !isTerminal(StdoutFd) then return Sink(None, glyphs)
+  val cols = windowSize(StdoutFd) match
+    Some(s) if s.cols > 0 -> s.cols
+    _ -> fallbackSize(process.env("COLUMNS"), None).0
+  Sink(Some(cols), glyphs)
+
+// `text` as it is printed to `sink`: every control character but the line break `?`, and on a
+// terminal each line cut to its width.
+listed(text: string, sink: Sink) -> string
+  val clean = text.lines.map(plainLine).toVector
+  sink.width match
+    None -> clean.mkString("\n")
+    Some(w) -> clean.map(l -> if textWidth(l) <= w then l else fitted(l, w, sink.glyphs)).mkString("\n")
+
+// `line` with each control character (C0, DEL and C1) as `?`.
+private plainLine(line: string) -> string =
+  if line.chars.forall(c -> !isControl(c)) then line else line.chars.map(
+    c -> if isControl(c) then "?" else c.toString()
+  ).mkString("")
+
+private isControl(c: char) -> bool = int(c) < 0x20 || (0x7f <= int(c) && int(c) < 0xa0)
+
+// Prints `text` as a listing on standard output.
+printListing(text: string) = println(listed(text, stdoutSink()))

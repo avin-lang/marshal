@@ -357,7 +357,13 @@ passes; `--follow` goes on until killed. `--since` looks back from a job id, a t
 the machine, the jobs, and the selected job's log. `h` lists its keys: the arrows, PgUp/PgDn and
 Home/End select a job; Enter or `l` opens its log; `k` kills it (after asking); `p` holds or
 releases it; `f` and `o` filter by state and owner; `q` quits. Every action has a plain-letter key,
-so it works over ssh and inside tmux.
+so it works over ssh and inside tmux: the arrows are read in both the CSI and the SS3 form, a lone
+Esc is taken after 50ms (tmux's `escape-time`), a resize redraws at the new size, and Ctrl-C,
+SIGTERM and a dropped ssh session (SIGHUP) all put the terminal back.
+
+The listings (`ls`, `status`, `kinds`, `history`, `stats`, `events`) never write an escape sequence.
+Piped, they print whole rows; on a terminal, a row wider than it is cut at its width with `…`. The
+width is the terminal's, else `$COLUMNS`, else 80.
 
 ## Marshal's home and config.json
 

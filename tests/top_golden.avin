@@ -1,0 +1,125 @@
+module tests
+
+// `marshal top`'s screen, cell for cell, at a narrow, an ordinary and a wide terminal: each is drawn
+// into a grid and compared with a golden file under tests/golden/top, which holds each row's text and
+// every run of cells not drawn in the plain style. A change to how top looks fails here until the
+// golden is written again, with MARSHAL_GOLDEN_WRITE=1 set, and the new file is read over in review.
+//
+// The jobs have no start time and none is queued, so nothing on the screen reads the clock.
+import avin.fs
+import avin.process
+import dev.avinlang.marshal.protocol.{JobView, StatusView}
+import dev.avinlang.marshal.top
+import dev.avinlang.marshal.top.App
+import dev.avinlang.tui.{Char, Down, Grid, KeyPress, Style}
+
+val GoldenDir: string = "tests/golden/top"
+
+// The style of a cell as the golden file writes it.
+styleText(s: Style) -> string = s"${s.fg}/${s.bg}/${s.attrs}"
+
+// `g` as text: its rows between bars, then for each row the runs of cells in one style other than
+// the plain one, as `row x..end style`.
+screenText(g: Grid) -> string
+  val rows = (0 ..< g.height).map(y -> "|" + g.rowText(y) + "|").toVector
+  val runs = Vector.newBuilder[string]()
+  for y in 0 ..< g.height
+    var x = 0
+    while x < g.width
+      val s = g(x, y).style
+      var end = x + 1
+      while end < g.width && g(end, y).style == s
+        end += 1
+      if s != Style.plain() then runs.addOne(s"$y $x..$end ${styleText(s)}")
+      x = end
+  (rows ++ ["--"] ++ runs.result()).mkString("\n") + "\n"
+
+// Checks `g` against the golden file `name`, or writes it when MARSHAL_GOLDEN_WRITE is set.
+golden(name: string, g: Grid)
+  val file = s"$GoldenDir/$name.txt"
+  val got = screenText(g)
+  if process.env("MARSHAL_GOLDEN_WRITE").isDefined
+    fs.createDirAll(GoldenDir).ok.get
+    fs.writeText(file, got).ok.get
+    return
+  val want = fs.readText(file).ok.getOrElse(s"(no golden file $file)")
+  if got != want then println(s"the screen differs from $file")
+  assertEq(got, want)
+
+// A job of the screen: `state`, ended by `outcome`, with no start time.
+gjob(id: long, state: string, label: string, outcome: string = "", measured: long = 0) -> JobView =
+  JobView(
+    id,
+    id,
+    "normal",
+    state,
+    "dev",
+    "gate",
+    label,
+    ["make", "-j8", "test"],
+    "/w",
+    s"/logs/$id.log",
+    6 * G,
+    "learned",
+    measured = measured,
+    deadlineMs = 1800000,
+    endedAt = if state == "ended" then 1000 + id else 0,
+    outcome = outcome,
+    code = if outcome == "exit" then 1 else 0
+  )
+
+// Two running jobs, one of them holding more than it reserved, and two that ended; memory under
+// pressure: the meter's reserved and held parts both show.
+gstatus(pressure: string) -> StatusView =
+  StatusView(
+    "0.6.0",
+    1,
+    48 * G,
+    20 * G,
+    12 * G,
+    20 * G,
+    0,
+    pressure,
+    9 * G,
+    0,
+    "process-group",
+    false,
+    None,
+    [],
+    2,
+    0,
+    120 * G
+  )
+
+gjobs() -> Vector[JobView] = [
+  gjob(7, "running", "unit tests", measured = 14 * G),
+  gjob(8, "running", "docs", measured = 6 * G),
+  gjob(5, "ended", "lint", "exit"),
+  gjob(4, "ended", "build", "timeout")
+]
+
+drawnAt(app: App, w: int, h: int) -> Grid
+  val g = Grid(w, h)
+  app.draw(g, 0, 0)
+  g
+
+viewing(pressure: string) -> App
+  val app = App("/nowhere/sock")
+  app.update(top.overviewOf(gjobs(), gstatus(pressure)))
+  app
+
+@test("golden: top's main screen at 40, 80 and 160 columns, the memory meters and machine line scaled to each")
+goldenWidths()
+  golden("main-40", drawnAt(viewing("critical"), 40, 12))
+  golden("main-80", drawnAt(viewing("warn"), 80, 12))
+  golden("main-160", drawnAt(viewing("normal"), 160, 12))
+
+@test("golden: top at 80 columns with the second job selected and its log open")
+goldenLogOpen()
+  val app = viewing("normal")
+  val _ = drawnAt(app, 80, 16)
+  val _ = app.handle(KeyPress(Down, 0), 0)
+  val _ = app.handle(KeyPress(Down, 0), 0)
+  val _ = app.handle(KeyPress(Char('l'), 0), 0)
+  app.logLines = ["compiling docs", "rendering 12 pages", "done"]
+  golden("log-80", drawnAt(app, 80, 16))

@@ -977,7 +977,7 @@ drawHeader(
 ) -> int
   val s = o.status
   val paused = if s.paused then [Span(" (paused)", Some(Style.fg(Red).with(Bold)))] else []
-  g.spans(
+  val left = g.spans(
     0,
     0,
     [Span("marshal", Some(Style.plain().with(Bold)))] ++ versionSpans(daemon) ++ [
@@ -988,23 +988,34 @@ drawHeader(
     ] ++ paused ++ reserveSpans(s)
   )
   val shown = s"filter: ${filterName(f)}" + owner.map(o -> s"  owner: $o").getOrElse("")
-  if g.width > textWidth(shown) then g.text(g.width - textWidth(shown), 0, shown, Muted)
+  // on a narrow terminal the filter gives way to what the left says, rather than covering it
+  if g.width - textWidth(shown) >= left + 2 then g.text(g.width - textWidth(shown), 0, shown, Muted)
   val barWidth = meterWidth(g.width)
   val bracket = MeterAt + barWidth + 2
   g.text(0, 1, "mem")
   val label = s"${marshal.roundSize(s.held)}/${marshal.roundSize(s.budget)}"
   memBar(g, MeterAt, 1, barWidth, s.reserved, s.held, s.budget, label)
-  g.text(bracket + 1, 1, memoryText(s))
+  g.text(bracket + 1, 1, fittedParts(memoryParts(s), g.width - bracket - 1))
   machineText(g, 0, 2, s)
   4
 
-// What the header says after the memory meter: what the running jobs reserve, what they were last
-// measured using, and the memory set aside for nominated jobs, while any is.
-memoryText(s: StatusView) -> string
+// What the header says after the memory meter, piece by piece: what the running jobs reserve, what
+// they were last measured using, and the memory set aside for nominated jobs, while any is.
+memoryParts(s: StatusView) -> Vector[string]
   val nominated = s.nominations.map(n -> s"${marshal.roundSize(n.memory)} for #${n.id}").mkString(", ")
-  s"reserved ${marshal.roundSize(s.reserved)}   measured ${marshal.roundSize(s.measured)}" + (
-    if nominated.isEmpty then "" else s"   nominated $nominated"
+  [s"reserved ${marshal.roundSize(s.reserved)}", s"measured ${marshal.roundSize(s.measured)}"] ++ (
+    if nominated.isEmpty then [] else [s"nominated $nominated"]
   )
+
+// The whole of `parts`, three blanks apart, as wholly fit in `width` columns, from the first: a
+// piece that does not fit is left out, never cut.
+fittedParts(parts: Vector[string], width: int) -> string
+  var out = ""
+  for p in parts
+    val next = if out.isEmpty then p else out + "   " + p
+    if textWidth(next) > width then break
+    out = next
+  out
 
 // The machine's line, from column `x` of row `y`: the memory available and its pressure, red at
 // critical and yellow at warn, then the free disk where it is measured, red when nothing starts.
@@ -1013,8 +1024,12 @@ machineText(g: Grid, x: int, y: int, s: StatusView)
   val style = if s.pressure == "critical" then Style.fg(Red).with(Bold) elif s.pressure == "warn" then Style.fg(
     Yellow
   ) else Style.plain()
-  var at = g.text(x, y, s"machine $available available, ")
-  at = g.text(at, y, s"pressure ${s.pressure}", style)
+  // on a terminal too narrow for the whole line, the word `machine` goes before the pressure is cut
+  val pressure = s"pressure ${s.pressure}"
+  val lead = s"machine $available available, "
+  val shown = if x + textWidth(lead + pressure) <= g.width then lead else s"$available available, "
+  var at = g.text(x, y, shown)
+  at = g.text(at, y, pressure, style)
   if s.diskFree >= 0
     val text = s"   disk ${marshal.roundSize(s.diskFree)} free"
     if at + textWidth(text) <= g.width then val _ = g.text(at, y, text)
