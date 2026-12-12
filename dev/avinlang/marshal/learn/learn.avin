@@ -31,12 +31,8 @@ module dev.avinlang.marshal.learn
 //
 // A run counts when it ended by exiting, at any status, after at least `CountedMs`.
 //
-// The record is kept in a file of version 7 (`encodeLearned`). A file of another version is renamed
-// aside to `<file>.v<version>` and the record is rebuilt from the event log (`openLearned`). An
-// ending event written with a `learn_key` is learned under that key; one without it (written by
-// 0.5) is learned under its command key only, from its `cmd` and `dir`, since 0.5's kinds (`test`,
-// `build`) are too coarse to learn from.
-import avin.collections.mutable.{Map as MutableMap}
+// The record is kept in a file of version 7 (`encodeLearned`), under its own name, so no file of an
+// earlier marshal is ever read: without one, learning starts empty (`openLearned`).
 import avin.fs
 import avin.io.IoError
 import avin.process
@@ -392,80 +388,13 @@ saveLearned(file: string, learned: Learned) -> Result[unit, IoError] =
 
 private val writes: Atomic[long] = Atomic[long](0)
 
-// --- the rebuild ---
-
-// The ending events learning reads, 0.5's and those that stop a job for room or memory.
-val EndingEvents: Set[string] = {
-  "finished", "timeout", "quiet", "killed", "cancelled", "lost", "preempted", "evicted", "oom"
-}
-
-// What the event log `lines` teaches, oldest first. An ending event with a `learn_key` is learned
-// under it (and its parent's, for a subcategory). One without is 0.5's, learned under its command
-// key from its `cmd` and its `dir` (its place asked of `placeOf`, once a directory), never under its
-// kind. An external job's run, a cancelled or lost one, and a line that is not an event teach
-// nothing.
-rebuilt(lines: Iterable[string], placeOf: (string) -> string, s: Settings) -> Learned
-  val places = MutableMap[string, string]()
-  val placeFor = (dir: string) ->
-    places.get(dir) match
-      Some(p) -> p
-      None ->
-        val p = placeOf(dir)
-        places(dir) = p
-        p
-  var learned: Learned = Map()
-  for line in lines
-    if line.trim.isEmpty then continue
-    val ev = json.parse(line) match
-      Ok(j) -> j
-      Err(_) -> continue
-    val name = ev.get("event").flatMap(v -> v.asString).getOrElse("")
-    if !EndingEvents.contains(name) then continue
-    if ev.get("external").flatMap(v -> v.asBool) == Some(true) then continue
-    val key = ev.get("learn_key").flatMap(v -> v.asString) match
-      Some(k) if k.nonEmpty -> k
-      _ ->
-        val cmd = ev.get("cmd").flatMap(v -> v.asVector).map(items -> items.map(i -> i.asString.getOrElse(""))).getOrElse(
-          Vector[string]()
-        )
-        val dir = ev.get("dir").flatMap(v -> v.asString).getOrElse("")
-        if cmd.isEmpty || dir.isEmpty then continue
-        commandKey(cmd, placeFor(dir))
-    for end in endingOf(ev, name).toList do learned = recorded(learned, key, end, s)
-  learned
-
-// How the ending event `ev`, named `name`, ended, None for one that teaches nothing.
-endingOf(ev: Json, name: string) -> Option[Ending]
-  val how = name match
-    "finished" ->
-      val outcome = ev.get("outcome").flatMap(o -> o.get("how")).flatMap(v -> v.asString).getOrElse(Exited)
-      if ev.get("killed").flatMap(
-        v -> v.asBool
-      ) == Some(true) then Killed elif outcome == Exited then Exited else Signalled
-    "cancelled" -> return None
-    "lost" -> return None
-    other -> other
-  Some(
-    Ending(
-      how,
-      ev.get("exit").flatMap(v -> v.asLong).getOrElse(0),
-      ev.get("run_ms").flatMap(v -> v.asLong).getOrElse(0),
-      ev.get("peak_rss").flatMap(v -> v.asLong).getOrElse(0),
-      ev.get("peak_cores").flatMap(centiOf).getOrElse(-1),
-      ev.get("deadline_ms").flatMap(v -> v.asLong).getOrElse(0)
-    )
-  )
-
-// The record kept in `file`: as it is when it is of version 7; otherwise rebuilt from the event log
-// `events` (`rebuilt`) and saved, a file of another version first renamed aside to
-// `<file>.v<version>` (`memory.json.v6`), one that names no version to `<file>.old`.
-openLearned(file: string, events: string, placeOf: (string) -> string, s: Settings) -> Learned
-  val found = loadLearned(file)
-  for l in found.learned.ok.toList do return l
-  if fs.exists(file)
-    val aside = if found.version > 0 then s"$file.v${found.version}" else s"$file.old"
-    val _ = fs.rename(file, aside)
-  val lines = fs.readLines(events).getOrElse(Vector[string]())
-  val learned = rebuilt(lines, placeOf, s)
-  val _ = saveLearned(file, learned)
-  learned
+// The record kept in `file`, and why it was not used, "" where it was or there was none: a missing
+// file is an empty record. A file that cannot be used is renamed aside to `<file>.bad`, so the record
+// written next does not overwrite it unread, and learning starts empty.
+openLearned(file: string) -> (Learned, string)
+  if !fs.exists(file) then return (Map(), "")
+  loadLearned(file).learned match
+    Ok(l) -> (l, "")
+    Err(why) ->
+      val _ = fs.rename(file, file + ".bad") // a file that stays is overwritten by the next save
+      (Map(), why)

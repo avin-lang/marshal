@@ -3,8 +3,8 @@ module tests
 // Learning v7 (learn/learn.avin): the owner + kind key and the exact-command key with the
 // repository's identity, one subcategory level started from its parent's high end, the window,
 // margin and default of the reservation, lower bounds from runs stopped early, the spread flag, the
-// durations deadlines read, the per-key summaries, and `memory.v7.json` rebuilt from a 0.5 event log
-// with the old file renamed aside.
+// durations deadlines read, the per-key summaries, and `memory.v7.json` opened, with no other file
+// ever read.
 import avin.fs
 import avin.process.Command
 import dev.avinlang.marshal.learn
@@ -257,59 +257,21 @@ lvFile() -> unit
     learn.decodeLearned("{\"version\":7,\"keys\":{\"k\":{\"peaks\":[1],\"cores\":[],\"durations\":[]}}}").learned.isErr
   )
 
-// A 0.5 event log: ending events as 0.5 writes them, with their coarse kinds, a submit, a retry's
-// attempt, an external job, a cancelled one, a killed one and an unreadable line.
-private lvLog05(dirA: string, dirB: string) -> Vector[string] = [
-  s"{\"ts\":1,\"event\":\"submitted\",\"id\":1,\"kind\":\"test\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"test\",\".\"],\"peak_rss\":0}",
-  s"{\"ts\":2,\"event\":\"finished\",\"id\":1,\"kind\":\"test\",\"owner\":\"sysl\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"test\",\".\"],\"outcome\":{\"how\":\"exit\",\"code\":0},\"killed\":false,\"exit\":0,\"run_ms\":600000,\"peak_rss\":4294967296,\"peak_cores\":3.5,\"deadline_ms\":2700000}",
-  s"{\"ts\":3,\"event\":\"finished\",\"id\":2,\"kind\":\"test\",\"owner\":\"sysl\",\"dir\":\"$dirB\",\"cmd\":[\"sysl\",\"test\",\".\"],\"outcome\":{\"how\":\"exit\",\"code\":1},\"killed\":false,\"exit\":1,\"run_ms\":300000,\"peak_rss\":6442450944,\"retrying\":true}",
-  s"{\"ts\":4,\"event\":\"finished\",\"id\":3,\"kind\":\"build\",\"owner\":\"sysl\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"build\"],\"outcome\":{\"how\":\"exit\",\"code\":0},\"killed\":false,\"exit\":0,\"run_ms\":120000,\"peak_rss\":2147483648,\"external\":true}",
-  s"{\"ts\":5,\"event\":\"cancelled\",\"id\":4,\"kind\":\"build\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"build\"],\"run_ms\":0,\"exit\":1}",
-  s"{\"ts\":6,\"event\":\"killed\",\"id\":5,\"kind\":\"build\",\"dir\":\"$dirA\",\"cmd\":[\"make\"],\"killed\":true,\"run_ms\":5000,\"peak_rss\":10737418240,\"exit\":143}",
-  "not an event",
-  s"{\"ts\":7,\"event\":\"timeout\",\"id\":6,\"kind\":\"test\",\"dir\":\"$dirA\",\"cmd\":[\"sysl\",\"test\",\".\"],\"killed\":true,\"run_ms\":2700100,\"deadline_ms\":2700000,\"peak_rss\":1073741824,\"exit\":143}"
-]
-
-@test("learning v7: the rebuild from a 0.5 event log learns under command keys only, never the old kinds")
-lvRebuild05() -> unit
-  // two worktrees of one repository share the place
-  val placeOf = (d: string) -> if d.startsWith("/w/sysl") then "/w/sysl/.git:" + d.drop(
-    d.indexOf("/compiler") + 1
-  ) else d
-  val l = learn.rebuilt(lvLog05("/w/sysl/compiler", "/w/sysl-fix-x/compiler"), placeOf, lvS)
-  val key = learn.commandKey(["sysl", "test", "."], "/w/sysl/.git:compiler")
-  assertEq(l.keys.toVector.sorted, [learn.commandKey(["make"], "/w/sysl/.git:compiler"), key].sorted)
-  assertEq(l(key), learn.KeyRecord([4 * lvG, 6 * lvG], [350], [600000], 2, 2700000))
-  // the killed run's 10G is above the 8G default, so it is a lower bound
-  assertEq(l(learn.commandKey(["make"], "/w/sysl/.git:compiler")), learn.KeyRecord([10 * lvG], [], [], 0, 0))
-  assertEq(l.get("sysl/test"), None)
-  assertEq(l.get("sysl/build"), None)
-  // an event written with a learn key is learned under it and its parent
-  val v7 = "{\"ts\":8,\"event\":\"finished\",\"id\":7,\"kind\":\"gate/full\",\"owner\":\"sysl\",\"learn_key\":\"sysl/gate/full\",\"dir\":\"/w\",\"cmd\":[\"x\"],\"outcome\":{\"how\":\"exit\",\"code\":0},\"exit\":0,\"run_ms\":60000,\"peak_rss\":1073741824}"
-  val m = learn.rebuilt([v7], placeOf, lvS)
-  assertEq(m.keys.toVector.sorted, ["sysl/gate", "sysl/gate/full"])
-  assertEq(m("sysl/gate").runs, long(1))
-
-@test("learning v7: opening renames a version 6 file aside, rebuilds from the event log and saves version 7")
+@test("learning v7: opening uses a version 7 file, starts empty without one, and sets an unusable one aside")
 lvOpen() -> unit
   val home = fs.createTempDir("marshal-learn-open-").ok.get
-  val file = home + "/memory.json"
-  val events = home + "/events.jsonl"
+  val file = home + "/" + learn.LearnedFileName
+  assertEq(learn.LearnedFileName, "memory.v7.json")
+  // no file: an empty record, and nothing to say
+  assertEq(learn.openLearned(file), (lvEmpty, ""))
+  // a version 7 file is used as it is
+  val l = learn.recorded(lvEmpty, "sysl/gate", learn.Ending(learn.Exited, 0, 60000, lvG), lvS)
+  learn.saveLearned(file, l).ok.get
+  assertEq(learn.openLearned(file), (l, ""))
+  // a file of another version is not read: it is set aside and learning starts empty
   val v6 = "{\"version\":6,\"peaks\":{\"test\\nsysl test .\":[1]},\"cores\":{},\"durations\":{}}\n"
   fs.writeText(file, v6).ok.get
-  fs.writeText(events, lvLog05("/a", "/a").mkString("\n") + "\n").ok.get
-  val l = learn.openLearned(file, events, d -> d, lvS)
-  assertEq(fs.readText(file + ".v6").ok.get, v6)
-  assertEq(learn.loadLearned(file).learned, Ok(l))
-  assertEq(l(learn.commandKey(["sysl", "test", "."], "/a")).runs, long(2))
-  // a version 7 file is used as it is, the event log not read
-  fs.writeText(events, "").ok.get
-  assertEq(learn.openLearned(file, events, d -> d, lvS), l)
-  // one that names no version is set aside as `.old`; no event log at all rebuilds to nothing
-  fs.writeText(file, "garbage").ok.get
-  fs.remove(events).ok.get
-  assertEq(learn.openLearned(file, events, d -> d, lvS), lvEmpty)
-  assertEq(fs.readText(file + ".old").ok.get, "garbage")
-  assertEq(learn.loadLearned(file).learned, Ok(lvEmpty))
-  assertEq(learn.LearnedFileName, "memory.v7.json")
+  assertEq(learn.openLearned(file), (lvEmpty, "version 6, not 7"))
+  assertEq(fs.readText(file + ".bad").ok.get, v6)
+  assert(!fs.exists(file))
   val _ = fs.removeDirAll(home)
