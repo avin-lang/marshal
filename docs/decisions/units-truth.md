@@ -49,6 +49,17 @@ Branch `units-truth`.
    more above and at least twice, the threshold the declared-units hint already uses. A running job
    is judged by its cores now, an ended one by the level it held. No column moves or widens.
 
+7. **A recorded run that is over-read teaches no units.** A record is over-read when its
+   `peak_cores` is above the machine's processors, or its `cpu_ms` is more than all of them busy for
+   its whole `run_ms`. Its `held_cores` is left out of every key's cores when they are learned from
+   the event log; its memory peak and duration still count. A key left under `learn_min_runs` is
+   passed over as any untrusted key is, down to the class default. `memory.json` kept the levels
+   without the fields that show the over-read, so it becomes version 6 and a file before that has
+   all its cores learned again from the event log at the daemon's next start. A record written
+   since cannot be over-read: decision 4 holds every interval, and so the peak and `cpu_ms`, to the
+   machine. The test is of the machine the daemon runs on; under a test's stand-in for `ps` nothing
+   is left out.
+
 ## Why
 
 Weights exist so that the sum admitted is about what the machine will be asked for. A level no run
@@ -79,9 +90,9 @@ still add up; the percentile stays for steady runs, where it sits a little above
 - A shell script's signature leaves its arguments out, so `sh scripts/test.sh cores` (2 minutes, one
   core) and the whole suite (20 minutes, a fifth of a core) learn units, memory and durations as one
   command. Not changed here.
-- Runs recorded before this change keep their inflated `held_cores` in the event log and
-  `memory.json`; a command's units settle as 10 new runs replace them. Removing `memory.json` does
-  not help, since it is rebuilt from the same events.
+- An over-read record below the machine's cores (a double count that stayed under 18) is not
+  told apart and still teaches; it leaves as 10 new runs replace it. Commands whose runs `marshal
+  clean` has trimmed from the event log start again from their class default.
 - The suite's test daemons detach from the job (reparented to process 1 in sessions of their own),
   so what they and their jobs use is counted only where a sample caught them first. Not measured
   here how much that is.

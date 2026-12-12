@@ -776,6 +776,93 @@ heldRecovered()
   assertEq(r.cores(marshal.memoryKey("k", false, "make")), [long(100), long(150), long(0)])
   assertEq(r.cores(marshal.memoryDirKey("k", false, "make", "/w")), [long(100), long(150), long(0)])
 
+@test("a record is over-read when it says more cores, or more processor time, than the machine has")
+overReadRecord()
+  // peak above 18 processors
+  assert(marshal.overRead(2541, 502190, 1434695, 18))
+  assert(!marshal.overRead(1800, 502190, 1434695, 18))
+  assert(marshal.overRead(1801, 0, 0, 18))
+  // more processor time than 18 processors give in the run: a mean above the machine
+  assert(marshal.overRead(1500, 18001, 1000, 18))
+  assert(!marshal.overRead(1500, 18000, 1000, 18))
+  // a run with no length recorded is judged by its peak alone
+  assert(!marshal.overRead(1500, 99999, 0, 18))
+  // never measured, and a machine whose processors are not known
+  assert(!marshal.overRead(-1, 0, 1000, 18))
+  assert(!marshal.overRead(999999, 999999, 1, 0))
+
+@test("an over-read run teaches no units; a sane one beside it does, and its memory and duration stay")
+overReadNotLearned()
+  val ev = (id: long, cmd: string, extra: string) ->
+    s"{\"ts\":1,\"event\":\"finished\",\"id\":$id,\"kind\":\"k\",\"landing\":false,\"dir\":\"/w\",\"cmd\":[\"$cmd\"],\"exit\":0,\"peak_rss\":1048576$extra}"
+  val lines = [
+    // peak above the machine: its held level, 16, is not trusted
+    ev(1, "make", ",\"run_ms\":60000,\"peak_cores\":25.41,\"held_cores\":16,\"cpu_ms\":60000"),
+    ev(2, "make", ",\"run_ms\":60000,\"peak_cores\":7.5,\"held_cores\":1,\"cpu_ms\":90000"),
+    // a peak within the machine but more processor time than it has: 21 cores on average
+    ev(3, "make", ",\"run_ms\":60000,\"peak_cores\":17,\"held_cores\":15.83,\"cpu_ms\":1260000"),
+    // at the machine's edge: 18 cores throughout is a run this machine can do
+    ev(4, "make", ",\"run_ms\":60000,\"peak_cores\":18,\"held_cores\":18,\"cpu_ms\":1080000"),
+    // recorded before held levels: an over-read peak teaches nothing either
+    ev(5, "make", ",\"run_ms\":60000,\"peak_cores\":48.56"),
+    // a command all of whose runs are over-read
+    ev(6, "gate", ",\"run_ms\":60000,\"peak_cores\":1604.3,\"held_cores\":7.73,\"cpu_ms\":70000"),
+    ev(7, "gate", ",\"run_ms\":60000,\"peak_cores\":20,\"held_cores\":10.36,\"cpu_ms\":70000"),
+    ev(8, "gate", ",\"run_ms\":60000,\"peak_cores\":19,\"held_cores\":9,\"cpu_ms\":70000")
+  ]
+  val make = marshal.memoryKey("k", false, "make")
+  val gate = marshal.memoryKey("k", false, "gate")
+  val r = marshal.recover(lines, 10, _ -> "/p", 18)
+  assertEq(r.cores(make), [long(100), long(1800)])
+  assertEq(r.cores(marshal.memoryDirKey("k", false, "make", "/w")), [long(100), long(1800)])
+  assert(!r.cores.contains(gate))
+  assert(!r.cores.contains(marshal.memoryDirKey("k", false, "gate", "/w")))
+  // memory and durations are measured apart, and every run teaches them
+  assertEq(r.peaks(make).length, 5)
+  assertEq(r.peaks(gate).length, 3)
+  assertEq(r.durations(make).length, 5)
+  assertEq(r.durations(gate), [long(60000), long(60000), long(60000)])
+  // the command with only over-read runs has no key of its own to trust: the search goes on to the
+  // next key, and past the last to none, as for any key with too few runs
+  val own = r.cores.get(gate).getOrElse([])
+  assertEq(marshal.unitsHistory([(own, "cmd")], 3), UnitsHistory([], ""))
+  assertEq(
+    marshal.unitsHistory([(own, "cmd"), ([long(200), long(200), long(200)], "kind+project")], 3),
+    UnitsHistory([long(200), long(200), long(200)], "kind+project")
+  )
+  // two sane runs are under three: that key is passed over too
+  assertEq(marshal.unitsHistory([(r.cores(make), "cmd")], 3), UnitsHistory([], ""))
+  assertEq(
+    marshal.unitsHistory([(r.cores(marshal.memoryDirKey("k", false, "make", "/w")), "cmd+dir")], 2).from,
+    "cmd+dir"
+  )
+  // processors not known: every record teaches, as before
+  val all = marshal.recover(lines, 10, _ -> "/p")
+  assertEq(all.cores(make), [long(1600), long(100), long(1583), long(1800), long(4856)])
+  assertEq(all.cores(gate).length, 3)
+  // on a bigger machine the same records are within it
+  assertEq(marshal.recover(lines, 10, _ -> "/p", 64).cores(make).length, 5)
+
+@test("a memory.json before version 6 has all its cores learned again from the event log; its peaks and durations stay")
+memoryCoresRelearned()
+  val text = "{\"version\":5,\"peaks\":{\"k\\nmake\":[1048576]},\"cores\":{\"k\\nmake\":[16, 15.83]},\"durations\":{\"k\\nmake\":[60000]}}"
+  val read = marshal.decodeMemory(text).ok.get
+  assert(read.staleCores)
+  assertEq(read.cores("k\nmake"), [long(1600), long(1583)])
+  val back = marshal.withRecovered(read, Map(), [("k\nmake", [long(100)])].toMap, Map())
+  assertEq(back.cores, [("k\nmake", [long(100)])].toMap)
+  assertEq(back.peaks("k\nmake"), [long(1048576)])
+  assertEq(back.durations("k\nmake"), [long(60000)])
+  assert(!back.staleCores)
+  // a command the event log no longer has runs of keeps no cores
+  assertEq(marshal.withRecovered(read, Map(), Map(), Map()).cores.size, 0)
+  // what is written is version 6, and a version 6 file's cores are kept as they are
+  val written = marshal.encodeMemory(back)
+  assert(written.contains("\"version\":6"), written)
+  val current = marshal.decodeMemory(written).ok.get
+  assert(!current.staleCores)
+  assertEq(marshal.withRecovered(current, Map(), [("k\nmake", [long(900)])].toMap, Map()).cores, back.cores)
+
 @test("a restart hands over the levels a job held and the groups its tree was in; older state has none")
 heldSaved()
   val spec = marshal.JobSpec("build", 5, 0, false, "/w", None, ["make"], [], unitsGiven = false)

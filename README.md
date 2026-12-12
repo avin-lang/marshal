@@ -966,6 +966,13 @@ the job's own process ends, the time its reaping reports (its own and every desc
 is counted where it is more than the samples found. What is not counted is the time, after the last
 sample, of a process whose parent ended before it (process 1 reaps it).
 
+A recorded run that is **over-read** teaches no units: one whose `peak_cores` is above the
+machine's processors, or whose `cpu_ms` is more than all of them busy for its whole `run_ms`. Runs
+recorded before marshal held each interval to the machine could count a process twice; such a run
+is left out of every key's cores when they are learned from the event log (its memory peak and its
+duration still count), and a key left with fewer than `learn_min_runs` is passed over as any
+untrusted key is. A run measured since cannot be over-read.
+
 A job that gives no `--units` weighs what the first trusted key's runs teach: the **80th
 percentile** of what the **last 10** clean runs held, rounded up to a quarter, at least 0.25 and at
 most the budget (a run recorded before `held_cores` was teaches its peak), so one run busier than the
@@ -1057,7 +1064,7 @@ that long; the daemon looks at the log once a second, so the stop comes up to a 
 ### memory.json
 
 After every job that ends, the daemon writes what it has learned to `memory.json` in marshal's home:
-`{"version": 5, "peaks": {...}, "cores": {...}, "durations": {...}}`, each key a kind (`+landing`
+`{"version": 6, "peaks": {...}, "cores": {...}, "durations": {...}}`, each key a kind (`+landing`
 for the landing lane), a line feed and a command's signature, with a line feed and a directory
 after it for runs in that directory; or a kind, a line feed, `~` and a command made alike, a line
 feed and a project; or a kind, a line feed, `@`, a line feed and a project. Each holds that key's
@@ -1072,7 +1079,9 @@ version 1, 2 or 3 drops those keys (a shell, an interpreter or a script running 
 keeps every other, and the scripts' runs still in the event log are learned again under their
 paths; what the event log no longer has of them is gone. A file before version 5 has no project
 keys, which are learned from the event log (each ending event records its `project`; an older one
-is given the project of its `dir`). Any older file is written again as version 5 at once. It is written to a temporary file and renamed into place, so a reader sees
+is given the project of its `dir`). A file before version 6 may hold cores of runs
+that were over-read (below), and does not say which: all its cores are learned again from the event
+log, leaving those runs out; a command the log no longer has runs of starts from its default. Any older file is written again as version 6 at once. It is written to a temporary file and renamed into place, so a reader sees
 the whole of one write, never part. A starting daemon reads it, so what was learned survives
 `stop`, `restart`, an upgrade, a reboot and `marshal clean` trimming the event log. When the file
 is missing, does not read, or is of another version, the daemon says so on stderr (a missing one
