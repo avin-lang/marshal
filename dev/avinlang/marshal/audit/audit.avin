@@ -1,0 +1,385 @@
+module dev.avinlang.marshal.audit
+
+// `marshal audit`: how well the live daemon schedules, judged from its event log
+// (`events.v7.jsonl`) alone. The log is read once, a line at a time, and the queue as the daemon
+// had it is rebuilt from each job's events: a job's `state` field says whether it was queued,
+// waiting for another job, held, running or stopping when the event was written.
+//
+// Whether a waiting job "would have fitted" is decided from what the log holds: the budget given
+// to `audit` and the reservations of the jobs running at that moment. That is an upper bound on
+// what fitted (measured memory above a reservation, the live reading and polite mode are not in
+// the log), so a start the audit calls a problem may be one the live check refused. The report
+// says what is not logged.
+import avin.collections.mutable.{Map as MutableMap}
+import avin.fs
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.ledger
+
+private val Levels: Vector[string] = ["critical", "urgent", "normal", "low"]
+
+private val Mi: long = 1024 * 1024
+
+private rank(level: string) -> int = level match
+  "critical" -> 3
+  "urgent" -> 2
+  "normal" -> 1
+  _ -> 0
+
+private str(ev: Json, key: string) -> string = ev.get(key).flatMap(v -> v.asString).getOrElse("")
+
+private num(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong).getOrElse(0)
+
+private flag(ev: Json, key: string) -> bool = ev.get(key).flatMap(v -> v.asBool).getOrElse(false)
+
+// A start while a job of a higher level was queued: whether that job `fit` by reservations
+// (`fitted`, `not fitted`, or `unknown` where no budget was given).
+data Inversion(starter: long, waiting: long, fit: string)
+
+// A start that passed a job of its own level which came first: `reason` is `borrowing`,
+// `dependency` or `held` where the earlier job could not be started, else `unexplained`.
+data Jump(starter: long, earlier: long, reason: string)
+
+// How long a job waited from submit to its first start.
+data Wait(id: long, level: string, ms: long, why: string)
+
+// A job marshal stopped itself: `preempted`, `evicted` or `oom`.
+data Disruption(id: long, how: string, ts: long)
+
+// A job as the log has it so far.
+class Track(val id: long)
+  var level = ""
+  var state = ""
+  var resv: long = 0
+  var borrower = false
+  var exclusive = false
+  var external = false
+  var submittedAt: long = 0
+  var started = false
+  var lastWhy = ""
+  var preempts = 0
+
+// What the log said, gathered a line at a time with `add`.
+// - `budget`: the memory budget the daemon admitted against, 0 where unknown (fit is then `unknown`).
+// - `since`: events before this wall clock instant (ms) change the rebuilt queue but are not counted.
+class Audit(val budget: long, val since: long)
+  val live = MutableMap[long, Track]()
+  var unreadable = 0
+  var events = 0
+  var first: long = 0
+  var last: long = 0
+  val inversions = Buffer[Inversion]()
+  val jumps = Buffer[Jump]()
+  val waits = Buffer[Wait]()
+  val ratiosLearned = Buffer[long]()
+  val ratiosUnlearned = Buffer[long]()
+  var reservedMiBs: long = 0
+  var usedMiBs: long = 0
+  val disruptions = Buffer[Disruption]()
+  val ends = Buffer[string]()
+
+  add(line: string)
+    if line.trim.isEmpty then return
+    val ev = json.parse(line) match
+      Ok(e) -> e
+      Err(_) ->
+        unreadable += 1
+        return
+    val name = str(ev, "event")
+    val id = num(ev, "id")
+    if name.isEmpty || id == 0
+      unreadable += 1
+      return
+    val ts = num(ev, "ts")
+    val counted = ts >= since
+    if counted
+      events += 1
+      if first == 0 || ts < first then first = ts
+      if ts > last then last = ts
+    val state = str(ev, "state")
+    val j = live.get(id) match
+      Some(x) -> x
+      None ->
+        val x = Track(id)
+        live(id) = x
+        x
+    j.level = str(ev, "level")
+    j.resv = num(ev, "resv")
+    j.borrower = flag(ev, "borrower")
+    j.exclusive = flag(ev, "exclusive")
+    j.external = flag(ev, "external")
+    j.submittedAt = num(ev, "submittedAt")
+    if str(ev, "why").nonEmpty then j.lastWhy = str(ev, "why")
+    if name == "started" && state == "running"
+      if !j.external then started(j, ts, counted)
+      j.started = true
+    if state == "ended"
+      ended(j, ev, ts, counted)
+      live.remove(id)
+      return
+    if name == "preempted" || name == "evicted"
+      j.preempts += if name == "preempted" then 1 else 0
+      if counted then disruptions += Disruption(id, name, ts)
+    j.state = state
+
+  // Memory the jobs running now (but `j`) hold, by reservation, and how many they are.
+  private running(j: Track) -> (long, int)
+    var sum: long = 0
+    var n = 0
+    for o in live.values
+      if o.id != j.id && (o.state == "running" || o.state == "stopping")
+        sum += o.resv
+        n += 1
+    (sum, n)
+
+  // `fitted`, `not fitted` or `unknown`: whether queued job `q` fit beside what ran.
+  private fit(q: Track, held: long, n: int) -> string
+    if budget <= 0 then return "unknown"
+    val fits = if q.exclusive then n == 0 else held + q.resv <= budget
+    if fits then "fitted" else "not fitted"
+
+  // Job `j` starts: what it passed, and how long it waited.
+  private started(j: Track, ts: long, counted: bool)
+    val (held, n) = running(j)
+    for q in live.values.toVector.sortBy(x -> x.id)
+      if q.id == j.id || q.external then continue
+      val ahead = rank(q.level) > rank(j.level)
+      val earlier = q.level == j.level && q.id < j.id
+      if q.state == "queued" && ahead
+        if counted then inversions += Inversion(j.id, q.id, fit(q, held, n))
+      elif q.state == "queued" && earlier
+        val f = fit(q, held, n)
+        val reason = if j.borrower && f != "fitted" then "borrowing" else "unexplained"
+        if counted then jumps += Jump(j.id, q.id, reason)
+      elif earlier && q.state == "waiting"
+        if counted then jumps += Jump(j.id, q.id, "dependency")
+      elif earlier && q.state == "held"
+        if counted then jumps += Jump(j.id, q.id, "held")
+    if counted && !j.started
+      val from = if j.submittedAt > 0 then j.submittedAt else ts
+      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, j.lastWhy)
+
+  // Job `j` ends: how, its reservation against its peak, and a disruption it was.
+  private ended(j: Track, ev: Json, ts: long, counted: bool)
+    if !counted || j.external then return
+    val outcome = str(ev, "outcome")
+    ends += ledger.howWord(outcome, num(ev, "code"))
+    if outcome == "oom" || outcome == "evicted" then disruptions += Disruption(j.id, outcome, ts)
+    val peak = num(ev, "peak")
+    val runMs = num(ev, "run_ms")
+    if num(ev, "startedAt") <= 0 || peak <= 0 || j.resv <= 0 then return
+    val ratio = j.resv * 100 / peak
+    if str(ev, "resvFrom") == "learned" then ratiosLearned += ratio else ratiosUnlearned += ratio
+    reservedMiBs += j.resv / Mi * runMs / 1000
+    usedMiBs += peak / Mi * runMs / 1000
+
+  // Problems of order: a higher level that fitted, and a jump with no reason.
+  orderProblems() -> int =
+    inversions.filter(i -> i.fit == "fitted").length + jumps.filter(x -> x.reason == "unexplained").length
+
+  // Jobs preempted more than once (I7).
+  twicePreempted() -> Vector[long]
+    val counts = MutableMap[long, int]()
+    for d in disruptions
+      if d.how == "preempted"
+        counts(d.id) = counts.get(d.id).getOrElse(0) + 1
+    counts.toVector.filter(p -> p.1 > 1).map(p -> p.0).sorted
+
+  waitsOf(level: string) -> Vector[long] = waits.filter(w -> w.level == level).map(w -> w.ms).toVector
+
+  allRatios() -> Vector[long] = (ratiosLearned ++ ratiosUnlearned).toVector
+
+// The audit of the event log `file` (an absent log audits as empty).
+readAudit(file: string, budget: long, since: long) -> Audit
+  val a = Audit(budget, since)
+  for f in fs.open(file).ok.toList
+    loop
+      f.readLine() match
+        Ok(Some(line)) -> a.add(line)
+        _ -> break
+    val _ = f.close()
+  a
+
+// Hundredths as `1.25`.
+hundredths(h: long) -> string = s"${h / 100}." + (if h % 100 < 10 then s"0${h % 100}" else s"${h % 100}")
+
+private count(xs: Vector[Inversion], fit: string) -> int = xs.filter(i -> i.fit == fit).length
+
+private countJumps(xs: Vector[Jump], reason: string) -> int = xs.filter(x -> x.reason == reason).length
+
+private pct(xs: Vector[long], p: int) -> long = ledger.percentile(xs, p)
+
+private maxOf(xs: Vector[long]) -> long = xs.sorted.last
+
+private dur(ms: long) -> string = if ms < 1000 then s"${ms}ms" else ledger.shortDuration(ms)
+
+private p90Text(a: Audit, level: string) -> string =
+  val w = a.waitsOf(level)
+  if w.isEmpty then s"$level -" else s"$level ${dur(pct(w, 90))}"
+
+private ratioP50(a: Audit) -> string =
+  val r = a.allRatios()
+  if r.isEmpty then "-" else hundredths(pct(r, 50))
+
+// What the log lacks, which the audit would use.
+val NotLogged: Vector[string] = [
+  "why a job waited (the WHY text is cleared when it starts)",
+  "the budget in force at a start (polite mode), the measured memory of the running jobs and the live reading, so fit is judged by reservations only",
+  "memory-pressure transitions (warn, critical), so their periods and lengths are unknown",
+  "the daemon's own start and stop, so the default window is the whole log",
+  "memory over time (only the peak), so used-memory-seconds are peak times run time"
+]
+
+private shown(ids: Vector[long]) -> string = ids.map(i -> i.toString()).mkString(", ")
+
+// The report as text, ending with the verdict line.
+text(a: Audit) -> string
+  val out = Buffer[string]()
+  val span = if a.last > a.first then a.last - a.first else 0
+  out += s"marshal audit: ${a.events} events over ${dur(span)}" + (
+    if a.unreadable > 0 then s", ${a.unreadable} lines skipped" else ""
+  )
+  out += ""
+  out += "order"
+  out += s"  higher level queued at a start: ${a.inversions.length} (fitted ${count(a.inversions.toVector, "fitted")}, not fitted ${count(a.inversions.toVector, "not fitted")}, unknown ${count(a.inversions.toVector, "unknown")})"
+  val js = a.jumps.toVector
+  out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, unexplained ${countJumps(js, "unexplained")})"
+  for i in a.inversions.filter(i -> i.fit == "fitted")
+    out += s"  PROBLEM job ${i.starter} started while higher job ${i.waiting} waited and fitted"
+  for x in a.jumps.filter(x -> x.reason == "unexplained")
+    out += s"  PROBLEM job ${x.starter} started ahead of earlier job ${x.earlier} of its level, unexplained"
+  out += ""
+  out += "waiting (submit to first start)"
+  for level in Levels
+    val w = a.waitsOf(level)
+    if w.nonEmpty
+      out += s"  $level: ${w.length} p50 ${dur(pct(w, 50))} p90 ${dur(pct(w, 90))} max ${dur(maxOf(w))}"
+  if a.waits.isEmpty then out += "  no job started"
+  for w in a.waits.sortBy(x -> 0 - x.ms).take(3)
+    out += s"  longest: job ${w.id} (${w.level}) ${dur(w.ms)}, why: " + (if w.why.isEmpty then "not logged" else w.why)
+  out += ""
+  out += "sizing (reservation / peak, ended jobs that ran)"
+  for (label, rs) in [("learned", a.ratiosLearned.toVector), ("unlearned", a.ratiosUnlearned.toVector)]
+    if rs.nonEmpty
+      out += s"  $label: ${rs.length} p50 ${hundredths(pct(rs, 50))} p90 ${hundredths(pct(rs, 90))} max ${hundredths(maxOf(rs))}"
+  if a.allRatios().isEmpty then out += "  no ended job had a measured peak"
+  else out += s"  reserved ${hundredths(a.reservedMiBs * 100 / 1024 / 3600)} GiB-hours, peak times run time ${hundredths(a.usedMiBs * 100 / 1024 / 3600)} GiB-hours"
+  out += ""
+  out += "disruption"
+  val preempted = a.disruptions.filter(d -> d.how == "preempted").length
+  val evicted = a.disruptions.filter(d -> d.how == "evicted").length
+  val oom = a.disruptions.filter(d -> d.how == "oom").length
+  out += s"  preempted $preempted, evicted $evicted, oom $oom; pressure periods unknown (not logged)"
+  val twice = a.twicePreempted()
+  if twice.nonEmpty then out += s"  PROBLEM preempted more than once (I7): job ${shown(twice)}"
+  for d in a.disruptions.take(10)
+    out += s"  job ${d.id} ${d.how}"
+  out += ""
+  out += "throughput"
+  val hours = (if span < 60000 then 60000 else span)
+  val perHour = a.ends.length.toLong * 360000000 / hours
+  out += s"  ${a.ends.length} ended, ${hundredths(perHour)} per hour"
+  val words = ["ok", "failed", "timeout", "killed", "cancelled", "signal", "quiet", "evicted", "oom", "lost"]
+  val tally = words.map(w -> (w, a.ends.filter(e -> e == w).length)).filter(p -> p.1 > 0)
+  if tally.nonEmpty then out += "  " + tally.map(p -> s"${p.0} ${p.1}").mkString(", ")
+  out += ""
+  out += "not logged"
+  for m in NotLogged do out += s"  $m"
+  out += ""
+  out += verdict(a)
+  out.mkString("\n")
+
+// The one line of verdicts.
+verdict(a: Audit) -> string
+  val problems = a.orderProblems()
+  val order = if problems == 0 then "order ok" else s"order $problems problems"
+  val disruptions = a.disruptions.length
+  val twice = a.twicePreempted().length
+  s"$order; wait p90 ${Levels.map(l -> p90Text(a, l)).mkString(" ")}; sizing ratio p50 ${ratioP50(a)}; disruptions $disruptions" + (
+    if twice > 0 then s" ($twice preempted twice)" else ""
+  )
+
+private optNum(v: Option[long]) -> Json = v.map(n -> Json.num(n)).getOrElse(Json.Null)
+
+private spread(xs: Vector[long]) -> Json =
+  if xs.isEmpty then Json.obj(("count", Json.num(0)))
+  else Json.obj(
+    ("count", Json.num(xs.length)),
+    ("p50", Json.num(pct(xs, 50))),
+    ("p90", Json.num(pct(xs, 90))),
+    ("max", Json.num(maxOf(xs)))
+  )
+
+// The report as one JSON object; waits in milliseconds, ratios in hundredths.
+toJson(a: Audit) -> Json = Json.obj(
+  ("events", Json.num(a.events)),
+  ("unreadable", Json.num(a.unreadable)),
+  (
+    "order",
+    Json.obj(
+      ("problems", Json.num(a.orderProblems())),
+      (
+        "inversions",
+        Json.Arr(
+          a.inversions.toVector.map(
+            i -> Json.obj(("starter", Json.num(i.starter)), ("waiting", Json.num(i.waiting)), ("fit", Json.str(i.fit)))
+          )
+        )
+      ),
+      (
+        "jumps",
+        Json.Arr(
+          a.jumps.toVector.map(
+            x -> Json.obj(
+              ("starter", Json.num(x.starter)),
+              ("earlier", Json.num(x.earlier)),
+              ("reason", Json.str(x.reason))
+            )
+          )
+        )
+      )
+    )
+  ),
+  (
+    "wait_ms",
+    Json.obj(
+      Levels.map(l -> (l, spread(a.waitsOf(l))))*
+    )
+  ),
+  (
+    "longest_waits",
+    Json.Arr(
+      a.waits.sortBy(x -> 0 - x.ms).take(3).toVector.map(
+        w -> Json.obj(
+          ("id", Json.num(w.id)),
+          ("level", Json.str(w.level)),
+          ("ms", Json.num(w.ms)),
+          ("why", Json.str(w.why))
+        )
+      )
+    )
+  ),
+  (
+    "sizing",
+    Json.obj(
+      ("learned", spread(a.ratiosLearned.toVector)),
+      ("unlearned", spread(a.ratiosUnlearned.toVector)),
+      ("reserved_mib_seconds", Json.num(a.reservedMiBs)),
+      ("peak_mib_seconds", Json.num(a.usedMiBs))
+    )
+  ),
+  (
+    "disruption",
+    Json.obj(
+      ("preempted", Json.num(a.disruptions.filter(d -> d.how == "preempted").length)),
+      ("evicted", Json.num(a.disruptions.filter(d -> d.how == "evicted").length)),
+      ("oom", Json.num(a.disruptions.filter(d -> d.how == "oom").length)),
+      ("preempted_twice", Json.Arr(a.twicePreempted().map(i -> Json.num(i))))
+    )
+  ),
+  ("ended", Json.num(a.ends.length)),
+  ("outcomes", Json.obj(a.ends.toVector.distinct.sorted.map(w -> (w, Json.num(a.ends.filter(e -> e == w).length)))*)),
+  ("not_logged", Json.Arr(NotLogged.map(m -> Json.str(m)))),
+  ("verdict", Json.str(verdict(a)))
+)
