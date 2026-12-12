@@ -1484,7 +1484,7 @@ against its own budget. `marshal status` shows what take-slot holds.
 
 The protocol between the command line and the daemon, and the step protocol, are in
 [docs/protocol.md](docs/protocol.md); the `.job` file in [docs/jobs.md](docs/jobs.md); the choices
-behind the design in [docs/decisions.md](docs/decisions.md).
+behind the design in [docs/decisions/](docs/decisions/README.md).
 
 ## Building and testing
 
