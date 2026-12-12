@@ -1,0 +1,207 @@
+module tests
+
+// End to end, `marshal restart` and the jobs it protects: it is refused while a landing or an
+// exclusive job runs, naming each, and the daemon and the job go on; development and quick jobs
+// and queued landing jobs do not refuse it; `--force` restarts anyway and the landing job runs on
+// to its own exit; `--wait` restarts once none runs, keeping queued landing and exclusive jobs
+// from starting meanwhile while development jobs go on; a wait ends with the daemon's stop, with a
+// forced restart, and with a program that is gone by then. The helpers are e2e.avin's,
+// landing_e2e.avin's and quiet_e2e.avin's.
+import avin.fs
+import avin.threads
+import avin.threads.spawn
+import avin.time.millis
+import dev.avinlang.marshal
+import dev.avinlang.marshal.Why
+
+@test(
+  "restart is refused while a landing job runs, naming it, and the daemon and the job go on; once it has ended, restart restarts"
+)
+restartGuardLanding()
+  val home = newHome()
+  val land = submitted(home, "--landing", "--", "sh", "-c", "sleep 3; exit 7")
+  assert(within(5000, () -> started(home, land)))
+  val before = daemonPid(home)
+  val r = m(home, "restart")
+  assertEq(r.code, 2)
+  assert(r.out.contains(s"marshal: job $land (landing) is running, and a restart can lose a running job"), r.out)
+  assert(r.out.contains("`marshal restart --wait` restarts once it has ended; `--force` restarts now"), r.out)
+  assert(!daemonLog(home).contains("restarting as"), daemonLog(home))
+  assert(!fs.exists(home + "/state.json"))
+  assertEq(daemonPid(home), before)
+  // an older client, which sends no `force` or `wait`, is refused the same
+  val reply = rawRequest(home, "{\"op\":\"restart\"}").get
+  assert(reply.contains(s"job $land (landing) is running"), reply)
+  assertEq(m(home, "wait", land.toString()).code, 7)
+  assertEq(eventsOf(home, land), ["submitted", "started", "finished"])
+  assert(restarted(home).out.contains(s"daemon $before restarted"))
+  cleanUp(home)
+
+@test("restart is refused while an exclusive job runs, naming it, and goes through once it is killed")
+restartGuardExclusiveAndTwo()
+  val home = newHome()
+  val x = submitted(home, "--exclusive", "--", "sleep", "30")
+  assert(within(5000, () -> started(home, x)))
+  val r = m(home, "restart")
+  assertEq(r.code, 2)
+  assert(r.out.contains(s"marshal: job $x (exclusive) is running, and a restart"), r.out)
+  assert(!daemonLog(home).contains("restarting as"), daemonLog(home))
+  // once it is killed nothing protected runs, and the restart goes through
+  assertEq(m(home, "kill", x.toString()).code, 0)
+  assert(within(8000, () -> eventsOf(home, x).contains("killed")))
+  restarted(home)
+  cleanUp(home)
+
+@test("development and quick jobs running, and a landing and an exclusive job still queued, do not refuse a restart")
+restartGuardUnprotected()
+  val home = newHome("{\"memory\": \"1G\"}")
+  val dev = submitted(home, "--mem", "600M", "--", "sleep", "30")
+  val quick = submitted(home, "--quick", "--", "sleep", "30")
+  assert(within(5000, () -> started(home, dev) && started(home, quick)))
+  val land = submitted(home, "--landing", "--mem", "600M", "--", "true")
+  val x = submitted(home, "--exclusive", "--", "true")
+  assertEq(whyOf(home, land), Some(Why.Draining))
+  restarted(home)
+  assertEq(whyOf(home, land), Some(Why.Draining))
+  assert(!started(home, land) && !started(home, x))
+  cleanUp(home)
+
+@test(
+  "restart --force restarts while a landing job runs: the job runs on in the same process group and ends with its own exit, on its own deadline clock"
+)
+restartGuardForce()
+  val home = newHome()
+  val land = submitted(home, "--landing", "--", "sh", "-c", "sleep 3; exit 7")
+  assert(within(5000, () -> started(home, land)))
+  val pgid = pgidOf(home, land)
+  val before = daemonPid(home)
+  val startedAt = tsOf(home, land, "started")
+  val r = m(home, "restart", "--force")
+  assertEq(r.code, 0)
+  assert(r.out.contains(s"daemon $before restarted"), r.out)
+  assert(daemonLog(home).contains("taking over 1 running and 0 queued jobs"), daemonLog(home))
+  assertEq(daemonPid(home), before)
+  assert(groupAlive(pgid), "the landing job did not outlive the restart")
+  assertEq(statusOf(home)("landing").asLong, Some(land))
+  val w = m(home, "wait", land.toString())
+  assertEq(w.code, 7)
+  assert(w.out.contains(s"job $land exited 7"), w.out)
+  assertEq(eventsOf(home, land), ["submitted", "started", "finished"])
+  val ran = tsOf(home, land, "finished") - startedAt
+  assert(2500 <= ran, s"the landing job ran ${ran}ms of its 3s")
+  cleanUp(home)
+
+@test("restart --wait with no landing or exclusive job running restarts at once")
+restartGuardWaitIdle()
+  val home = newHome()
+  val dev = submitted(home, "--", "sleep", "30")
+  assert(within(5000, () -> started(home, dev)))
+  val before = daemonPid(home)
+  val r = m(home, "restart", "--wait")
+  assertEq(r.code, 0)
+  assert(!r.out.contains("waiting for"), r.out)
+  assert(r.out.contains(s"daemon $before restarted"), r.out)
+  assert(!daemonLog(home).contains("a restart waits"), daemonLog(home))
+  cleanUp(home)
+
+@test(
+  "restart --wait restarts once the running landing job has ended: a landing job queued meanwhile waits for the restart, a development job does not, and the queued one starts after it"
+)
+restartGuardWait()
+  val home = newHome()
+  val land = submitted(home, "--landing", "--", "sleep", "6")
+  assert(within(5000, () -> started(home, land)))
+  val before = daemonPid(home)
+  val client = spawn(() -> m(home, "restart", "--wait"))
+  assert(daemonSaid(home, s"a restart waits for job $land (landing) to end", 10000), daemonLog(home))
+  // the waiting restart keeps the next landing job and an exclusive one back, each saying so
+  val next = submitted(home, "--landing", "--", "true")
+  val x = submitted(home, "--exclusive", "--", "true")
+  assertEq(whyOf(home, next), Some(Why.RestartWaits))
+  assertEq(whyOf(home, x), Some(Why.RestartWaits))
+  assert(m(home, "ls").out.contains("queued (restart waiting)"), m(home, "ls").out)
+  assertEq(m(home, "run", "--", "sh", "-c", "exit 5").code, 5)
+  assert(!started(home, next) && !started(home, x))
+  assert(!daemonLog(home).contains("restarting as"), daemonLog(home))
+  val r = client.join()
+  assertEq(r.code, 0)
+  assert(
+    r.out.contains(
+      s"marshal: waiting for job $land (landing) to end; no landing or exclusive job starts until the daemon has restarted"
+    ),
+    r.out
+  )
+  assert(r.out.contains(s"daemon $before restarted"), r.out)
+  assertEq(daemonPid(home), before)
+  assert(daemonLog(home).contains("taking over 0 running and 2 queued jobs"), daemonLog(home))
+  assertEq(eventsOf(home, land), ["submitted", "started", "finished"])
+  assertEq(m(home, "wait", next.toString()).code, 0)
+  assertEq(m(home, "wait", x.toString()).code, 0)
+  assert(tsOf(home, land, "finished") <= tsOf(home, next, "started"))
+  cleanUp(home)
+
+@test("a waiting restart is told the daemon is stopping when it stops, and the daemon does not restart")
+restartGuardWaitStopped()
+  val home = newHome()
+  val land = submitted(home, "--landing", "--", "sleep", "30")
+  assert(within(5000, () -> started(home, land)))
+  val client = spawn(() -> m(home, "restart", "--wait"))
+  assert(daemonSaid(home, "a restart waits for", 10000), daemonLog(home))
+  assertEq(m(home, "stop", "--force").code, 0)
+  val r = client.join()
+  assertEq(r.code, 2)
+  assert(r.out.contains("marshal: the daemon is stopping"), r.out)
+  assert(!daemonLog(home).contains("restarting as"), daemonLog(home))
+  cleanUp(home)
+
+@test("restart --force while another restart waits restarts now, and both commands say the daemon restarted")
+restartGuardForceWhileWaiting()
+  val home = newHome()
+  val land = submitted(home, "--landing", "--", "sleep", "30")
+  assert(within(5000, () -> started(home, land)))
+  val before = daemonPid(home)
+  val client = spawn(() -> m(home, "restart", "--wait"))
+  assert(daemonSaid(home, "a restart waits for", 10000), daemonLog(home))
+  val forced = m(home, "restart", "--force")
+  assertEq(forced.code, 0)
+  val r = client.join()
+  assertEq(r.code, 0)
+  assert(r.out.contains(s"daemon $before restarted"), r.out)
+  // the wait went with the old program: a landing job queued now waits for the lane, not for a restart
+  val next = submitted(home, "--landing", "--", "true")
+  assertEq(whyOf(home, next), Some(Why.LaneBusy))
+  assertEq(m(home, "kill", land.toString()).code, 0)
+  assertEq(m(home, "wait", next.toString()).code, 0)
+  cleanUp(home)
+
+@test(
+  "a waiting restart whose program is gone when the landing job ends says so, the daemon goes on, and the landing job it kept back starts"
+)
+restartGuardWaitFails()
+  val home = newHome()
+  val program = newerMarshal(home, "9.9.9")
+  val first = mWith(home, [("MARSHAL_RESTART_PROGRAM", program)], "submit", "--landing", "--", "sleep", "4")
+  assertEq(first.code, 0)
+  val land = idIn(first.out)
+  assert(within(5000, () -> started(home, land)))
+  val before = daemonPid(home)
+  val client = spawn(() -> m(home, "restart", "--wait"))
+  assert(daemonSaid(home, "a restart waits for", 10000), daemonLog(home))
+  val next = submitted(home, "--landing", "--", "true")
+  assertEq(whyOf(home, next), Some(Why.RestartWaits))
+  fs.remove(program).ok.get
+  val r = client.join()
+  assertEq(r.code, 2)
+  assert(r.out.contains(s"the daemon did not restart: $program is not a file"), r.out)
+  assertEq(daemonPid(home), before)
+  assertEq(m(home, "wait", next.toString()).code, 0)
+  cleanUp(home)
+
+@test("restart takes --wait or --force and nothing else")
+restartGuardUsage()
+  val home = newHome()
+  for args in [["restart", "--bogus"], ["restart", "--wait", "--force"], ["restart", "now"]]
+    val r = m(home, args*)
+    assertEq(r.code, 2)
+    assert(r.out.contains("marshal: restart takes --wait or --force"), r.out)
+  cleanUp(home)

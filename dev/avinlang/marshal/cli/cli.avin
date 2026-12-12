@@ -108,7 +108,10 @@ val Commands: Vector[(string, string)] = [
   ),
   ("top", "a live view of the budget, the jobs and their logs; h lists its keys"),
   ("stop [--wait | --force]", "stops the daemon; refused while jobs run unless it may wait for them or kill them"),
-  ("restart", "the daemon becomes the marshal installed now, keeping its jobs running and queued"),
+  (
+    "restart [--wait | --force]",
+    "the daemon becomes the marshal installed now, keeping its jobs running and queued; refused while a landing or exclusive job runs unless it may wait for them to end or restart anyway"
+  ),
   (
     "remote token | rotate",
     "the read-only remote API's bearer token (made if there is none), or a new one replacing it at once; config.json's remote turns the API on (marshal remote --help)"
@@ -431,7 +434,11 @@ main(args: Vector[string]) -> int
     "grep" -> grep(rest)
     "top" -> top(rest)
     "stop" -> stop(rest)
-    "restart" -> if rest.isEmpty then restart() else complain("marshal: restart takes no arguments")
+    "restart" -> rest match
+      [] -> restart(false, false)
+      ["--force"] -> restart(true, false)
+      ["--wait"] -> restart(false, true)
+      _ -> complain("marshal: restart takes --wait or --force")
     "version" -> if rest.isEmpty then version() else complain("marshal: version takes no arguments")
     "remote" -> remote(rest)
     "daemon" -> rest match
@@ -1404,8 +1411,10 @@ hello(conn: UnixStream) -> Result[(string, long), string] = ask(conn, Request.He
 
 // `restart`: the daemon becomes the marshal installed at its own path and keeps its jobs. It
 // answers only when it could not; otherwise its connection closes as it goes, and the new image is
-// asked who it is once it listens.
-restart() -> int
+// asked who it is once it listens. While a landing or exclusive job runs the daemon refuses, unless
+// `force`; with `wait` it restarts once none runs, and this command says which jobs it waits for
+// and stays until then.
+restart(force: bool, wait: bool) -> int
   val conn = connect(false) match
     Ok(c) -> c
     Err(_) ->
@@ -1414,7 +1423,15 @@ restart() -> int
   val (old, pid) = hello(conn) match
     Ok(h) -> h
     Err(e) -> return complain(e)
-  exchange(conn, Request.Restart(process.executable())) match
+  if wait
+    ask(conn, Request.List) match
+      Ok(Jobs(jobs)) ->
+        val busy = jobs.filter(j -> j.state == "running" && (j.landing || j.exclusive)).map(j -> (j.id, j.landing))
+        if busy.nonEmpty then println(
+          s"marshal: waiting for ${marshal.restartProtected(busy)} to end; no landing or exclusive job starts until the daemon has restarted"
+        )
+      _ -> ()
+  exchange(conn, Request.Restart(process.executable(), force, wait)) match
     Ok(Some(Failed(e))) -> return complain(s"marshal: $e")
     Ok(Some(other)) -> return complain(s"marshal: unexpected reply $other")
     Ok(None) -> ()

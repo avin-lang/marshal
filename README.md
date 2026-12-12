@@ -258,6 +258,7 @@ scripts.
 | `queued (needs 3 units, 1 free; …)` / `queued (needs 30G, 24G free; …)` (`ls -c`, `top`: `no units` / `no memory`) | the budget is full | wait; ask for fewer `--units` or a smaller `--mem` only if the job truly needs less |
 | `queued (low: no spare room)` (`top`: `low`) | a `--low` job: it does not fit, or would not end before a waiting job could start | wait; it holds nothing back |
 | `queued (behind N)` | it would fit, but would delay job N at the head of the queue | wait |
+| `queued (restart waiting)` | a landing or exclusive job, while a `marshal restart --wait` waits for the running landing or exclusive job to end | wait; it starts once the daemon has restarted |
 | `queued (draining: needs …; waits for <id>)` | it has waited past `drain_after`, or is the urgent job that took a drain over, or is a landing job whose memory does not fit: nothing else starts until it has | wait |
 | `queued (draining for N)` | the machine is emptying so job N can start | wait; it is bounded by `drain_after` |
 | `queued (lane busy)` | another landing job holds the landing lane | wait |
@@ -331,7 +332,7 @@ marshal history [options]                  ended jobs from the event log, newest
 marshal stats [options]                    per kind from the event log: count, success rate, p50/p90/max duration, timeouts, deadline, peak memory
 marshal top                                a live view of the budget, the jobs and their logs; h lists its keys
 marshal stop [--wait | --force]            stops the daemon; refused while jobs run unless it may wait for them or kill them
-marshal restart                            the daemon becomes the marshal installed now, keeping its jobs running and queued
+marshal restart [--wait | --force]         the daemon becomes the marshal installed now, keeping its jobs running and queued; refused while a landing or exclusive job runs unless it may wait for them to end or restart anyway
 marshal remote token | rotate              the read-only remote API's bearer token (made if there is none), or a new one replacing it at once; config.json's remote turns the API on (marshal remote --help)
 marshal version                            marshal's version, and the running daemon's
 marshal daemon                             runs the daemon in the foreground
@@ -850,6 +851,29 @@ ends: nothing polls.
   `restart` prints the version before and after; `version` prints this marshal's and the
   daemon's, and neither starts a daemon.
 
+  **`restart` is refused while a landing or an exclusive job runs**, so nobody has to look at
+  `marshal ls` first: it exits 2 and says `job 41 (landing) is running, and a restart can lose a
+  running job: …`, naming each such job, and the daemon goes on untouched. What a restart can do to
+  a running job is small but real. A job that ends in the instant between the daemon's last look
+  and its new program is recorded `lost` (exit 125) although it ran to its end; and a new program
+  that cannot start (a `config.json` it refuses, say) ends the daemon, and every running job is
+  then `lost`. Nothing else about a running job changes: its processes, its deadline, what it has
+  used and what it holds are as the paragraph above says, a job that runs steps (`run-type`,
+  `train`) goes on to its next step, and nothing starts during the handover, so no job starts
+  beside a landing or exclusive one. Development and quick jobs take that small risk, and a
+  restart goes ahead while only they run; a landing job (a merge's gate) and an exclusive one (the
+  machine was emptied for it) are the costly ones to run again, so those are protected. Jobs still
+  queued, held, waiting or settling never refuse a restart.
+
+  `marshal restart --wait` restarts as soon as no landing or exclusive job runs, at once when none
+  does. It prints `waiting for job 41 (landing) to end; …` and stays until the daemon has
+  restarted. Meanwhile no other landing or exclusive job starts, so the wait is no longer than the
+  ones running now: a queued one shows `queued (restart waiting)` and starts right after the
+  restart, and every other job starts as usual. The request stands once made, as `stop --wait`
+  does, also when the command is interrupted; it ends when the daemon restarts or stops (the
+  command is then told `the daemon is stopping`, exit 2). A paused landing job counts as running.
+  `marshal restart --force` restarts now, whatever runs, and carries out any restart that waits.
+
 ### Work outside the job's processes
 
 Marshal measures a job's own process tree, so work that a job hands to something else is invisible
@@ -1205,7 +1229,7 @@ landing lane free; take-slot holds 0 units, 0 waiting; cpu 1 (jobs 0), disk 156G
 A queued or settling job also has `why`, the protocol's word for why it has not started: `units`,
 `memory`, `lane`, `draining`, `take-slot`, `behind`, `draining-for`, `starting`, `held`,
 `queue-held`, `quick-lane`, `emptying`, `load`, `exclusive`, `disk-low`, `polite`, `alone`,
-`for-alone` or `reserved`; and beside it the job or value the reason names: `behind` (an id) for `behind`,
+`for-alone`, `reserved` or `restart`; and beside it the job or value the reason names: `behind` (an id) for `behind`,
 `draining_for` for `draining-for`, `exclusive_id` for `exclusive`, `alone_id` for `for-alone`,
 `disk_free` for `disk-low`, `reserved_for` (the owner) for `reserved`, and `load`, `load_limit` and
 `calm_ms` for `load`. In `marshal ls` the
@@ -1466,7 +1490,8 @@ against its own budget. `marshal status` shows what take-slot holds.
   a session of its own, `setsid`, and lost its parent within the same second) is outside it: check
   with `ps -o pid,ppid,pgid,etime,command` and stop only what is provably yours.
 - **The daemon was restarted or upgraded.** `marshal restart` keeps every job running, queued, held,
-  paused and settling, and `wait`s reconnect by themselves. A daemon that died records the jobs it
+  paused and settling, and `wait`s reconnect by themselves. It refuses while a landing or exclusive
+  job runs: `marshal restart --wait` after an upgrade restarts when that job has ended. A daemon that died records the jobs it
   left as `lost` (exit 125); resubmit them with `marshal rerun <id>`.
 - **"Too many open files" in a job.** A job's `ulimit -n` is the daemon's soft limit, raised at start
   (`status` ends with `open files N`). Set `nofile` in `config.json` and `marshal restart` for
