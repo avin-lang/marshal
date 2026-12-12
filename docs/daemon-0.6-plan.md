@@ -32,6 +32,12 @@ of memory/cores/show, the rebuild in `learn` — with their tests and golden fil
 ## Left for later items (out of the CLI for now)
 history, stats, amend, grep, watch/events, rerun, clean, polite (item 8); remote API (item 10);
 take-slot (item 12); train/run-type are gone for good (item 11 ships the script).
+Also item 8: `marshal kinds`, the "new kind" line, the "How marshal learns" help, and the README
+(still 0.5's; its help tests, `tests/help.avin`, went with it). top's golden and pty tests went with
+the 0.5 view; `tests/top.avin` tests the 0.6 view without a terminal.
+
+## State
+Done: every step below. Full suite 160 passed, 0 failed.
 
 ## Order of work
 1. This plan. 2. Core reservation input + tests. 3. Protocol. 4. Config. 5. Daemon. 6. CLI.
