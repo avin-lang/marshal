@@ -1031,7 +1031,11 @@ A job's deadline is learned from the last 20 successful runs of the first key of
 least 3 of them (its command in its directory, its command anywhere, its command made alike in its
 project, its kind in its project): twice their median or 1.5 times the longest of them, whichever
 is later, and a tenth more (rounded up to the millisecond), never under 5 minutes (the floor gets no tenth). A kind alone is never learned from. Until a key has 3 runs it is 20
-minutes for a build, 45 for a test, 30 for anything else and 120 for a landing job. A run its
+minutes for a build, 45 for a test, 30 for anything else and 120 for a landing job. Its kind in its
+project is the runs of other commands, work of another size, so that key never stops a job sooner
+than its kind's default would: where the deadline it teaches, as enforced (below), is under the
+default, the job has the default (`deadline_from` `none`), and where it is later the job has that.
+A run its
 deadline stopped took at least that long, so until its work next exits 0, the deadline of the same
 work (its command, in its directory or anywhere, or made alike in its project) is at least 1.5
 times how long that run ran: a repeat is not stopped where it was. A deadline learned either way is
