@@ -45,7 +45,15 @@ module dev.avinlang.marshal
 //   has run, held to its deadline (`drainEnd`). A job started since the drain began (one backfilled
 //   ahead of it) that runs past its estimate is expected at any moment, so once the drain waits on it,
 //   nothing more backfills: an overrun delays the drain by at most that job's own deadline, and never
-//   compounds. Nothing backfills ahead of a draining job that waits behind take-slot.
+//   compounds. A job backfilled into spare room (`Started.spare`) was let in on no promise of when
+//   it ends, so when the draining job comes to wait for it after all (it is measured using more than
+//   it weighs, or a landing job takes the room), the time others may backfill in is reckoned as if it
+//   ended now: its end, which may be its whole deadline away, never opens that time again. And the
+//   room it took stays taken until it has really ended: an overdue job is expected at any moment,
+//   but while it runs its room is not spare a second time. Once a drain has gone on longer than the
+//   bound again (the job past the bound has waited more than twice `afterMs`), nothing backfills at all, so the
+//   draining job waits only for the jobs that run by then. Nothing backfills ahead of a draining job
+//   that waits behind take-slot.
 // - Backfill trusts only durations learned from a job's own work (low.avin's `trustedDuration`): the
 //   daemon gives any other job its deadline as `drainMs`, and every overtaking, ahead of a blocked head
 //   or of a drain, counts a job by `drainMs`.
@@ -140,7 +148,8 @@ private owns(w: Waiting) -> bool = w.exclusive || w.alone
 // A job running since `startedMs` (the daemon's clock, in milliseconds). `deadlineMs` is how long
 // after `startedMs` it is stopped at the latest (its deadline, and any time it spent paused); 0 when
 // not known. `exclusive` says it owns the machine, and `alone` that it is bigger than the polite
-// budget and runs alone.
+// budget and runs alone. `spare` says it was backfilled into the room a draining job was to leave
+// spare (`spareStarts`), on no promise of when it ends: its end gives no later job time to backfill.
 data Started(
     id: long,
     units: int,
@@ -152,7 +161,8 @@ data Started(
     drainMs: long = 0,
     deadlineMs: long = 0,
     exclusive: bool = false,
-    alone: bool = false
+    alone: bool = false,
+    spare: bool = false
 )
 
 // Whether a job of a lane counts its units against `budget` while it runs: a development or landing
@@ -201,6 +211,18 @@ starts(
     fair: Fairness = Unbounded
 ) -> Vector[(long, Option[long])] =
   decide(budget, running, queue, now, outside, fair).filter(d -> d.why.isEmpty).map(d -> (d.id, d.ahead))
+
+// The ids among those `starts` answers that are backfilled into the room the draining job leaves
+// spare, rather than because they are expected to end before it starts (`Started.spare`).
+spareStarts(
+    budget: Budget,
+    running: Vector[Started],
+    queue: Vector[Waiting],
+    now: long,
+    outside: Outside = NoOutside,
+    fair: Fairness = Unbounded
+) -> Vector[long] =
+  decide(budget, running, queue, now, outside, fair).filter(d -> d.why.isEmpty && d.spare).map(d -> d.id)
 
 // The development job the machine drains for and when it is expected to start, on the clock of
 // `now`, if one drains and that is known: not while it waits behind take-slot, nor when its units or
@@ -336,14 +358,16 @@ drainTarget(queue: Vector[Waiting], fair: Fairness) -> Option[Waiting] =
 // the draining job it is backfilled ahead of; `at`, on the draining job, when it is expected to start.
 // `settling` says an exclusive job has the machine to itself and waits for the load alone. `need`, on
 // a development job that waits for units or memory and on a landing job that drains the machine, is
-// what it needs and waits for.
+// what it needs and waits for. `spare` says a backfilled job starts in the room the draining job
+// leaves spare rather than because it is expected to end first.
 private data Decision(
     id: long,
     why: Option[Why],
     ahead: Option[long] = None,
     at: Option[long] = None,
     settling: bool = false,
-    need: Option[Need] = None
+    need: Option[Need] = None,
+    spare: bool = false
 )
 
 // The decision for every waiting job: the landing jobs first, then the development jobs in arrival
@@ -388,6 +412,11 @@ private decide(
   val past = waitedPast(weighed, fair)
   val first = drainOrder(weighed, past)
   val began = past.map(s -> now - (waitedMs(s, fair.wallNow) - fair.afterMs)).getOrElse(long.MinValue)
+  // Whether the drain has gone on longer than the bound again: the job past the bound has waited
+  // more than twice the bound. From then on nothing backfills, so the draining job waits only for
+  // what runs now, whatever the estimates said: backfill is a bet that jobs end when expected and
+  // weigh what they say, and a drain this old has lost it.
+  val drainedOut = past.exists(s -> waitedMs(s, fair.wallNow) - fair.afterMs > fair.afterMs)
   for r in running
     if r.landing then laneBusy = true
     elif r.quick then quicks += 1
@@ -437,9 +466,12 @@ private decide(
   val order = first ++ weighed.filter(w -> !first.exists(f -> f.id == w.id))
   var hold: Option[long] = None
   // While the machine drains: whether jobs may backfill, when the draining job is expected to
-  // start, and the units and memory it leaves spare then.
+  // start, until when a job that ends first may backfill (`openUntil`), and the units and memory the
+  // draining job leaves spare when it starts.
   var backfills = false
+  var expected = false
   var drainAt: long = 0
+  var openUntil: long = 0
   var spareUnits = 0
   var spareMemory: long = 0
   for e in arrivalOrder(order, tickets)
@@ -451,7 +483,7 @@ private decide(
       val w = e.job.get
       val fits = units + w.units <= budget.units && memory + w.memory <= budget.memory
       val estimate = drainEstimate(w.expectedMs, w.drainMs)
-      val until = if hold.isDefined then (if backfills then drainAt else now) else head.map(h -> h.0).getOrElse(
+      val until = if hold.isDefined then (if backfills then openUntil else now) else head.map(h -> h.0).getOrElse(
         long.MaxValue
       )
       if fits && (until == long.MaxValue || (until > now && estimate <= until - now))
@@ -467,7 +499,7 @@ private decide(
       for w in e.job.toList
         val fits = units + w.units <= budget.units && memory + w.memory <= budget.memory
         val estimate = drainEstimate(w.expectedMs, w.drainMs)
-        val endsFirst = drainAt > now && estimate <= drainAt - now
+        val endsFirst = openUntil > now && estimate <= openUntil - now
         val spare = w.units <= spareUnits && w.memory <= spareMemory
         if backfills && fits && (endsFirst || spare)
           units += w.units
@@ -477,7 +509,7 @@ private decide(
           if !endsFirst
             spareUnits -= w.units
             spareMemory -= w.memory
-          out += Decision(w.id, None, hold)
+          out += Decision(w.id, None, hold, spare = !endsFirst)
         else
           out += Decision(w.id, hold.map(id -> DrainingFor(id)))
       continue
@@ -508,13 +540,29 @@ private decide(
         // it is the head itself, waiting for units or memory to free: others may backfill
         if why == Draining && head.exists(h -> h.1 == Some(w.id))
           drainAt = whenFits(budget, units, memory, e.units, e.memory, sure)
-          if drainAt < long.MaxValue
+          expected = drainAt < long.MaxValue
+          // nothing backfills once the drain has gone on as long as the bound again (`drainedOut`)
+          if expected && !drainedOut
             backfills = true
-            val free = freeAt(budget, units, memory, sure, drainAt)
+            // A job in spare room was let in on no promise of when it ends. Should the draining job
+            // come to wait for it (it uses more than it weighs, a landing job takes the room), its
+            // end opens no time for others to backfill in (`room`); and the room it took stays
+            // taken until it has really ended, however overdue it is (`kept`): counted as free
+            // again while it runs, the same room would go to job after job, and the draining job
+            // would never have what it needs.
+            val lent = running.filter(r -> r.spare).map(r -> r.id)
+            val room = Buffer[End]()
+            val kept = Buffer[End]()
+            for s in sure
+              val spare = lent.contains(s.3)
+              room += (if spare then now else s.0, s.1, s.2, s.3)
+              kept += (if spare then long.MaxValue else s.0, s.1, s.2, s.3)
+            openUntil = whenFits(budget, units, memory, e.units, e.memory, room)
+            val free = freeAt(budget, units, memory, kept, drainAt)
             spareUnits = free.0 - e.units
             spareMemory = free.1 - e.memory
         val need = if fits then None else Some(needOf(budget, units, memory, e, sure))
-        out += Decision(w.id, Some(why), None, if backfills then Some(drainAt) else None, need = need)
+        out += Decision(w.id, Some(why), None, if expected then Some(drainAt) else None, need = need)
       else
         val need = if fits then None else Some(needOf(budget, units, memory, e, ends))
         out += Decision(w.id, Some(waitsFor(budget, units, memory, theirs, e, fits, head)), need = need)

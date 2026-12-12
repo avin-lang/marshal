@@ -100,9 +100,12 @@ duration, its time left then reckoned from its command's longer runs, and `eta_g
 for false) that its duration was its kind's in its project, raised by its deadline share, not its
 command's own. `starts_in_ms` is present on a
 queued job whose start can be reckoned from the running jobs' expected ends: how long after the
-reply it is expected to start. `expected_start_at` is present only on the queued job the machine
-drains for (`waits` `draining`): when it is expected to start, in milliseconds since 1970, absent
-while that is not known (it waits for take-slot). All of these are absent from an older daemon's
+reply it is expected to start; `starts_guess` (true, absent for false) says that is a guess: it
+would not hold without the end of a running job that is past its expected duration or has a guessed
+one, or it follows a queued job whose own start or duration is a guess. `expected_start_at` is
+present only on the queued job the machine drains for (`waits` `draining`): when it is expected to
+start, in milliseconds since 1970 (the same start as `starts_in_ms` where that is reckoned, else the
+scheduler's own), absent while that is not known (it waits for take-slot). All of these are absent from an older daemon's
 replies and events, and read as 0, false, "", -1 and 0. `owner` is who the job is for (its spec's
 `owner`, given by `--owner`, else its project or its label), absent for none.
 
