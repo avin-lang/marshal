@@ -1,0 +1,242 @@
+module tests
+
+// Sharing the machine with take-slot.zsh (takeslot/takeslot.avin), without a daemon: which directory
+// is shared, what a marshal job weighs in take-slot's units, what a take-slot run is charged, its
+// process tree, the files marshal reads and writes, and how the scheduler core and the WHY text treat
+// a take-slot run and a held landing lane.
+import avin.fs
+import avin.process
+import avin.process.Command
+import avin.threads.spawn
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{CpuSample, GroupedCpu}
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.takeslot
+
+private val tsG: long = 1073741824
+
+// A process that lives until it is killed, standing for a take-slot run; answers its pid.
+private tsLive() -> long
+  val child = Command("sleep", "120").start().ok.get
+  val pid = child.pid()
+  spawn(() -> child.waitFor())
+  pid
+
+private tsKill(pid: long)
+  val _ = process.signal(pid, 9)
+
+private tsDir() -> string = fs.createTempDir("marshal-ts-").ok.get
+
+@test("take-slot: the environment's directory wins over config.json's, and empty text in either shares nothing")
+tsDirOf()
+  assertEq(takeslot.dirOf(None, None), None)
+  assertEq(takeslot.dirOf(None, Some("/a")), Some("/a"))
+  assertEq(takeslot.dirOf(Some("/b"), Some("/a")), Some("/b"))
+  assertEq(takeslot.dirOf(Some(""), Some("/a")), None)
+  assertEq(takeslot.dirOf(None, Some("")), None)
+  assertEq(marshal.readConfig("{\"take_slot\": \"/x/.git\"}", 0).ok.get.takeSlot, Some("/x/.git"))
+  assertEq(marshal.readConfig("{}", 0).ok.get.takeSlot, None)
+  assert(marshal.readConfig("{\"take_slot\": \"relative\"}", 0).isErr)
+
+@test("take-slot: a job weighs its peak cores rounded up, and at least 1 unit")
+tsUnits()
+  assertEq(takeslot.unitsFor(-1), long(1))
+  assertEq(takeslot.unitsFor(0), long(1))
+  assertEq(takeslot.unitsFor(100), long(1))
+  assertEq(takeslot.unitsFor(101), long(2))
+  assertEq(takeslot.unitsFor(350), long(4))
+  assertEq(takeslot.unitsFor(1200), long(12))
+
+@test("take-slot: learned cores are the key's highest recent peak, else its parent's, else none")
+tsLearnedCores()
+  val l: learn.Learned = Map[string, learn.KeyRecord]().updated("o/k", learn.KeyRecord([], [250, 410, 120], [], 3))
+  assertEq(learn.coresOf(l, "o/k"), long(410))
+  assertEq(learn.coresOf(l, "o/k/sub"), long(410))
+  assertEq(learn.coresOf(l, "o/other"), long(-1))
+  // only the last 10 runs count
+  val old: learn.Learned = Map[string, learn.KeyRecord]().updated(
+    "o/k",
+    learn.KeyRecord([], [900, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100], [], 11)
+  )
+  assertEq(learn.coresOf(old, "o/k"), long(100))
+
+@test("take-slot: a run is charged what it is measured using, and never less than default_mem")
+tsCharged()
+  assertEq(takeslot.charged(tsG, 8 * tsG), 8 * tsG)
+  assertEq(takeslot.charged(12 * tsG, 8 * tsG), 12 * tsG)
+
+@test("take-slot: a run's tree is it, its descendants and the groups they lead; just it when not listed")
+tsTree()
+  val row = (pid: long, ppid: long, pgid: long) -> GroupedCpu(pgid, CpuSample(pid, 0), ppid)
+  // 300 is take-slot.zsh in its caller's group 50; 301 its child; 302 a test runner leading group 302
+  // with a member 303; 51 is the caller, in the same group, and not the run's
+  val table = [row(1, 0, 1), row(51, 1, 50), row(300, 51, 50), row(301, 300, 50), row(302, 301, 302), row(303, 1, 302)]
+  assertEq(takeslot.treeOf(table, 300), [long(300), long(301), long(302), long(303)])
+  assertEq(takeslot.treeOf(table, 999), [long(999)])
+
+@test("take-slot: live holders are read, dead pids and marshal's own are not")
+tsHolders()
+  val dir = tsDir()
+  defer fs.removeDirAll(dir)
+  val d = takeslot.Dir(dir, 1)
+  assertEq(d.holders([]), [])
+  val a = tsLive()
+  val b = tsLive()
+  defer tsKill(a)
+  defer tsKill(b)
+  fs.createDirAll(dir + "/slot-units").ok.get
+  for pid in [a, b, NoProcess] do fs.writeText(dir + s"/slot-units/$pid", "4\n").ok.get
+  fs.writeText(dir + "/slot-units/not-a-pid", "4\n").ok.get
+  assertEq(d.holders([b]), [a])
+  assertEq(d.holders([]), [a, b].sorted)
+
+@test("take-slot: marshal's units are written in take-slot's format under its mutex and removed")
+tsRegister()
+  val dir = tsDir()
+  defer fs.removeDirAll(dir)
+  val d = takeslot.Dir(dir, 1)
+  d.lock()
+  assertEq(fs.readText(dir + "/slot-units.mutex/pid").ok.get, "1")
+  d.register(4242, 3)
+  d.unlock()
+  assert(!fs.exists(dir + "/slot-units.mutex"), "the mutex was left held")
+  assertEq(fs.readText(dir + "/slot-units/4242").ok.get, "3\n")
+  assertEq(fs.listDir(dir).ok.get.sorted, ["slot-units"])
+  d.unregister(4242)
+  assertEq(fs.listDir(dir + "/slot-units").ok.get, [])
+  // a mutex left by a dead process is taken over
+  fs.createDir(dir + "/slot-units.mutex").ok.get
+  fs.writeText(dir + "/slot-units.mutex/pid", NoProcess.toString()).ok.get
+  d.lock()
+  assertEq(fs.readText(dir + "/slot-units.mutex/pid").ok.get, "1")
+  d.unlock()
+
+@test("take-slot: land.lock is taken when free or stale, refused while a live run holds it, released by its holder")
+tsLanding()
+  val dir = tsDir()
+  defer fs.removeDirAll(dir)
+  val d = takeslot.Dir(dir, 1)
+  assertEq(d.landing(), None)
+  assert(d.takeLanding())
+  assertEq(d.landing(), Some(long(0)))
+  d.landed(4242)
+  // 4242 is no process: the lock is stale, and the reader removes it
+  assertEq(d.landing(), None)
+  assert(!fs.exists(dir + "/land.lock"))
+  val live = tsLive()
+  defer tsKill(live)
+  assert(d.takeLanding())
+  d.landed(live)
+  assertEq(fs.readText(dir + "/land.lock/pid").ok.get, s"$live\n")
+  assertEq(d.landing(), Some(live))
+  assert(!d.takeLanding(), "two holders of the landing lane")
+  d.releaseLanding(NoProcess)
+  assertEq(d.landing(), Some(live))
+  d.releaseLanding(live)
+  assert(!fs.exists(dir + "/land.lock"))
+  // a lock taken for a job that could not start names nobody, and is released as such
+  assert(d.takeLanding())
+  d.releaseLanding(0)
+  assert(!fs.exists(dir + "/land.lock"))
+
+private val tsCfg: sched.Config = sched.Config(32 * tsG)
+
+private tsJob(id: long, level: sched.Level, resvG: long) -> sched.Job = sched.Job(id, id, level, resvG * tsG, 0)
+
+@test(
+  "take-slot: a run is charged max(measured, default_mem), blocks what no longer fits, and is never preempted or evicted"
+)
+tsCore()
+  val calm = sched.Reading(sched.PressureNormal, 64 * tsG)
+  val small = daemon.outsideRunning(500, 1, tsG, 8 * tsG)
+  val big = daemon.outsideRunning(501, 2, 20 * tsG, 8 * tsG)
+  assertEq(sched.held(small), 8 * tsG)
+  assertEq(sched.held(big), 20 * tsG)
+  assertEq(small.job.level, sched.Normal)
+  // 28G held by take-slot: a 4G job fits, a 5G one does not
+  assertEq(sched.decide([tsJob(1, sched.Normal, 4)], [small, big], [], calm, tsCfg, 10), [sched.Start(1, false)])
+  assertEq(sched.decide([tsJob(1, sched.Urgent, 5)], [small, big], [], calm, tsCfg, 10), [])
+  // under critical pressure, nothing of take-slot's is evicted
+  val crit = sched.Reading(sched.PressureCritical, 64 * tsG)
+  assertEq(sched.decide([], [small, big], [], crit, tsCfg, 10), [])
+  val mine = sched.Running(tsJob(7, sched.Low, 1), 5, 0, true)
+  assertEq(sched.decide([], [small, big, mine], [], crit, tsCfg, 10), [sched.Evict(7)])
+  // an exclusive job waits for take-slot's runs
+  val ex = sched.Job(2, 2, sched.Normal, tsG, 0, true)
+  assertEq(sched.decide([ex], [small], [], calm, tsCfg, 10), [])
+
+@test("take-slot: a critical job waits while someone else holds land.lock; other jobs do not")
+tsCoreLanding()
+  val held = sched.Reading(sched.PressureNormal, 64 * tsG, true, false)
+  assertEq(sched.decide([tsJob(1, sched.Critical, 1)], [], [], held, tsCfg, 10), [])
+  assertEq(sched.decide([tsJob(1, sched.Urgent, 1)], [], [], held, tsCfg, 10), [sched.Start(1, false)])
+  val free = sched.Reading(sched.PressureNormal, 64 * tsG)
+  assertEq(sched.decide([tsJob(1, sched.Critical, 1)], [], [], free, tsCfg, 10), [sched.Start(1, false)])
+
+@test("take-slot: the WHY text names take-slot when its runs' memory or the landing lane holds a job")
+tsWhy()
+  val calm = sched.Reading(sched.PressureNormal, 64 * tsG)
+  val run = daemon.outsideRunning(500, 1, tsG, 30 * tsG)
+  val j = tsJob(1, sched.Normal, 4)
+  val why = daemon.whyOf(j, "queued", None, false, calm, [run], [], None, tsCfg, None, None)
+  assertEq(why, "blocked (needs 4.0G, 2.0G free; take-slot holds 30G)")
+  val lane = sched.Reading(sched.PressureNormal, 64 * tsG, true, false)
+  assertEq(
+    daemon.whyOf(tsJob(2, sched.Critical, 1), "queued", None, false, lane, [], [], None, tsCfg, None, None),
+    "land.lock held by take-slot"
+  )
+  val ex = sched.Job(3, 3, sched.Normal, tsG, 0, true)
+  assertEq(
+    daemon.whyOf(ex, "queued", None, false, calm, [run], [], None, tsCfg, None, None),
+    "exclusive: 0 running, 1 of take-slot"
+  )
+  // a job behind a take-slot waiter names it
+  assertEq(
+    daemon.whyOf(tsJob(4, sched.Normal, 1), "queued", None, false, calm, [], [], None, tsCfg, Some(-77), None),
+    "behind take-slot (pid 77)"
+  )
+
+@test("take-slot: ticket names are take-slot's `<seconds>.<six digits>-<pid>`, read back; other names are not tickets")
+tsTickets()
+  assertEq(takeslot.ticketName(1700000000000042, 99), "1700000000.000042-99")
+  assertEq(takeslot.parseTicket("1700000000.000042-99"), Some((long(1700000000000042), long(99))))
+  assertEq(takeslot.parseTicket("12.5-7"), Some((long(12500000), long(7))))
+  assertEq(takeslot.parseTicket("12-7"), Some((long(12000000), long(7))))
+  for bad in ["x-1", "12.-7", "-7", "12.5", "12.5-x", "1.2.3-4"] do assert(takeslot.parseTicket(bad).isEmpty, bad)
+
+@test("take-slot: waiters are live tickets, earliest first, never this daemon's own; marshal's ticket is marked")
+tsWaiters()
+  val dir = tsDir()
+  defer fs.removeDirAll(dir)
+  val a = tsLive()
+  val b = tsLive()
+  defer tsKill(a)
+  defer tsKill(b)
+  val d = takeslot.Dir(dir, b)
+  fs.createDirAll(dir + "/slot-waiting").ok.get
+  fs.writeText(dir + "/slot-waiting/" + takeslot.ticketName(2000000, a), "1\n").ok.get
+  fs.writeText(dir + "/slot-waiting/" + takeslot.ticketName(1000000, NoProcess), "1\n").ok.get
+  val mine = d.putTicket(500000, 3)
+  assertEq(fs.readText(dir + "/slot-waiting/" + mine).ok.get, "3\nmarshal\n")
+  assertEq(d.waiters(), [takeslot.Waiter(a, 2000000)])
+  assertEq(takeslot.Dir(dir, 1).waiters(), [takeslot.Waiter(b, 500000), takeslot.Waiter(a, 2000000)])
+  d.forgetTickets()
+  assert(!fs.exists(dir + "/slot-waiting/" + mine), "the daemon's own ticket was left")
+  assertEq(fs.listDir(dir + "/slot-waiting").ok.get.length, 2)
+
+@test("take-slot: a waiter holds back every later normal and low job, but not urgent, critical or earlier ones")
+tsCoreWaiter()
+  val calm = sched.Reading(sched.PressureNormal, 64 * tsG)
+  // the waiter came after marshal's job 1 and before job 2 (seqs are twice the ids)
+  val w = daemon.waiterJob(takeslot.Waiter(55, 1000), 2, 8 * tsG)
+  assertEq(w.seq, long(3))
+  assertEq(w.level, sched.Normal)
+  val job = (id: long, level: sched.Level) -> sched.Job(id, id * 2, level, tsG, 0)
+  assertEq(sched.decide([w, job(2, sched.Normal), job(3, sched.Low)], [], [], calm, tsCfg, 10), [])
+  assertEq(sched.decide([w, job(1, sched.Normal)], [], [], calm, tsCfg, 10), [sched.Start(1, false)])
+  assertEq(
+    sched.decide([w, job(4, sched.Urgent), job(5, sched.Critical)], [], [], calm, tsCfg, 10),
+    [sched.Start(5, false), sched.Start(4, false)]
+  )
