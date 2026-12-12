@@ -43,8 +43,8 @@ val Commands: Vector[(string, string)] = [
     "the logged events as JSON lines; --follow goes on streaming them until killed"
   ),
   (
-    "ls [--compact | -c]",
-    "jobs queued, running and recently ended, after a line naming the reservation while one stands; a queued job's state says why it waits: queued (draining); --compact: one line a job, no wider than the terminal ($COLUMNS, else 80, where output is not one): COMMAND is cut with …, then LABEL, then columns go (FROM, RESV, USED, OWNER, ETA, UNITS, STARTED, ELAPSED, KIND)"
+    "ls [--compact | -c] [filters]",
+    "jobs queued, running and recently ended, after a line naming the reservation while one stands; a queued job's state says why it waits: queued (draining); on a terminal COMMAND, then LABEL, is cut with … to fit its width, and a pipe or a file gets every row whole; filters, all of which a job passes to be listed: --running, --queued, --ended (their union), --owner <name>, --lane <dev|quick|landing|exclusive>, --kind <kind> (marshal ls --help); --compact: one line a job, no wider than the terminal ($COLUMNS, else 80, where output is not one): COMMAND is cut with …, then LABEL, then columns go (FROM, RESV, USED, OWNER, ETA, UNITS, STARTED, ELAPSED, KIND)"
   ),
   (
     "kill <id> | <selector>",
@@ -250,6 +250,26 @@ cancelled event, and a job that waits for one of them (--after-ok) is cancelled 
 kill. An exclusive (benchmark) job is stopped like any other, and listed first when --all asks.\
 """
 
+// The filters of `ls`, and how wide it prints.
+val ListOptions: string = """
+Filters: a job is listed when it passes every one given.
+  --running         running jobs (a paused one runs)
+  --queued          jobs that have not started: queued, settling, held, waiting for others or to retry
+  --ended           the recently ended jobs
+                    More than one of these three lists their union; none lists all three.
+  --owner <name>    the jobs whose OWNER (as ls shows it; - for none) is name
+  --lane <lane>     the jobs in that lane: dev, quick, landing or exclusive
+  --kind <kind>     the jobs of that kind, written without the marks KIND shows after it
+
+The header is printed even where no job passes. An option ls does not take, a missing value or a
+lane that is none is refused (exit 2).
+
+Width: where standard output is a terminal, each job is one line fitted to its width: COMMAND is cut
+at the right with … (to 24 cells at the least), then LABEL (to 24); no column is left out, so a row
+that still does not fit runs past the edge. Where it is not a terminal (a pipe, a file) every row is
+printed whole, whatever $COLUMNS says. --compact always fits the width, leaving columns out.\
+"""
+
 // The options of `hold` and `release`.
 val HoldOptions: string = """
 hold <id> holds one job. With filters it holds every job not started yet (queued, waiting for
@@ -342,6 +362,7 @@ commandHelp(name: string) -> Option[string]
     elif name == "grep" then head + "\n\n" + GrepOptions
     elif name == "amend" then head + "\n\n" + AmendOptions
     elif name == "kill" then head + "\n" + KillOptions
+    elif name == "ls" then head + "\n" + ListOptions
     elif name == "hold" || name == "release" then head + "\n" + HoldOptions
     elif name == "wait" || name == "events" then head + "\n" + marshal.Grammar
     elif name == "remote" then head + "\n" + RemoteHelp
@@ -1236,26 +1257,54 @@ private windowSize(fd: int) -> Option[WindowSize]
 // The terminal's width in cells where standard output is a terminal that says it.
 terminalWidth() -> Option[int] = if !isTerminal(1) then None else windowSize(1).map(s -> s.cols)
 
-// `ls` and `ls --compact` (or `-c`): the table, or one line a job no wider than the terminal.
+// Reads the arguments of `ls`: whether `--compact` (or `-c`) is given, and the filters (`ListFilter`):
+// `--running`, `--queued`, `--ended`, and `--owner`, `--lane` and `--kind` with a value each, in any
+// order; one given twice keeps its last value. An option `ls` does not take, a missing value or a
+// lane that is none is why it reads nothing.
+listOptions(args: Vector[string]) -> Result[(bool, marshal.ListFilter), string]
+  var compact = false
+  var running = false
+  var queued = false
+  var ended = false
+  var owner: Option[string] = None
+  var lane: Option[string] = None
+  var kind: Option[string] = None
+  var i = 0
+  while i < args.length
+    val word = args(i)
+    word match
+      "--compact" | "-c" -> compact = true
+      "--running" -> running = true
+      "--queued" -> queued = true
+      "--ended" -> ended = true
+      "--owner" | "--lane" | "--kind" ->
+        if i + 1 >= args.length then return Err(s"marshal: ls: `$word` needs a value")
+        val value = args(i + 1)
+        if word == "--owner" then owner = Some(value)
+        elif word == "--kind" then kind = Some(value)
+        else lane = Some(marshal.laneNamed(value).mapErr(e -> s"marshal: ls: $e")?)
+        i += 1
+      _ -> return Err(
+        s"marshal: ls takes --compact (or -c), --running, --queued, --ended, --owner <name>, --lane <lane> and --kind <kind>, not `$word`"
+      )
+    i += 1
+  Ok((compact, marshal.ListFilter(running, queued, ended, owner, lane, kind)))
+
+// `ls`: the table of the jobs its filters pass, fitted to the terminal where standard output is one
+// and whole where it is not; with `--compact` (or `-c`), one line a job no wider than the terminal.
 list(args: Vector[string]) -> int
-  val compact = args match
-    [] -> false
-    ["--compact"] | ["-c"] -> true
-    _ -> return complain("marshal: ls takes --compact (or -c), or nothing")
+  val (compact, filter) = listOptions(args) match
+    Ok(o) -> o
+    Err(e) -> return complain(e)
   askDaemon(Request.List) match
-    Ok(Jobs(jobs)) ->
+    Ok(Jobs(all)) ->
+      val jobs = all.filter(j -> marshal.listed(filter, j))
       val whys = queuedWhys(jobs)
       // a reservation that stands comes first, on a line of its own
       askDaemon(Request.Status) match
         Ok(Using(u)) if u.reserve.isDefined -> println(reserveState(u.reserve))
         _ -> ()
-      println(
-        if compact then marshal.compactListing(
-          jobs,
-          whys,
-          marshal.compactWidth(terminalWidth(), process.env("COLUMNS"))
-        ) else marshal.listing(jobs, whys)
-      )
+      println(marshal.listingFor(jobs, whys, compact, terminalWidth(), process.env("COLUMNS")))
       0
     Ok(Failed(e)) -> complain(s"marshal: $e")
     Ok(other) -> complain(s"marshal: unexpected reply $other")
