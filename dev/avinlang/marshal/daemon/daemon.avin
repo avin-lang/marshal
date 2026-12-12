@@ -236,6 +236,8 @@ class Job(
   var project = ""
   // a running job's use beyond what it weighs, which raises its units once it lasts (`liveStep`)
   var live = marshal.NotOver
+  // whether it was backfilled into the room a draining job was to leave spare (`Started.spare`)
+  var spareRoom = false
   // who it is for (owner.avin)
   var owner = ""
   // an exclusive job's `--quiet-load`: the load last read (None until read, or where it cannot be),
@@ -278,10 +280,17 @@ class Job(
     until - startedMs - pausedMs - pausing
 
   // `expectedStart` is when it is expected to start (wall-clock milliseconds), on the job the
-  // machine drains for; 0 otherwise. `startsIn` is how long a queued job is expected to wait yet,
-  // -1 where that is not known (eta.avin). `waitText` is why a queued job waits, in full (`needText`).
+  // machine drains for; 0 otherwise. `starts` is how long a queued job is expected to wait yet and
+  // whether that is a guess, None where it is not known (eta.avin). `waitText` is why a queued job
+  // waits, in full (`needText`).
   // A job submitted without a label is shown with one derived from its command (`derivedLabel`).
-  info(now: long, expectedStart: long = 0, startsIn: long = -1, waitText: string = "", waitsOn: long = 0) -> JobInfo =
+  info(
+      now: long,
+      expectedStart: long = 0,
+      starts: Option[marshal.StartEta] = None,
+      waitText: string = "",
+      waitsOn: long = 0
+  ) -> JobInfo =
     val waits = state == "queued" || state == "waiting" || state == "retrying"
     val elapsed = if waits then long(0) else ran(now)
     // how long it has waited: a job not running yet since it last began to wait (a retry since the
@@ -340,7 +349,7 @@ class Job(
       meter.cpuMs,
       owner,
       durationFrom,
-      if state == "queued" && !settles then startsIn else -1,
+      if state == "queued" && !settles then starts.map(s -> s.ms).getOrElse(-1) else -1,
       meter.held(),
       spec.unitsAsked,
       if settles then settlingSince.map(s -> now - s).getOrElse(0) else 0,
@@ -358,7 +367,8 @@ class Job(
       eta.ms,
       eta.late,
       eta.guess,
-      if state == "queued" then waitsOn else 0
+      if state == "queued" then waitsOn else 0,
+      state == "queued" && !settles && starts.exists(s -> s.guess)
     )
 
 // The daemon's state, owned by its own thread.
@@ -797,7 +807,8 @@ class Daemon(
       drainMs(j),
       j.deadlineMs + (t - j.startedMs - j.ran(t)),
       j.spec.exclusive,
-      alone(j, b)
+      alone(j, b),
+      j.spareRoom
     )
 
   // The queued job `j` as the scheduler weighs it at `t` against `b`; an exclusive one with a quiet
@@ -1182,8 +1193,9 @@ class Daemon(
         val outside = outsideNow().getOrElse(marshal.NoOutside)
         val whys = queuedWhys(t, outside)
         val why = whys.find(w -> w.0 == id).map(w -> w.2)
-        val wait = waitsOf(t, outside, whys).get(id).getOrElse(("", long(0)))
-        Found(job.info(t, startsAt(drainExpected(t, outside), id), waitText = wait.0, waitsOn = wait.1), why)
+        val starts = startsIn(t, outside, whys)
+        val wait = waitsOf(t, outside, whys, starts).get(id).getOrElse(("", long(0)))
+        Found(job.info(t, startsAt(drainExpected(t, outside), id, starts), starts.get(id), wait.0, wait.1), why)
       None -> endedEarlier(id) match
         Ended(info) -> Found(info)
         other -> other
@@ -1699,19 +1711,15 @@ class Daemon(
     val started = running.map(j -> startedOf(j, t, b)).toVector
     val waiting = eligible().map(j -> waitingOf(j, t, b))
     markSettling(b, started, waiting, t, outside)
-    for (id, ahead) in marshal.starts(
-      b,
-      started,
-      waiting,
-      t,
-      outside,
-      marshal.fairness(config, time.now().epochMicros)
-    )
+    val fair = marshal.fairness(config, time.now().epochMicros)
+    val spare = marshal.spareStarts(b, started, waiting, t, outside, fair)
+    for (id, ahead) in marshal.starts(b, started, waiting, t, outside, fair)
       val job = jobs(id)
       // a job that could not be started schedules again, which may have started this one
       if job.state != "queued" then continue
       if job.spec.landing && !slots.forall(ts -> ts.takeLanding()) then continue
       queue.remove(queue.indexOf(job))
+      job.spareRoom = spare.contains(id)
       start(job, ahead)
 
   // Marks the exclusive job that is settling as the scheduler weighs `started` and `waiting` at `t`:
@@ -2249,18 +2257,25 @@ class Daemon(
     val drain = drainExpected(t, outside)
     val whys = queuedWhys(t, outside)
     val starts = startsIn(t, outside, whys)
-    val waits = waitsOf(t, outside, whys)
+    val waits = waitsOf(t, outside, whys, starts)
     (
       running.toVector ++ queue.toVector ++ waitingJobs.toVector ++ ended.takeRight(Recent)
     ).map(j ->
       val wait = waits.get(j.id).getOrElse(("", long(0)))
-      j.info(t, startsAt(drain, j.id), starts.get(j.id).getOrElse(-1), wait.0, wait.1))
+      j.info(t, startsAt(drain, j.id, starts), starts.get(j.id), wait.0, wait.1))
 
   // Why each queued job waits, in full (`needText`), by id: the reason, and for one that waits for
   // units or memory what it needs and what is free, and the running job whose end is expected to let
-  // it start, with when on the local clock (`~16:30`).
+  // it start, with when it is expected to start on the local clock (`~16:30`, `~16:30?` for a guess,
+  // `~now`): as `starts` reckons it, which is what the ETA column counts down to, else as the
+  // scheduler expects it (`waitStart`).
   // With each, the running job whose end is expected to let it start (0 where none is said).
-  waitsOf(t: long, outside: Outside, whys: Vector[(long, int, Why)]) -> Map[long, (string, long)]
+  waitsOf(
+      t: long,
+      outside: Outside,
+      whys: Vector[(long, int, Why)],
+      starts: Map[long, marshal.StartEta]
+  ) -> Map[long, (string, long)]
     val b = budgetNow()
     val started = running.map(j -> startedOf(j, t, b)).toVector
     val waiting = eligible().map(j -> waitingOf(j, t, b))
@@ -2276,10 +2291,10 @@ class Daemon(
     val out = MutableMap[long, (string, long)]()
     for (id, _, why) in whys
       val need = needs.find(n -> n.0 == id).map(n -> n.1)
-      val at = need.filter(n -> n.at < long.MaxValue).map(
-        n -> if n.at <= t then "~now" else "~" + time.epochMillis(
-          wall + (n.at - t)
-        ).atZone(zone).format("hh:mm")
+      val at = need.filter(n -> n.at < long.MaxValue).flatMap(n -> marshal.waitStart(starts.get(id), n.at - t)).map(
+        s -> (if s.ms <= 0 then "~now" else "~" + time.epochMillis(wall + s.ms).atZone(zone).format("hh:mm")) + (
+          if s.guess then "?" else ""
+        )
       ).getOrElse("")
       out(id) = (marshal.needText(why, need, at), need.map(n -> n.waitsOn).getOrElse(0))
     out.toMap
@@ -2318,15 +2333,10 @@ class Daemon(
 
   // How long each queued job is expected to wait before it starts, by id, where that can be
   // reckoned from the running jobs' expected ends (eta.avin).
-  startsIn(t: long, outside: Outside, whys: Vector[(long, int, Why)]) -> Map[long, long]
+  startsIn(t: long, outside: Outside, whys: Vector[(long, int, Why)]) -> Map[long, marshal.StartEta]
     val runningNow = running.map(j ->
-      marshal.EtaRunning(
-        chargeOf(j),
-        holds(j),
-        j.spec.landing,
-        j.spec.quick,
-        marshal.etaLeft(j.info(t)).ms
-      )).toVector
+      val left = marshal.etaLeft(j.info(t))
+      marshal.EtaRunning(chargeOf(j), holds(j), j.spec.landing, j.spec.quick, left.ms, left.late || left.guess)).toVector
     val queuedNow = whys.map(w ->
       val j = jobs(w.0)
       marshal.EtaQueued(
@@ -2337,7 +2347,8 @@ class Daemon(
         j.spec.quick,
         w.1,
         w.2,
-        j.etaBasis.map(b -> b.ms).getOrElse(-1)
+        j.etaBasis.map(b -> b.ms).getOrElse(-1),
+        j.etaBasis.exists(b -> b.guess)
       ))
     val b = budgetNow()
     val used = running.filter(j -> marshal.isPolite(b) || !j.spec.quick).map(j -> chargeOf(j)).sum + outside.units
@@ -2367,9 +2378,13 @@ class Daemon(
       marshal.fairness(config, time.now().epochMicros)
     ).map(d -> (d.0, wall + (d.1 - t)))
 
-  // When the job `id` is expected to start, if it is the one the machine drains for (`drain`); 0
-  // otherwise.
-  startsAt(drain: Option[(long, long)], id: long) -> long = drain.filter(d -> d.0 == id).map(d -> d.1).getOrElse(0)
+  // When the job `id` is expected to start (wall-clock milliseconds), if it is the one the machine
+  // drains for (`drain`): as `starts` reckons it, which counts a job past its estimate by how long
+  // it is reckoned to go on, else as the scheduler expects it; 0 otherwise.
+  startsAt(drain: Option[(long, long)], id: long, starts: Map[long, marshal.StartEta]) -> long =
+    drain.filter(d -> d.0 == id).map(
+      d -> starts.get(id).map(s -> time.now().epochMillis + s.ms).getOrElse(d.1)
+    ).getOrElse(0)
 
   usage() -> Usage = usageWith(slots.map(ts ->
     ts.lock()
@@ -2385,13 +2400,13 @@ class Daemon(
     val drain = drainExpected(t, outside.getOrElse(marshal.NoOutside))
     val whys = queuedWhys(t, outside.getOrElse(marshal.NoOutside))
     val starts = startsIn(t, outside.getOrElse(marshal.NoOutside), whys)
-    val waits = waitsOf(t, outside.getOrElse(marshal.NoOutside), whys)
+    val waits = waitsOf(t, outside.getOrElse(marshal.NoOutside), whys, starts)
     val queued = whys.map(
       w -> QueuedJob(
         jobs(w.0).info(
           t,
-          startsAt(drain, w.0),
-          starts.get(w.0).getOrElse(-1),
+          startsAt(drain, w.0, starts),
+          starts.get(w.0),
           waits.get(w.0).map(x -> x.0).getOrElse(""),
           waits.get(w.0).map(x -> x.1).getOrElse(0)
         ),
@@ -2732,7 +2747,8 @@ class Daemon(
       j.heldMs,
       if j.held then wall(j.heldAt) else 0,
       j.heldBeforeQueue,
-      if j.placed == j.arrived then 0 else j.placed
+      if j.placed == j.arrived then 0 else j.placed,
+      j.state == "running" && j.spareRoom
     )
     SavedState(
       reportedVersion(),
@@ -2805,6 +2821,7 @@ class Daemon(
       job.waitSince = if sj.waitSince > 0 then mono(sj.waitSince) else mono(sj.submittedAt)
       job.amended = sj.amended
       job.keepsPlace = sj.keepsPlace
+      job.spareRoom = sj.spareRoom
       job.pausedMs = sj.pausedMs
       // a paused job's processes stay stopped across the restart, and its clock with them
       job.paused = sj.pausedAt > 0

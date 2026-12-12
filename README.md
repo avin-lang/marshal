@@ -237,8 +237,10 @@ STATE, KIND, UNITS, USED, RESV, STARTED, ELAPSED, ETA, OWNER, FROM, LABEL and CO
 A queued job's STATE says why it waits, as `queued (<reason>)`, in full: a job short of units or
 memory says what it needs, what is free, and the running job whose end is expected to let it start,
 with when on the local clock — `queued (needs 3 units, 1 free; waits for 7263, ~16:30)`,
-`queued (draining: needs 30G, 24G free; waits for 7263, ~16:30)` (`~now` for a job already past its
-estimate). A draining job, landing ones included, always says what it waits for: the running job,
+`queued (draining: needs 30G, 24G free; waits for 7263, ~16:30)`. The time is the job's expected
+start as the ETA column reckons it, `~16:30?` where that is a guess (a job it waits for is past its
+estimate, and is reckoned to go on as its ETA says); a wait on a job past its estimate with no ETA
+says no time. A draining job, landing ones included, always says what it waits for: the running job,
 else `waits for take-slot`, else that no running job's end frees enough. `status <id>` says the
 same, and `status --json` gives it as `wait_text`, with the running job as `waits_on`. `ls --compact`
 and `top`'s table keep the short words (`no units`, `draining on 7263`) so a line fits; `top`'s log pane
@@ -317,7 +319,7 @@ for the load. Time held is not waiting: a job held now shows how long it has bee
 (`h5m00s`), and once released `w` again with its wait leaving the hold out (`held_ms` in `--json`,
 and `status <id>` adds `, held 5m00s`); ETA a running job's expected time left (`~6m`; `+~4m` once
 past its expected duration; `~6m?` where that is a guess) or a queued job's expected start
-(`in ~3m`), `-` where not known (Durations and ETAs); OWNER who the job is
+(`in ~3m`, `in ~3m?` where that is a guess), `-` where not known (Durations and ETAs); OWNER who the job is
 for; FROM where its units, memory and deadline came from, as `units/memory/deadline` (see
 [How marshal learns](#how-marshal-learns)): `dir` (its command in its directory), `cmd`, `norm`
 (its command made alike, in its project), `proj` (its kind in its project), `given`, `def` (a
@@ -750,7 +752,15 @@ ends: nothing polls.
   before the drain began is expected to end at the later of its estimate's end and half as long
   again as it has run so far, held to its deadline (a job 9 minutes into a 3m45s estimate is
   expected 4m30s from now, not at its deadline an hour on); one started since (backfilled) that runs
-  past its estimate may end at any moment, so once the drain waits on it nothing more backfills. A
+  past its estimate may end at any moment, so once the drain waits on it nothing more backfills.
+  Three rules keep a drain from being put off for ever by jobs that run longer or use more than
+  they said. The room a job took as spare stays taken until that job has really ended, however far
+  past its estimate it is: it is never given to a second job while the first still runs. Should the
+  drained job come to wait for a job in spare room after all (it uses more than it weighs, or a
+  landing job took the room), that job's end, which may be its whole deadline away, gives nobody
+  time to backfill in. And once a drain has gone on longer than `drain_after` again (the job has
+  waited more than twice the bound), nothing backfills at all: the drained job waits only for the jobs
+  running by then, and the units they free stay free for it. A
   job overtaking a blocked head before any drain is counted the same way: a guessed short job does
   not overtake. `status --json` gives every job's `expected_ms` and `duration_learned`, and the drained
   job's `expected_start_at`. `ls` shows the drained job
@@ -1062,14 +1072,20 @@ or, where none did, half what it has run; never more than its deadline leaves, s
 stops it. A queued job's expected start is reckoned from the running jobs' expected ends, late ones
 included: the jobs of each lane, in
 queue order, each start at the earliest end after which its units and memory fit beside what runs
-and what is reckoned to start before it (`in ~3m`, and to the hour from an hour on, `in ~2h`). Where
+and what is reckoned to start before it (`in ~3m`, and to the hour from an hour on, `in ~2h`). The
+jobs that wait for a drained job are reckoned after it, wherever the queue has them. A start is
+marked `?` (`in ~3m?`) where it is a guess: it would not hold without the end of a job that is past
+its estimate or runs on a guessed one, or it follows a queued job whose own start or duration is a
+guess. A drained job's wait (`waits for 7263, ~16:30`) and its `expected_start_at` say this same
+reckoned start. Where
 a start waits on an end that is not known (a running job whose command has no learned duration), or
 on what no duration measures (take-slot, the load, an exclusive job, a held queue, a low disk), that
 job and every one behind it in its lane have none (`-`); a held job is passed over. `ls` and `top`
 show both in ETA; `status --json` gives `duration_from` (`cmd+dir`, `cmd`, `norm+project`,
 `kind+project`, `kind` or `none`), a
 running job's `eta_ms` (with `eta_late` and `eta_guess` where true) and a queued job's
-`starts_in_ms` (from when the daemon answered), each where it is known.
+`starts_in_ms` (from when the daemon answered; with `starts_guess` where true), each where it is
+known.
 
 ### Deadlines
 

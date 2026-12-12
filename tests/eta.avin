@@ -7,7 +7,7 @@ module tests
 // something no duration measures stands in the way; and the evaluation that chose the rules, over
 // fixed histories.
 import dev.avinlang.marshal
-import dev.avinlang.marshal.{Budget, EtaBasis, EtaLeft, EtaQueued, EtaRunning, JobInfo, LearnedDuration, Why}
+import dev.avinlang.marshal.{Budget, EtaBasis, EtaLeft, EtaQueued, EtaRunning, JobInfo, LearnedDuration, StartEta, Why}
 
 private val Min: long = 60000
 
@@ -81,7 +81,7 @@ private runningEta(
     etaGuess = guess
   )
 
-private queuedJob(startsIn: long, eta: long = -1) -> JobInfo =
+private queuedJob(startsIn: long, eta: long = -1, guess: bool = false) -> JobInfo =
   JobInfo(
     2,
     "build",
@@ -99,7 +99,8 @@ private queuedJob(startsIn: long, eta: long = -1) -> JobInfo =
     "/l",
     None,
     startsInMs = startsIn,
-    etaMs = eta
+    etaMs = eta,
+    startsGuess = guess
   )
 
 @test(
@@ -247,6 +248,12 @@ etaColumn()
   assertEq(marshal.etaColumn(queuedJob(5 * Min)), "in ~5m")
   assertEq(marshal.etaColumn(queuedJob(5 * Min), 2 * Min), "in ~3m")
   assertEq(marshal.etaColumn(queuedJob(-1)), "-")
+  // a start that is a guess is marked as a running job's guessed ETA is, counting down as any other
+  assertEq(marshal.etaColumn(queuedJob(5 * Min, guess = true)), "in ~5m?")
+  assertEq(marshal.etaColumn(queuedJob(5 * Min, guess = true), 2 * Min), "in ~3m?")
+  assertEq(marshal.etaColumn(queuedJob(30000, guess = true)), "in <1m?")
+  assertEq(marshal.etaColumn(queuedJob(150 * Min, guess = true)), "in ~3h?")
+  assertEq(marshal.etaColumn(queuedJob(-1, guess = true)), "-")
 
 private val etaBudget: Budget = Budget(48, 16 * G)
 
@@ -264,6 +271,130 @@ private waitingEta(
     quick: bool = false
 ) -> EtaQueued = EtaQueued(id, units, memory, landing, quick, position, why, expected)
 
+// How long each queued job is reckoned to wait, without whether that is a guess.
+private startsMs(
+    budget: Budget,
+    used: int,
+    memory: long,
+    running: Vector[EtaRunning],
+    queued: Vector[EtaQueued]
+) -> Map[long, long]
+  val starts = marshal.startEstimates(budget, used, memory, running, queued)
+  starts.keys.toVector.map(id -> (id, starts(id).ms)).toMap
+
+@test(
+  "a start is a guess when it would not hold without a late or guessed job's end, and so is every start that rests on it"
+)
+startGuesses()
+  val queued = [waitingEta(1, 8, 1, Why.NoUnits, Min), waitingEta(2, 48, 2, Why.Behind(1), Min)]
+  // every unit is held by a job on its estimate: both starts are firm
+  val firm = marshal.startEstimates(etaBudget, 48, 0, [runEta(48, 5 * Min)], queued)
+  assertEq((firm.get(1), firm.get(2)), (Some(StartEta(5 * Min)), Some(StartEta(6 * Min))))
+  // the same job past its estimate, or on a guessed one: a guess, and so is the start behind it
+  val weak = marshal.startEstimates(etaBudget, 48, 0, [EtaRunning(48, 0, false, false, 5 * Min, true)], queued)
+  assertEq((weak.get(1), weak.get(2)), (Some(StartEta(5 * Min, true)), Some(StartEta(6 * Min, true))))
+  // a late job whose units the start does not need leaves it firm: 8 fit once the firm 8 end
+  val beside = marshal.startEstimates(
+    etaBudget,
+    48,
+    0,
+    [runEta(8, 5 * Min), EtaRunning(40, 0, false, false, 2 * Min, true)],
+    [waitingEta(1, 8, 1, Why.NoUnits, Min)]
+  )
+  assertEq(beside.get(1), Some(StartEta(2 * Min, true)))
+  val unneeded = marshal.startEstimates(
+    etaBudget,
+    48,
+    0,
+    [runEta(8, 2 * Min), EtaRunning(40, 0, false, false, 5 * Min, true)],
+    [waitingEta(1, 8, 1, Why.NoUnits, Min)]
+  )
+  assertEq(unneeded.get(1), Some(StartEta(2 * Min)))
+  // a queued job whose own duration is a guess starts firmly; what needs its units after it does not
+  val guessed = marshal.startEstimates(
+    etaBudget,
+    48,
+    0,
+    [runEta(48, 5 * Min)],
+    [EtaQueued(1, 48, 0, false, false, 1, Why.NoUnits, Min, true), waitingEta(2, 8, 2, Why.Behind(1), Min)]
+  )
+  assertEq((guessed.get(1), guessed.get(2)), (Some(StartEta(5 * Min)), Some(StartEta(6 * Min, true))))
+  // a job that fits now starts now, a late job beside it or not
+  val atOnce = marshal.startEstimates(
+    etaBudget,
+    40,
+    0,
+    [EtaRunning(40, 0, false, false, 5 * Min, true)],
+    [waitingEta(1, 8, 1, Why.Starting, Min)]
+  )
+  assertEq(atOnce.get(1), Some(StartEta(0)))
+  // the landing lane: behind a late landing job a guess, and behind a queued one of guessed duration
+  val lane = marshal.startEstimates(
+    etaBudget,
+    0,
+    0,
+    [EtaRunning(8, 0, true, false, 4 * Min, true)],
+    [waitingEta(3, 8, 1, Why.LaneBusy, Min, landing = true)]
+  )
+  assertEq(lane.get(3), Some(StartEta(4 * Min, true)))
+  val laneQueue = marshal.startEstimates(
+    etaBudget,
+    0,
+    0,
+    [runEta(8, 4 * Min, landing = true)],
+    [
+      EtaQueued(3, 8, 0, true, false, 1, Why.LaneBusy, Min, true),
+      waitingEta(4, 8, 2, Why.LaneBusy, Min, landing = true)
+    ]
+  )
+  assertEq((laneQueue.get(3), laneQueue.get(4)), (Some(StartEta(4 * Min)), Some(StartEta(5 * Min, true))))
+
+@test("the jobs that wait for a draining job start after it, though the queue has them ahead of it")
+startsBehindDrain()
+  // 40 of 48 quarters end in 10 minutes; the draining job (third in the queue) needs all 48 and runs
+  // 5; the jobs ahead of it in the queue would fit now, and wait for it
+  val queued = [
+    waitingEta(1, 4, 1, Why.DrainingFor(3), Min),
+    waitingEta(2, 4, 2, Why.DrainingFor(3), Min),
+    waitingEta(3, 48, 3, Why.Draining, 5 * Min),
+    waitingEta(4, 4, 4, Why.DrainingFor(3), Min)
+  ]
+  val got = startsMs(etaBudget, 40, 0, [runEta(40, 10 * Min)], queued)
+  assertEq(got.get(3), Some(10 * Min))
+  assertEq((got.get(1), got.get(2), got.get(4)), (Some(15 * Min), Some(15 * Min), Some(15 * Min)))
+  // without a drain the queue's order stands
+  val plain = startsMs(
+    etaBudget,
+    40,
+    0,
+    [runEta(40, 10 * Min)],
+    [waitingEta(1, 4, 1, Why.Starting, Min), waitingEta(3, 48, 2, Why.NoUnits, 5 * Min)]
+  )
+  assertEq((plain.get(1), plain.get(3)), (Some(0), Some(10 * Min)))
+  // a draining job whose start is not known leaves those behind it without one
+  val unknown = startsMs(etaBudget, 40, 0, [runEta(40, -1)], queued)
+  assertEq((unknown.get(1), unknown.get(3)), (None, None))
+
+@test("a guessed start crosses the protocol: starts_guess only beside a start and only where true")
+startsGuessProtocol()
+  val guess = marshal.encodeJob(queuedJob(5 * Min, guess = true))
+  assertEq(guess.get("starts_guess").flatMap(v -> v.asBool), Some(true))
+  val back = marshal.decodeJob(guess).ok.get
+  assertEq((back.startsInMs, back.startsGuess), (5 * Min, true))
+  val firm = marshal.encodeJob(queuedJob(5 * Min))
+  assertEq(firm.get("starts_guess"), None)
+  assertEq(marshal.decodeJob(firm).ok.get.startsGuess, false)
+  // no start, nothing to call a guess
+  assertEq(marshal.encodeJob(queuedJob(-1, guess = true)).get("starts_guess"), None)
+
+@test("a wait says the reckoned start; without one, what the scheduler expects, and no time once that is due")
+waitStarts()
+  assertEq(marshal.waitStart(Some(StartEta(4 * Min, true)), 0), Some(StartEta(4 * Min, true)))
+  assertEq(marshal.waitStart(Some(StartEta(0)), 9 * Min), Some(StartEta(0)))
+  assertEq(marshal.waitStart(None, 9 * Min), Some(StartEta(9 * Min)))
+  assertEq(marshal.waitStart(None, 0), None)
+  assertEq(marshal.waitStart(None, -Min), None)
+
 @test("a queued job starts when enough running jobs have ended for its units; the next one after it, beside it")
 startsInOrder()
   // 40 of 48 quarters run: 24 end in 5 minutes and 16 in 8
@@ -273,7 +404,7 @@ startsInOrder()
     waitingEta(11, 16, 2, Why.Behind(10), 3 * Min),
     waitingEta(12, 40, 3, Why.Behind(10), Min)
   ]
-  val got = marshal.startEstimates(etaBudget, 40, 0, runs, queued)
+  val got = startsMs(etaBudget, 40, 0, runs, queued)
   // 10 fits once the first ends; 11 then fits beside 10 at once; 12 needs 40 free: after 10 ends at 15
   assertEq(got.get(10), Some(5 * Min))
   assertEq(got.get(11), Some(5 * Min))
@@ -281,7 +412,7 @@ startsInOrder()
 
 @test("a job that fits now starts in no time, and one held by hand is passed over and gets no start")
 startsNowAndHeld()
-  val got = marshal.startEstimates(
+  val got = startsMs(
     etaBudget,
     0,
     0,
@@ -294,7 +425,7 @@ startsNowAndHeld()
 @test("an end that is not known stops the reckoning: that job and every one behind it have no start")
 unknownEnds()
   // the running job's duration is not its command's own
-  val blocked = marshal.startEstimates(
+  val blocked = startsMs(
     etaBudget,
     48,
     0,
@@ -303,7 +434,7 @@ unknownEnds()
   )
   assertEq(blocked, Vector[(long, long)]().toMap)
   // a queued job of unknown duration starts, but what needs its units after it does not
-  val after = marshal.startEstimates(
+  val after = startsMs(
     etaBudget,
     40,
     0,
@@ -316,7 +447,7 @@ unknownEnds()
 @test("a job waiting for what no duration measures has no start, nor has any job behind it")
 unreckonable()
   for why in [Why.ForTakeSlot, Why.QueueHeld, Why.Emptying, Why.ForExclusive(3), Why.DiskLow(G), Why.Load(9.0, 4.0, 0)]
-    val got = marshal.startEstimates(
+    val got = startsMs(
       etaBudget,
       0,
       0,
@@ -327,7 +458,7 @@ unreckonable()
 
 @test("memory counts as units do: a job waits for the running jobs whose memory it needs to end")
 startsForMemory()
-  val got = marshal.startEstimates(
+  val got = startsMs(
     etaBudget,
     8,
     12 * G,
@@ -339,7 +470,7 @@ startsForMemory()
 @test("take-slot's units never free in the reckoning; quick jobs neither weigh nor get a start")
 outsideAndQuick()
   // 40 quarters are take-slot's (in `used`, never ending), so 16 do not fit until never
-  val got = marshal.startEstimates(
+  val got = startsMs(
     etaBudget,
     40,
     0,
@@ -351,7 +482,7 @@ outsideAndQuick()
 
 @test("the landing lane runs one job at a time: each queued landing job starts as the one before it ends")
 landingStarts()
-  val got = marshal.startEstimates(
+  val got = startsMs(
     etaBudget,
     0,
     0,
@@ -367,7 +498,7 @@ landingStarts()
   // 2's duration is not known, so 3 has no start
   assertEq(got.get(3), None)
   // a landing job draining for memory waits on what no duration says
-  val draining = marshal.startEstimates(etaBudget, 0, 0, [], [waitingEta(1, 8, 1, Why.Draining, Min, landing = true)])
+  val draining = startsMs(etaBudget, 0, 0, [], [waitingEta(1, 8, 1, Why.Draining, Min, landing = true)])
   assertEq(draining.get(1), None)
 
 @test(
@@ -379,14 +510,14 @@ startsBehindLate()
   val late = marshal.etaLeft(runningEta(30 * Min, 20 * Min, "cmd", deadline = 50 * Min))
   assertEq(late, EtaLeft(15 * Min, true))
   val queued = [waitingEta(1, 8, 1, Why.NoUnits, Min), waitingEta(2, 48, 2, Why.Behind(1), Min)]
-  val got = marshal.startEstimates(etaBudget, 48, 0, [runEta(48, late.ms)], queued)
+  val got = startsMs(etaBudget, 48, 0, [runEta(48, late.ms)], queued)
   assertEq(got.get(1), Some(15 * Min))
   assertEq(got.get(2), Some(16 * Min))
   // 45 minutes in, its deadline leaves 5
   val near = marshal.etaLeft(runningEta(45 * Min, 20 * Min, "cmd", deadline = 50 * Min))
-  assertEq(marshal.startEstimates(etaBudget, 48, 0, [runEta(48, near.ms)], queued).get(1), Some(5 * Min))
+  assertEq(startsMs(etaBudget, 48, 0, [runEta(48, near.ms)], queued).get(1), Some(5 * Min))
   // a late running job in the landing lane holds its lane as long
-  val lane = marshal.startEstimates(
+  val lane = startsMs(
     etaBudget,
     0,
     0,
@@ -396,7 +527,7 @@ startsBehindLate()
   assertEq(lane.get(3), Some(15 * Min))
   // a guessed one's start is reckoned from it as well
   val guessed = marshal.etaLeft(runningEta(2 * Min, 8 * Min, "kind+project"))
-  assertEq(marshal.startEstimates(etaBudget, 48, 0, [runEta(48, guessed.ms)], queued).get(1), Some(6 * Min))
+  assertEq(startsMs(etaBudget, 48, 0, [runEta(48, guessed.ms)], queued).get(1), Some(6 * Min))
 
 // The error of a time-left rule over a history: each run after the third, with the runs before it
 // as history, its expectation their median of five, at 0, 25, 50, 75 and 90 percent of its run;

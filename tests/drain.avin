@@ -190,8 +190,8 @@ drainerStartsOnTime()
         running = running ++ [lr(id, 2, t, 3 * minute)]
     t += minute
   assertEq(started, Some(20 * minute))
-  // one each minute from 0 while it still ended by 20 minutes
-  assertEq(backfilled, 18)
+  // one each minute from 0, until the drain had gone on longer than the bound again (10 minutes)
+  assertEq(backfilled, 11)
 
 @test("a backfilled job that overruns its estimate: once the drain waits on it, nothing more backfills")
 backfillOverrun()
@@ -212,6 +212,154 @@ backfillOverrun()
   )
   // and when B ends, the drainer starts
   assertEq(marshal.schedule(drainBudget, [], tiny, 12 * minute, marshal.NoOutside, fairAt(waitBound)), [long(1680)])
+
+// A running job backfilled into spare room at `startedMs` (`Started.spare`), charged `units`.
+sr(id: long, units: int, startedMs: long, expected: long, memory: long = 0) -> Started =
+  Started(id, units, memory, false, startedMs, expected, false, expected, 0, false, false, true)
+
+@test(
+  "a job in spare room that the drain comes to wait for opens no time to backfill in: only the other jobs' ends do"
+)
+spareJobOpensNoWindow()
+  // A (2 units) ends at 20 minutes. S was let into the 1 unit the drainer (11 of 12) leaves spare,
+  // to run 2 hours, and is measured using 5: the drainer cannot start until S ends
+  val a = lr(10, 2, 0, 20 * minute)
+  val s = sr(11, 5, 0, 120 * minute)
+  val q = [dj(1, 11, 0), lj(2, 2, minute, 60 * minute), lj(3, 2, 2 * minute, 10 * minute)]
+  // the drain is expected when S ends, and says so
+  assertEq(
+    marshal.drainStart(drainBudget, [a, s], q, 0, marshal.NoOutside, fairAt(waitBound)),
+    Some((long(1), 120 * minute))
+  )
+  // but the hour-long job does not backfill on the strength of S's two hours; the 10-minute one, which
+  // ends before A does, still does
+  assertEq(startsAt([a, s], q, waitBound), [long(3)])
+  assertEq(
+    whysAt([a, s], q, waitBound),
+    [(long(1), Draining), (long(2), DrainingFor(1)), (long(3), Starting)]
+  )
+  // the same job backfilled because it was to end first keeps its estimate: the hour-long job fits in
+  // the two hours before it ends
+  assertEq(startsAt([a, lr(11, 5, 0, 120 * minute)], q, waitBound), [long(2), long(3)])
+  // once A has ended only S holds the drain: nothing more backfills, however short
+  val tiny = [dj(1, 11, 0), lj(3, 2, 2 * minute, 1)]
+  assertEq(marshal.schedule(drainBudget, [s], tiny, 21 * minute, marshal.NoOutside, fairAt(waitBound)), [])
+  // a low job is held to the same time
+  val lowJob = (expected: long) -> Waiting(4, 2, 0, false, expected, 3 * minute * 1000, false, expected, low = true)
+  assertEq(startsAt([a, s], [dj(1, 11, 0), lowJob(60 * minute)], waitBound), [])
+  assertEq(startsAt([a, s], [dj(1, 11, 0), lowJob(10 * minute)], waitBound), [long(4)])
+  // memory: S holds 40 of the memory the drainer needs (62 of 64, leaving 2 spare), and A 20 until
+  // 20 minutes; a job of 3 fits now but not the spare room
+  val am = lr(10, 1, 0, 20 * minute, memory = 20 * 1024)
+  val sm = sr(11, 1, 0, 120 * minute, memory = 40 * 1024)
+  val qm = [
+    dj(1, 1, 0, memory = 62 * 1024),
+    lj(2, 1, minute, 60 * minute, memory = 3 * 1024),
+    lj(3, 1, 2 * minute, 10 * minute, memory = 1024)
+  ]
+  assertEq(startsAt([am, sm], qm, waitBound), [long(3)])
+
+@test("the room a spare job took stays taken while it runs, overdue or not: it is not handed out again")
+spareRoomIsSpentOnce()
+  // A (6 of 12 units) ends at 20 minutes; X (3) and Z (1) were let into spare room and are past
+  // their estimates at 5 minutes. The drainer needs 5: when X ends it has them, unless one more goes
+  val a = lr(10, 6, 0, 20 * minute)
+  val x = sr(11, 3, 0, minute)
+  val z = sr(12, 1, 0, minute)
+  val q = [dj(1, 5, 0), lj(2, 1, minute, 120 * minute)]
+  val at5 = (r: Vector[Started]) -> marshal.schedule(
+    drainBudget,
+    r,
+    q,
+    5 * minute,
+    marshal.NoOutside,
+    fairAt(waitBound)
+  )
+  assertEq(at5([a, x, z]), [])
+  // counted by their estimates alone, the two overdue jobs' room would be spare again
+  assertEq(at5([a, lr(11, 3, 0, minute), lr(12, 1, 0, minute)]), [long(2)])
+  // room no spare job has taken is still given: the drainer waits for A and B to 20 minutes, and
+  // of the 7 units it will leave then Z holds one
+  assertEq(at5([a, lr(13, 4, 0, 20 * minute), z]), [long(2)])
+
+@test("once a drain has gone on longer than the bound again nothing backfills, and its start is still said")
+drainedOutStopsBackfill()
+  val r = [lr(10, 8, 0, 60 * minute)]
+  // 2 would take spare units, 3 would end first
+  val q = [dj(1, 6, 0), lj(2, 3, minute, 120 * minute), lj(3, 1, 2 * minute, minute)]
+  val at = (wallMs: long) -> marshal.schedule(drainBudget, r, q, 0, marshal.NoOutside, fairAt(wallMs))
+  assertEq(at(waitBound), [long(2), long(3)])
+  assertEq(at(2 * waitBound), [long(2), long(3)])
+  assertEq(at(2 * waitBound + 1), [])
+  assertEq(at(5 * waitBound), [])
+  assertEq(
+    marshal.waits(drainBudget, r, q, 0, marshal.NoOutside, fairAt(2 * waitBound + 1)).map(w -> (w.0, w.2)),
+    [(long(1), Draining), (long(2), DrainingFor(1)), (long(3), DrainingFor(1))]
+  )
+  assert(marshal.drainStart(drainBudget, r, q, 0, marshal.NoOutside, fairAt(2 * waitBound + 1)).exists(d -> d.0 == 1))
+  // a low job waits as well
+  val low = [dj(1, 6, 0), Waiting(4, 1, 0, false, minute, 3 * minute * 1000, false, minute, low = true)]
+  assertEq(marshal.schedule(drainBudget, r, low, 0, marshal.NoOutside, fairAt(waitBound)), [long(4)])
+  assertEq(marshal.schedule(drainBudget, r, low, 0, marshal.NoOutside, fairAt(2 * waitBound + 1)), [])
+  // the drainer itself starts the moment it fits, however old the drain
+  assertEq(marshal.schedule(drainBudget, [], q, 0, marshal.NoOutside, fairAt(5 * waitBound)).contains(1), true)
+
+@test(
+  "a drainer short of memory starts though short jobs keep arriving and every job runs far past its estimate"
+)
+drainerStartsThroughAStream()
+  // six jobs of 8 (of 64) run, each expected to take a minute and ending in fact at 5, 10 ... 30
+  val first: Vector[long] = [1, 2, 3, 4, 5, 6]
+  var running = first.map(i -> lr(i, 1, 0, minute, memory = 8 * 1024))
+  var realEnd = first.map(i -> (i, i * 5 * minute))
+  var t: long = 0
+  var started: Option[long] = None
+  var streamed = 0
+  while started.isEmpty && t <= 120 * minute
+    val over = realEnd.filter(e -> e.1 <= t).map(e -> e.0)
+    running = running.filter(r -> !over.contains(r.id))
+    // the drainer needs 32; two more jobs arrive each minute, a unit and 8 each, expected to take 2
+    // minutes and taking 40
+    val q = [
+      dj(1680, 2, 0, memory = 32 * 1024),
+      lj(100 + 2 * (t / minute), 1, t + 1, 2 * minute, memory = 8 * 1024),
+      lj(101 + 2 * (t / minute), 1, t + 1, 2 * minute, memory = 8 * 1024)
+    ]
+    val fair = fairAt(waitBound + t)
+    val go = marshal.schedule(drainBudget, running, q, t, marshal.NoOutside, fair)
+    val spare = marshal.spareStarts(drainBudget, running, q, t, marshal.NoOutside, fair)
+    if go.contains(1680) then started = Some(t)
+    for id in go
+      if id != 1680
+        streamed += 1
+        running = running ++ [
+          Started(id, 1, 8 * 1024, false, t, 2 * minute, false, 2 * minute, 0, false, false, spare.contains(id))
+        ]
+        realEnd = realEnd ++ [(id, t + 40 * minute)]
+    t += minute
+  // two take spare room at once and two more the next 8s that free, which is all the room the
+  // drainer leaves spare; nothing after that, so it has its 32 when the last of the first six ends
+  assertEq(streamed, 4)
+  assertEq(started, Some(30 * minute))
+
+@test("the jobs backfilled into spare room are told apart from those that end first")
+spareStartsNamed()
+  // as `backfillIntoSpareUnits`: 2 takes spare units, 4 is short and ends first
+  val r = [lr(10, 8, 0, 20 * minute)]
+  val q = [
+    dj(1, 6, 0),
+    lj(2, 3, minute, 120 * minute),
+    lj(3, 2, 2 * minute, 120 * minute),
+    lj(4, 1, 3 * minute, minute)
+  ]
+  assertEq(marshal.spareStarts(drainBudget, r, q, 0, marshal.NoOutside, fairAt(waitBound)), [long(2)])
+  // a job that both ends first and fits the spare room is one that ends first: it uses none of it
+  val r2 = [lr(10, 4, 0, 20 * minute)]
+  val both = [dj(1, 10, 0), lj(2, 2, minute, minute), lj(3, 2, 2 * minute, 120 * minute)]
+  assertEq(startsAt(r2, both, waitBound), [long(2), long(3)])
+  assertEq(marshal.spareStarts(drainBudget, r2, both, 0, marshal.NoOutside, fairAt(waitBound)), [long(3)])
+  // nothing drains, nothing is in spare room
+  assertEq(marshal.spareStarts(drainBudget, [], [dj(1, 6, 0)], 0, marshal.NoOutside, fairAt(waitBound)), [])
 
 @test(
   "memory counts as units do: a backfilled job fits in memory now and either ends first or fits in the memory left spare"
