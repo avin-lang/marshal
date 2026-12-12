@@ -1,0 +1,554 @@
+# marshal 0.6.0 design record
+
+marshal keeps one machine from running out of memory while many sessions share it, and lets the
+important work go first. This record replaces every earlier decision in `docs/decisions/`: 0.5's
+commands, saved state, protocol and platform code were read only to know what exists and what must
+migrate. Where this record and an older decision disagree, this record holds.
+
+## 1. Purpose and invariants
+
+A job is `command + directory + level + owner + label`. Level is one of `critical > urgent > normal
+> low`. Owner and label describe; they never take part in a decision. **Order** is the total order
+`(level descending, seq ascending)`, where `seq` is the number a job got when it was submitted. "A
+is ahead of B" means A comes first in that order. A job is **eligible** while it is queued, not
+held, and every job in its `--after` has ended as it requires; `eligibleSince` is when it last
+became so.
+
+Each rule below is testable against the scheduler core (section 3) with a fake platform and a fake
+clock, and the e2e ones against a real daemon.
+
+- **I1 Memory fit.** No job starts unless `Σ held(running) + Σ nominated + resv(J) ≤ budget` and the
+  live check (3.3) passes. `held(R) = max(resv(R), measured(R))`.
+- **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
+- **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
+  for longer than one scheduler tick plus the preemption grace. (Such a job is a borrower of J and
+  is preempted the moment J would fit without it.)
+- **I4 First come, first served within a level.** If A is ahead of B, both eligible, and neither
+  borrows, A starts no later than B.
+- **I5 No decision rests on a duration.** The admission function takes no duration, ETA or deadline
+  as input. This is checked structurally: `decide` has no such parameter.
+- **I6 Preemption is minimal.** Preempting for J kills only borrowers of J, only when their removal
+  makes J fit, and never a victim whose survival would still let J fit.
+- **I7 Preemption is at most once.** A job preempted once is never started as a borrower again, so
+  no job is preempted twice.
+- **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
+  Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (5.2).
+- **I9 Deadlines.** A job still running at its deadline gets SIGTERM within one tick and SIGKILL
+  after `kill_grace`.
+- **I10 A lost client loses nothing.** A `marshal run`, `wait` or `top` whose terminal or ssh
+  connection dies leaves its job running; `marshal wait <id>` picks it up again.
+- **I11 Learning is per command.** A job's reservation and deadline come from runs of its own key
+  (4.1) or from the defaults; never from another command's runs.
+- **I12 Description is inert.** Changing a job's owner or label changes no decision.
+
+## 2. Precedents
+
+| Mechanism | Proven in | What made it work there | How marshal keeps that property |
+| --- | --- | --- | --- |
+| Priority levels, strict order | Slurm QOS, LSF queue priority, Kubernetes PriorityClass | A small fixed set of classes; class dominates every other factor | Four levels; order is level then seq, nothing else (no age, no fair share) |
+| Preemption by kill and requeue | Borg (prod vs batch bands), Kubernetes scheduler preemption, Slurm `PreemptMode=REQUEUE` | Victims are strictly lower priority, the scheduler picks a minimal victim set, the freed room is held for the preemptor (Kubernetes "nominated node"), killed work is requeued | Victims are borrowers of the waiting job only (decided: narrower than Kubernetes), minimal set, freed room nominated for the waiting job, victims requeued |
+| Backfill | Slurm backfill | **Every job has an enforced time limit** and is killed at it, so "it will end before the big job can start" is a promise the scheduler keeps | marshal has no enforced short limit, so it does no time-based backfill. Borrowing is space-based and preemptible, which is safe without any duration |
+| Reservation from history | Borg Autopilot, Kubernetes VPA | Per-job history, a high percentile of peaks plus a margin, an OOM raises the limit at once | Per exact command + directory, max of a short window times a margin, a measured overrun raises it at once (section 4) |
+| Two-layer memory admission | Kubernetes: requests vs allocatable at scheduling, kubelet eviction on `memory.available` | Accounting alone misses what runs outside the scheduler; a live threshold catches it | Reservation accounting plus a live check of free memory and pressure (3.3) |
+| Eviction under pressure | kubelet eviction ranking, systemd-oomd (PSI), earlyoom (MemAvailable) | Rank by usage over request, then priority; act on pressure before the kernel OOM killer picks blindly; one action then a pause | Eviction order 3.5; one eviction per `evict_interval` |
+| Containment | systemd scopes, cgroup v2 `memory.max`, `memory.oom.group`, `cgroup.kill` | The kernel accounts and kills the whole tree; nothing escapes by double-forking | Linux: a cgroup per job. macOS: process groups plus tree tracking, stated as weaker (5.2) |
+| Hard time limits vs estimates | Slurm `--time`, LSF `-W` (limit) vs `-We` (estimate), Kubernetes `activeDeadlineSeconds` | The limit kills; the estimate only informs | The deadline kills (section 5); the learned duration only feeds the ETA |
+| Dependencies | Slurm `--dependency=afterok/afterany` | Plain predicates on other jobs' ends | `--after`, `--after-ok`, `--after-any` kept as they are |
+| Watching state | Kubernetes watch with `resourceVersion` | A stream that can resume from a mark after a disconnect | `events --follow --since`, `wait --until`, kept |
+| Remote use | Slurm login nodes, tmux, htop | ssh is the authentication and transport; the tool is a plain terminal program | ssh to the host and run the CLI; the HTTP API is read-only (section 7) |
+
+**What 0.5 copied without the property that makes it work.**
+
+- *Backfill without enforced limits.* 0.5 let jobs start ahead of a waiting job when their learned
+  duration said they would end first, but nothing ended them at that duration; their deadline was
+  several times longer. The urgent 20G gate waited on three "7s" jobs that ran 210s.
+- *Learning by a chain of fallback keys.* Borg Autopilot learns per job. 0.5 fell back to a kind in a
+  project, or a command with its numbers made alike, so a never-seen command inherited a neighbour's
+  7s / 0.8G / 2.5 units.
+- *CPU as a hard admission resource.* Kubernetes treats CPU as compressible and memory as not. 0.5
+  refused starts on units while memory sat free, and learned units from over-read samples.
+- *Aging that reorders classes.* `drain_after` and `low_promote_after` turned waiting time into
+  priority, so the order depended on a clock rather than the levels.
+- *A second priority system.* `reserve --owner` and the quick lane each bypassed the order by their
+  own rule; the quick lane admitted by a guessed duration outside the budget.
+- *Pause as a way to make room.* SIGSTOP frees processors, not memory, and stopped the deadline's
+  clock, so a paused job held its reservation indefinitely.
+
+## 3. Admission and order
+
+### 3.1 State the core sees
+
+```
+Job      { id, seq, level, resv, exclusive, held, after, eligibleSince,
+           noBorrow: bool,            // set when preempted or evicted once
+           state: queued | waiting | running | stopping | ended }
+Running  { job, startedAt, measured, borrower: bool }
+Reading  { pressure: normal | warn | critical | unknown, available, swapGrowth }
+Config   { budget (polite applied), memFloor, killFloor, evictInterval }
+```
+
+`borrower` is recorded at start: true when some eligible job ahead was waiting. R is
+**preemptible by J** iff `R.borrower && J ahead of R && J.eligibleSince < R.startedAt`.
+`nominated` maps a waiting job to the memory freed for it by preemption, held until it starts.
+
+### 3.2 One pass
+
+The daemon runs `decide` on every event (submit, end, release, amend, measurement) and every 2s.
+`decide` is pure: it returns actions, the daemon carries them out.
+
+```
+decide(jobs, running, nominated, reading, cfg) -> actions:
+  if reading.pressure == critical or reading.available < cfg.killFloor:
+      return evictOne()                              // 3.5; nothing starts this pass
+  if reading.pressure == warn: return []             // I2
+  blockedAhead = false                               // some eligible job ahead does not fit
+  for J in eligible jobs, by order:
+      if J.noBorrow and blockedAhead: continue       // anti-churn: it never borrows again
+      if fits(J, room(excluding J's own nomination)):
+          start(J, borrower = blockedAhead); continue
+      if not blockedAhead:                           // only the first blocked job preempts
+          V = minimalVictims(J)
+          if V != none: preempt(V); nominate(J, Σ held(V))
+      blockedAhead = true                            // later jobs may still borrow what is left
+  return actions
+
+fits(J, room) = accounting(J) and live(J) and diskOk and exclusiveOk(J)
+  accounting(J) = Σ held(running) + Σ nominated(others) + J.resv ≤ cfg.budget
+  exclusiveOk(J) = no exclusive job running and (not J.exclusive or nothing running)
+
+minimalVictims(J):
+  C = running R preemptible by J, ordered: lowest level first, then newest startedAt first
+  take a prefix of C until fits(J) holds with that prefix's held memory removed
+      (and, for the live check, its measured memory added back to available)
+  if no prefix makes J fit: return none              // never preempt speculatively
+  for each victim in the prefix, in reverse: spare it if J still fits without killing it   // I6
+  return the prefix
+```
+
+Only the first blocked job in order may preempt in a pass. A later blocked job waits for the next
+pass, so two waiting jobs never kill on one another's behalf. Victim order is "lowest level, then
+newest": newest start loses the least work and is the cheapest proxy for it that needs no
+duration; level comes first so a low probe goes before a normal build.
+
+**Preempt** = SIGTERM to the whole job, SIGKILL after `preempt_grace`, then requeue with its seq
+unchanged, `noBorrow = true`, state `queued`, event `preempted` then `requeued`. Its nomination
+holds the room until the waiting job starts, so no borrower refills it during the grace.
+
+### 3.3 The live check
+
+Accounting counts only marshal's jobs. The live check counts the rest of the machine (sessions,
+IDEs, VMs):
+
+```
+live(J) = reading.pressure == normal
+      and reading.available - Σ_running max(0, resv(R) - measured(R)) ≥ J.resv + cfg.memFloor
+```
+
+The subtraction keeps room for what running jobs have reserved but not yet touched. The live check
+can only refuse what accounting allows, never the reverse. `unknown` pressure (a reading that
+fails) counts as `normal` for this rule but is shown in `status` and `top`; a guard that cannot read
+the machine never holds the queue on a guess, as in 0.5. Defaults: `memFloor` 2G, `killFloor` 1G.
+
+### 3.4 Cases
+
+- **Larger than the machine.** `--mem` above the budget is refused at submit (exit 2). A learned
+  peak above the budget is capped at the budget: the job ran once, so it can run alone.
+- **Critical needing the whole machine.** It heads the order. Nothing behind it starts except as a
+  borrower. When the jobs that started before it end, the borrowers are preempted and it starts.
+  Its wait is bounded by the deadlines of the non-borrowers running when it arrived, plus
+  `preempt_grace`.
+- **Two critical jobs.** First come, first served. The second may borrow room the first cannot use
+  yet. If the first then needs that room, the second is preempted and starts again as soon as it
+  fits beside the first, with `noBorrow` set.
+- **Low jobs.** Low jobs borrow like any level. They are first among victims and first in eviction,
+  run at nice 19 (Linux: `cpu.weight` 1), and never age into normal. A low job may wait forever on a
+  busy machine. That is its meaning, as with Slurm's scavenger QOS.
+- **Exclusive.** `--exclusive` reserves the whole budget and starts only when nothing runs; while
+  it runs nothing starts. It is ordered like any job of its level, so a normal exclusive job waits
+  behind urgent work and ahead of later normal work.
+- **Pressure versus reservations.** Accounting may say yes while the live check says no, when
+  something outside marshal holds memory. The job then waits as `blocked (machine: 6G free)`.
+  Preemption for it counts its victims' measured memory as freed.
+
+### 3.5 A running job over its reservation; eviction
+
+A job may use more than it reserved. Admission charges it `held = max(resv, measured)` at once, so
+new starts see the real figure. Kubernetes behaves the same way for a pod over its request. What
+happens next depends on the platform:
+
+- **Linux with cgroups.** Each job has `memory.max = min(budget, max(2 × resv, resv + 8G))` once its
+  reservation is learned (just `budget` while it is a default or given), and `memory.oom.group = 1`.
+  marshal's own subtree has `memory.max = budget`. A runaway job is OOM-killed whole by the kernel;
+  its `memory.events` `oom_kill` count makes the outcome `oom`. Inside marshal's subtree the kernel
+  picks its victim, which `oom_score_adj` steers: low 1000, normal 500, urgent 200, critical 0.
+- **Every platform, by marshal.** When pressure is `critical` or available memory falls below
+  `killFloor`, `evictOne` kills one job, ranked as follows. First, jobs whose measured memory is
+  over their reservation: lowest level first, then largest excess. Then borrowers: lowest level,
+  then newest. Then the rest: lowest level, then newest. After an eviction nothing more is evicted
+  for `evict_interval` (10s), so the kernel can reclaim. systemd-oomd waits the same way after
+  acting.
+- **macOS** has only the second layer. Jetsam may kill a process outside marshal before marshal's
+  next 2s sample, and nothing stops a job between samples.
+
+An evicted or `oom` job is requeued once, in its place, with `noBorrow` and its reservation raised
+to `peak × 1.25`. A second eviction or OOM ends it for good (outcome `evicted` or `oom`).
+
+## 4. Learning
+
+### 4.1 Key
+
+The key is `signature + "\n" + place`.
+
+- **signature** is the argv exactly, joined with NUL. There is no normalising of numbers, no script
+  stripping, and no kind.
+- **place** is where the job ran. Inside a git repository it is the repository's identity (the
+  absolute path of `git rev-parse --git-common-dir`) plus the path within the worktree. Outside one
+  it is the absolute canonical directory. So `~/dev/sysl-lang/sysl-fix-x/compiler` and
+  `~/dev/sysl-lang/sysl/compiler` share a key. The same command at the same place in the same
+  repository is the same work, and agents work in fresh worktrees. Keyed on the raw directory,
+  nearly every agent job would be never-seen. This is the one deliberate widening of "exact
+  directory", and it is listed in section 10.
+
+### 4.2 What is learned, and for what
+
+| Learned | From | Used for |
+| --- | --- | --- |
+| peak memory | each run's measured peak (5.1) | the reservation: admission |
+| peak cores (p90 of 2s samples) | CPU time deltas | display only (`top`, `ls`) |
+| duration | successful runs' wall time | ETA display and the learned deadline only |
+
+At most 20 entries are kept per key. A run counts if it ended by exiting, at any exit status, after
+at least 10s. A run that was killed, preempted, evicted or timed out gives only a lower bound: its
+peak is recorded only when it is above the current reservation.
+
+**Reservation.** For `n` usable peaks among the last 10:
+
+```
+n = 0      : default_mem (8G)                     // never borrowed from another key
+n in 1..2  : max(peaks) × 1.5, at least max + 1G
+n ≥ 3      : max(peaks) × 1.25, at least max + 512M
+then       : rounded up to 256M, capped at budget; --mem replaces it for this job
+```
+
+Max over a short window instead of a percentile: with ten samples p95 is the max, and an under-
+reservation costs far more than an over-reservation. Autopilot sets a high percentile for the same
+reason.
+
+**Self-correction.** A measured peak above the reservation does three things at once: it raises
+the live charge (3.5), it is recorded as a lower bound even if the run is later killed, and so the
+next run of the key reserves at least `peak × 1.25`. Downward, the reservation falls as old peaks
+leave the 10-run window. A single spike is forgotten after 10 runs; a real drop takes effect after
+10 runs. `--external` jobs reserve exactly `--mem` and are never learned.
+
+## 5. Deadlines
+
+```
+deadline(J) = J.given                                       // --deadline
+           ?: n ≥ 3: max(10m, 3 × median(d), 1.5 × max(d))  // d: last 10 successful durations
+           ?: n in 1..2: max(30m, 4 × max(d))
+           ?: default_deadline (2h)
+after a timeout of this key: next deadline ≥ 1.5 × the deadline hit, until a success; at most 24h
+```
+
+The duration only ever sets this limit and the ETA. Nothing else reads it (I5).
+
+**What kills, and when.** The daemon's deadline timer is the only time-based killer. At the
+deadline it takes a stack sample (5.3), sends SIGTERM to the whole job, and sends SIGKILL after
+`kill_grace` (30s). The outcome is `timeout`. `--quiet-timeout` kills the same way when the log has
+been silent for that long (outcome `quiet`). The other killers are preemption (3.2), eviction and
+OOM (3.5), and `marshal kill`. Each is a distinct outcome in events and history.
+
+## 6. Platforms
+
+### 6.1 The interface
+
+One module, `dev.avinlang.marshal.platform`. The shared types live in `platform.avin`, and each OS
+supplies the functions in `platform.macos.avin` and `platform.linux.avin` (avin reads a file named
+`<name>.<symbol>.avin` only on that system). The manifest's `package.targets` lists `aarch64-macos`,
+`x86_64-linux` and `aarch64-linux`. The libproc/mach `c-libraries` entry carries `if = "macos"`.
+`avin check` then checks every target from one machine.
+
+```
+machine() -> Machine(cpus, memTotal)
+memoryNow() -> Reading(pressure, available, swapUsed)
+spawn(spec: Spawn{argv, dir, env, log, nice, cpuWeight, memMax, oomScoreAdj}) -> Result[Handle, IoError]
+usage(h) -> Usage(memNow, memPeak, cpuNanos, pids)      // the whole tree
+signal(h, sig)                                         // every process of the job
+kill(h)                                                // SIGKILL to all; returns when none is left or after 5s
+reap(h)                                                // releases what spawn made (cgroup, records)
+sample(h, file)                                        // stack sample for timeout and quiet
+containment() -> "cgroup" | "systemd-scope" | "process-group"   // shown in status and version
+noFileLimit(), loadAverage(), diskFree(dir)
+```
+
+Everything above the interface (scheduler, learning, deadlines, protocol) is OS-free, and its tests
+run on a fake platform on every OS. Today's OS-specific code moves behind it: `memory.avin`
+(`proc_pid_rusage` phys_footprint), `cpu.avin` (`host_statistics`, `mach_timebase_info`,
+`proc_pid_rusage` times, `hw.ncpu`), `pressure.avin` (`kern.memorystatus_vm_pressure_level`,
+`vm.swapusage`), `nofile.avin` (`kern.maxfilesperproc`), `exclusive.avin` (`sysctl -n vm.loadavg`,
+`ps -A`) and `stepgroup.avin` (`ps -A -o pid,ppid,pgid,time` for the job tree, killing by group).
+
+### 6.2 macOS (aarch64-macos)
+
+- **Memory**: `ri_phys_footprint` from `proc_pid_rusage` summed over the job's tree. The tree is
+  found by pid/ppid/pgid from one process listing per sample (every 2s), plus every process group
+  the job was ever seen in. *Approximate:* spikes between samples are missed, and a process that
+  leaves the job's groups and is reparented to launchd is lost.
+- **CPU**: `proc_pid_rusage` user and system time; machine ticks from `host_statistics`.
+- **Pressure**: `kern.memorystatus_vm_pressure_level` (1 normal, 2 warn, 4 critical) and swap growth
+  over 60s from `vm.swapusage`. Available memory is free + inactive + purgeable + speculative pages
+  from `host_statistics64`.
+- **Containment and kill**: each job leads its own process group. Signals go to every recorded group
+  and every tree member. *Guaranteed:* all processes that stay in the tree or its groups.
+  *Approximate:* a daemonising process that calls `setsid` and is reparented can escape.
+- **Enforcement**: none by the kernel. marshal's samples and the pressure guard are the only limit.
+  CPU share by `nice` only.
+- **Stack sample**: `/usr/bin/sample`.
+
+### 6.3 Linux (x86_64-linux, aarch64-linux)
+
+Three modes, picked at daemon start, best first, and shown by `marshal status`:
+
+1. **cgroup**: the daemon runs in a cgroup v2 subtree delegated to it. It starts itself through
+   `systemd-run --user --scope -p Delegate=yes`, or runs as a user unit with `Delegate=yes`. It
+   moves itself into `<subtree>/daemon` (the no-internal-process rule) and makes `<subtree>/job-<id>`
+   per job. The child joins the cgroup before exec, by writing its pid to `cgroup.procs` in the spawn
+   helper.
+2. **systemd-scope**: no delegation, but a user systemd is present. Each job runs under
+   `systemd-run --user --scope --unit=marshal-<id> -p MemoryMax=… -p CPUWeight=… --`, and marshal
+   reads that scope's cgroup files.
+3. **process-group**: no cgroup v2 or no user systemd (containers, WSL1, minimal hosts). Same
+   approach as macOS.
+
+| | cgroup / systemd-scope | process-group |
+| --- | --- | --- |
+| Memory | `memory.stat` anon + shmem + kernel sampled every 2s for learning; `memory.peak` (kernel ≥ 5.19) as an upper bound and for display. `memory.current` includes page cache, so it is not learned | PSS from `/proc/<pid>/smaps_rollup` summed over the tree |
+| CPU | `cpu.stat` `usage_usec` | `/proc/<pid>/stat` utime + stime |
+| Pressure | `/proc/pressure/memory`: warn when `some avg10 ≥ 10`, critical when `full avg10 ≥ 20`; available from `MemAvailable` in `/proc/meminfo` | the same |
+| Kill | `cgroup.kill` (kernel ≥ 5.14), else `cgroup.freeze` then SIGKILL every pid in `cgroup.procs`. *Guaranteed:* nothing escapes an unprivileged cgroup | process groups and tree, as on macOS |
+| Enforcement | `memory.max` per job and subtree, `memory.oom.group`, `cpu.weight` by level (1000/500/100/1), `oom_score_adj` by level. *Guaranteed:* marshal's jobs together never exceed the budget | `oom_score_adj` and `nice` only |
+| Stack sample | `eu-stack -p` or `gdb -batch` if installed, else `/proc/<pid>/wchan` and `stack` where readable | the same |
+
+The same `memory.max` rule applies in systemd-scope mode, except that the subtree-wide limit is
+missing; marshal then puts its jobs under one `marshal.slice` with `MemoryMax=budget`.
+`loginctl enable-linger` is required for a user systemd to outlive the ssh session that started it.
+`marshal daemon` says so when it detects a lingerless session.
+
+### 6.4 What all platforms share
+
+Unix socket, process groups, signals, `nice`, `RLIMIT_NOFILE` (raised to the hard limit; the macOS
+cap is `kern.maxfilesperproc`, the Linux cap `/proc/sys/fs/nr_open`), `statvfs` for the disk guard,
+and terminal handling through `tui`. Work on marshal itself (its tests, its builds, its Linux CI)
+runs outside marshal.
+
+## 7. Remote use
+
+**The daemon is per machine and per user, on a Unix socket in `$MARSHAL_HOME`. A user elsewhere
+ssh-es into the host and runs the CLI there.** This is how Slurm users reach a cluster. ssh already
+supplies authentication, encryption and the account, so marshal adds none of its own for writes.
+There is no remote submit over HTTP.
+
+What makes the CLI good over ssh:
+
+- **No TTY, sane output.** Colour only when stdout is a TTY, `TERM` is not `dumb` and `NO_COLOR` is
+  unset. Width comes from `TIOCGWINSZ`, else `$COLUMNS`, else 80. A pipe gets whole rows. Every
+  listing has `--json`. Progress goes to stderr, results to stdout.
+- **`top`** uses the alternate screen and redraws only changed cells, so it stays usable on a slow
+  link. It handles SIGWINCH (as `tui` does now) and restores the terminal on SIGINT, SIGTERM,
+  SIGHUP and exit.
+  - Keys: arrows as both CSI (`ESC [ A`) and SS3 (`ESC O A`, application-cursor mode, which tmux
+    and screen send); Home/End as `ESC [ H`, `ESC [ 1~`, `ESC [ 7~` and `ESC O H` (and the matching
+    End forms); PgUp/PgDn as `ESC [ 5~` and `ESC [ 6~`.
+  - A lone ESC is recognised after 50ms, matching tmux's `escape-time`. Every action also has a
+    plain-letter key; no mouse, function key or Alt chord is required.
+  - Colour is 16- or 256-colour, never 24-bit-only, and readable under `TERM=screen` or
+    `tmux-256color`.
+- **Disconnects** never touch jobs (I10). `run` is submit plus wait; `wait <id>` resumes.
+- **The daemon outlives the login.** macOS: the CLI starts it with `setsid`, detached from the
+  session. Linux: see the lingering note in 6.3.
+
+**HTTP API.** It stays read-only (status, jobs, logs) for a phone or a dashboard. It changes in one
+way: by default it listens on `127.0.0.1`. From another machine you reach it with
+`ssh -L 7177:localhost:7177 host`. `"bind": "0.0.0.0"` in config.json opts back into the LAN, which
+is plain HTTP with a bearer token, as in 0.5. Bonjour is advertised only on a LAN bind: `dns-sd` on
+macOS, `avahi-publish` on Linux where it is installed, otherwise not at all.
+
+## 8. Every existing command and flag
+
+Kinds and job types are dropped. The firm recommendation and its reasons are below the table.
+
+| Command / flag | Verdict | Reason |
+| --- | --- | --- |
+| `submit`, `run` | keep | the core |
+| `--critical` | **new** | the top level (merge trains, patch releases) |
+| `--urgent`, `--low` | keep, as levels | `--low` no longer ages into normal |
+| `--landing` | change: alias of `--critical`, warns; removed in 0.7 | scripts and CLAUDE.md files use it today |
+| `--quick`, `--quick-anyway` | drop: accepted, ignored, warns | a short job fits by memory like any other; the lane admitted by guessed duration outside the budget |
+| `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
+| `--quiet-load` | drop: refused | waiting on load outside marshal blocks every job behind it, for a reason marshal cannot control |
+| `--kind` | drop: accepted, ignored, warns | learning is per command; kinds were the fallback chain that poisoned estimates |
+| `--units`, `--units-exact` | drop: accepted, ignored, warns | CPU is a soft share by level, never admission |
+| `--mem` | change: the reservation exactly, for this job | still learned from; one meaning instead of a "ceiling" |
+| `--mem-exact` | drop: accepted, ignored | `--mem` is exact now |
+| `--external` | keep | work outside the tree reserves exactly `--mem` |
+| `--dir`, `--label`, `--owner` | keep | owner and label stay description only |
+| `--deadline`, `--quiet-timeout` | keep | measured limits, not guesses |
+| `--after`, `--after-ok`, `--after-any` | keep | plain dependencies (Slurm `--dependency`) |
+| `--retries`, `--retry-delay` | drop: refused (exit 2) | retrying on failure is the caller's policy; marshal requeues only what it killed itself. Drops the waiting-to-retry state |
+| `run-type`, `train` | drop: print the replacement, exit 2 | see below |
+| `wait`, `events` | keep | `landing-done` becomes `critical-done` (old name accepted); filter `kind=` becomes `level=`; new events `preempted`, `requeued`, `evicted`, `oom` |
+| `ls` | keep | `--lane` becomes `--level`; `--kind` dropped; columns lose UNITS, KIND, FROM; gain LEVEL and a WHY for each queued job (`blocked (needs 20G, 12G free)`, `behind #12`, `pressure (warn)`, `nominated (preempting #31)`, `after #5`, `held`) |
+| `kill` (+ `--owner`, `--label`, `--all`) | keep | `--include-landing` becomes `--include-critical` |
+| `rerun` | keep; `--quick-anyway` ignored | |
+| `clean` | keep | also removes the `runs/`, `steps/` and `typed/` directories 0.5 left behind |
+| `hold <id>`, `release <id>` | keep | cheap, keeps the job's place |
+| `hold`/`release` with filters, `groups` | drop | they existed to clear the way for urgent work; levels do that |
+| `priority <id> <n>` / `--up` / `--down` | drop | first come, first served within a level; numbers were a third ordering |
+| `priority --urgent` / `--low` | change to `amend <id> --level <l>` | one way to change a level; `top`'s u/w/n keys call it, and `c` is added for critical |
+| `amend` | keep, narrower | queued: `--level`, `--mem`, `--deadline`, `--label`, `--after`; running: `--deadline`, `--label`, `--level` (it changes the job's victim and eviction rank) |
+| `pause` / `resume` with no id | keep | holds or releases the whole queue, for maintenance |
+| `pause <id>` / `resume <id>` | drop | SIGSTOP frees no memory; preemption is the honest form |
+| `polite` | keep | now scales only the memory budget; `polite_schedule` kept |
+| `reserve`, `unreserve` | drop | a second priority system; release work is `--urgent`, trains `--critical` |
+| `tail`, `grep` | keep | |
+| `status` | keep | drops units; adds pressure, available, containment mode, nominations |
+| `history`, `stats` | keep | `--kind` becomes `--level`; `stats` groups by learning key (shown by label) instead of kind |
+| `top` | keep | section 7; meters for memory held, reserved and machine available instead of units |
+| `stop`, `restart` (+ `--wait`, `--force`) | keep | guard: refused while a critical or exclusive job runs |
+| `remote token` / `rotate` | keep | |
+| `version`, `daemon` | keep | `version` also shows the platform and containment mode |
+| take-slot sharing | keep, adapted | take-slot runs are measured live (their pids are in `slot-units/`) and charged `max(measured, default_mem)`; marshal's jobs write their learned cores as units; waiters rank as normal by arrival; critical jobs take `land.lock` |
+| config `units`, `raise_after`, `drain_after`, `low_promote_after`, `load_wait`, `deadline_margin` | drop | warned in `daemon.log`, never fatal, so a 0.5 config still starts |
+| config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind` |
+
+**Recommendation: drop kinds and job types.**
+
+- *Kinds* did three jobs: they keyed fallback learning (now forbidden by I11), they chose default
+  deadlines (now one generous default), and they grouped `stats` (labels do this better). Nothing
+  is left for them to do. A kind kept as decoration would invite the next fallback.
+- *Job types and the runner*: `jobtype`, `runner`, `steps`, `stepgroup`, `snapshot`, the step
+  protocol and the compiled-step cache are a second program inside marshal. They exist to run steps
+  that a shell script runs equally well, and scheduling never needed to know steps. The train
+  becomes `share/marshal/train.zsh`, installed with the formula. It does the git work itself (which
+  is light) and submits its build and test as `marshal run --critical --dir <integration worktree>
+  -- <test command>`. The test command is stable, and its place maps to the repository (4.1), so
+  the gate learns its real peak and deadline on every train, which a train job keyed on its varying
+  branch arguments never could. The train's safety rules (fast-forward only, `-d` never `-D`, no
+  forced worktree removal, deletion only of what landed) move into the script unchanged, along with
+  its tests.
+
+## 9. Migration from 0.5
+
+`marshal restart` on 0.5 hands `state.json` to the 0.6 program. 0.6 reads 0.5's format:
+
+- **Level**: `spec.landing` becomes critical. A job in the urgent band (`urgent_at > 0` or
+  `spec.urgent`) becomes urgent. `spec.low` becomes low. Everything else, quick jobs included,
+  becomes normal. `spec.exclusive` stays exclusive.
+- **Queued and waiting jobs** keep their ids. `seq` follows 0.5's queue order. `held` stays held.
+  Group holds become plain holds. A job waiting to retry is queued now, and its remaining retries are
+  dropped with a line in its log.
+- **Running jobs** are adopted as non-borrowers with their pgid and recorded groups. On Linux they
+  are not in a cgroup, so they are measured and killed in process-group mode until they end. A
+  paused job gets SIGCONT at the handover.
+- **The owner reservation** is dropped, with a line in `daemon.log`. Polite stays, applied to memory.
+- **`memory.json` v6** is renamed `memory.json.v6`, not read. Its keys are kind-prefixed and
+  normalised signatures that cannot be mapped to exact keys. v7 is rebuilt at once from
+  `events.jsonl`, whose ending events record `cmd`, `dir`, `peak_rss`, `run_ms` and `peak_cores`,
+  using 4.1's key. 0.5 already does this for older versions.
+- **`events.jsonl`** is append-only and read as is. In old events `landing: true` reads as critical,
+  `urgent` as urgent, `low` as low, else normal; `kind` is ignored. New events are only added.
+  `rerun` of an old job maps its spec through the same rules.
+- **The CLI** names each removed flag once on stderr and goes on, or refuses with exit 2, exactly as
+  section 8 says. For example: `marshal: --units is ignored since 0.6: memory decides admission and
+  CPU is shared by level`, `marshal: --retries was removed in 0.6: retry in your script`, `marshal:
+  train was removed in 0.6: run share/marshal/train.zsh, which submits its gate as --critical`.
+- **The owner updates the machine CLAUDE.md lines** that teach `--kind`, `--units` and `--landing`.
+  0.6 accepts them, so nothing breaks first.
+
+## 10. Open points for the owner
+
+1. **Do requeued jobs keep their place?** Recommend **yes**: same seq, with `noBorrow`. A
+   preempted job did nothing wrong. Sending it to the back would punish it twice, and it starts only
+   when it is not borrowing anyway.
+2. **Default reservation for a never-seen command.** Recommend **8G** (`default_mem`, about a
+   seventh of 56G). It is roomy enough for most builds. A larger unknown job is caught by the live
+   charge (3.5) and corrected on its first run, and `--mem` states a known need.
+3. **Preemption grace.** Recommend **15s** before SIGKILL. A borrower loses its work either way, so
+   waiting longer only delays the waiting job and the memory it needs. Deadlines keep 30s, for the
+   sample and the job's own cleanup.
+4. **Job types and kinds.** Recommend **drop both** (section 8), and ship the train as a script
+   that runs its gate as a critical marshal job.
+5. **Multi-machine scheduling.** Recommend **not in 0.6**. HTCondor flocking and Slurm need a
+   shared view of every host, plus file systems and credentials 0.6 does not have. A later
+   step-wise path: a client-side `marshal hosts` that reads each host's read-only `/v1/status` and
+   picks one, with the job then submitted there over ssh. That is one queue per machine, chosen by
+   the client.
+6. **Should critical preempt low jobs that are not its borrowers?** Decision 2 limits preemption to
+   borrowers, and the design follows it. Recommend **allowing it for low only**, as Slurm's
+   scavenger QOS does: a probe started on an idle machine can then never hold a merge train for its
+   whole deadline. One rule in `minimalVictims`, behind a config key.
+7. **Repository identity as "directory" in the key (4.1).** Recommend **yes**. Without it every
+   fresh worktree is never-seen and gets the default.
+8. **A cap on concurrent jobs for throughput** (not safety). Recommend **none in 0.6**. Watch
+   `top`'s machine CPU and add `max_running` only if oversubscription proves costly.
+
+## 11. Implementation plan
+
+Each item is one agent's work, on its own branch off dev, gated outside marshal. Items 1–4 come
+first, so the scheduler is tested on both systems before the daemon depends on it. 1 and 4 may run
+in parallel.
+
+1. **Platform interface + macOS implementation.** Add `platform.avin` and `platform.macos.avin`.
+   Move the libproc, mach, sysctl and `ps` code of `memory`, `cpu`, `pressure`, `nofile`,
+   `exclusive` and `stepgroup` behind the interface, with no behaviour change. Add a fake platform
+   for tests. Add `package.targets` and `if = "macos"` on the C library. Tests: the existing
+   measurement tests through the interface; a child that allocates N MB is measured within 10%; a
+   tree of three is killed whole; `avin check` passes for all three targets.
+2. **Linux platform, process-group mode, and Linux CI.** `platform.linux.avin`: `/proc` tree walk,
+   `smaps_rollup` PSS, `/proc/<pid>/stat`, `MemAvailable`, PSI, `nr_open`. CI on x86_64 and aarch64
+   Linux, plus macOS, running the suite outside marshal. Tests: `/proc` and PSI parsing from fixture
+   files; the same allocate, measure and kill e2e as item 1 on Linux.
+3. **Linux cgroup and systemd-scope modes.** Delegated subtree, per-job cgroups joined before exec,
+   `cgroup.kill` with the freeze fallback, `memory.max`, `memory.oom.group`, `cpu.weight`,
+   `oom_score_adj`, the `memory.events` OOM outcome, mode detection and the linger warning. Tests: a
+   double-forking `setsid` child is killed; a job over its `memory.max` ends `oom`; the subtree
+   limit holds with two jobs; detection falls back cleanly when not delegated.
+4. **Scheduler core.** The pure `decide` of section 3: order, fit, live check, borrowing,
+   preemption with minimal victims and nomination, `noBorrow`, exclusive, eviction order. Tests: one
+   per invariant I1–I7 and per case in 3.4; a randomized property test over event sequences checking
+   I1, I3, I4, I6 and I7; the 0.5 incident replayed (an urgent 20G gate and three small normal
+   jobs) where the gate starts as soon as memory allows.
+5. **Learning v7.** The exact key with repository identity, the window, margin and defaults of
+   section 4, lower-bound recording, and `memory.json` v7 rebuilt from `events.jsonl` with v6 set
+   aside. Tests: never-seen gets `default_mem` while a neighbour key is known; an overrun raises the
+   next reservation; a spike decays after 10 runs; two worktrees share a key; the rebuild from a 0.5
+   event log.
+6. **Deadlines.** The formula of section 5, the after-timeout widening, and the kill sequence with
+   sample and grace through the platform. Tests: each branch of the formula; SIGTERM then SIGKILL
+   timing on a job that ignores TERM; `quiet` the same.
+7. **Daemon wiring and state.** Replace lanes, bands, backfill, drain, units, pause-by-id, retries,
+   owner reservations and priorities with the core. Add preempt/requeue/evict/oom actions and
+   events, the new `state.json`, and reading 0.5's `state.json` (section 9). Tests: e2e on macOS
+   and Linux for preemption, eviction under `MARSHAL_TEST_PRESSURE`, restart across 0.5 state, and
+   I10 (kill the client, the job survives).
+8. **CLI and protocol surface.** Every row of section 8, the removed-flag messages and aliases, the
+   `ls`/`status`/`history`/`stats` columns and WHY texts, config key warnings, and rewrites of
+   `protocol.md` and the README. Tests: the usage tests for every kept, changed, ignored and refused
+   flag; `--json` shapes.
+9. **Terminal over ssh.** Colour and width rules for non-TTY output, `top` key decoding (CSI, SS3,
+   tilde forms, ESC timeout), resize, terminal restore on signals, and memory meters. Tests: decoder
+   tables; a pty-driven `top` session under `TERM=screen` and `xterm`, resize included; piped `ls`
+   output carries no escapes.
+10. **Remote API.** Loopback by default, `remote.bind`, level and preemption fields in `Job`, and
+    Bonjour per platform. Tests: refused off loopback by default; a LAN bind answers; fields
+    present.
+11. **Train as a script; job types removed.** `share/marshal/train.zsh` with the train's safety
+    rules, its gate run as `marshal run --critical`. Delete `jobtype`, `runner`, `steps`,
+    `snapshot`, the step protocol and `stock/types`, and keep the tree code that moved to the
+    platform. `clean` removes `runs/`, `steps/` and `typed/`. Tests: the README's throwaway-repo
+    train turned green and red, bisect included, and nothing torn down on a failed push.
+12. **take-slot adaptation.** Measured take-slot runs, units written from learned cores, `land.lock`
+    for critical. Tests: the existing take-slot tests reworked against memory.
+13. **Release 0.6.0** (director): one full gate on the release tree, the Homebrew formula with
+    `train.zsh`, the `brew upgrade` and `marshal restart` from a live 0.5 daemon, then the CLAUDE.md
+    lines.
