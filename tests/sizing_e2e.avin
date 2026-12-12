@@ -1,0 +1,77 @@
+module tests
+
+// In-run sizing (design 3.6) end to end, through the executable under test, with the memory reading
+// given by the test: unlearned jobs that hold the 8G default until they settle, then what they were
+// measured using, so a polite share that held two of them runs four; and a settled job that later
+// grows is the one evicted under pressure, requeued with its peak and a quarter, and nothing else.
+import avin.fs
+
+// A 56G budget, the 8G default, and a short settle window.
+private val SizingConfig: string =
+  "{\"memory\": \"56G\", \"settle_window\": \"6s\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\"}"
+
+// How many of `ids` are running in `home`.
+private runningOf(home: string, ids: Vector[long]) -> int = ids.count(id -> view(home, id).state == "running")
+
+@test("e2e sizing: four small unlearned jobs under a 17G polite share: two run, and all four once they settle")
+sizingPoliteFour()
+  val home = newHome(SizingConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 40 * G)
+  assertEq(m(home, "polite", "0.3").code, 0)
+  val ids = [sleeper(home), sleeper(home), sleeper(home), sleeper(home)]
+  assert(reaches(home, ids(1), "running"), m(home, "ls").out)
+  // before they settle: each holds the 8G default, so the share (16.8G) holds two
+  assertEq(runningOf(home, ids), 2)
+  val first = view(home, ids(0))
+  assertEq(first.resv, 8 * G)
+  assertEq(first.resvFrom, "settling")
+  val ls = m(home, "ls").out
+  assert(ls.contains("8.0G?"), ls)
+  val blocked = "polite: blocked (needs 8.0G; 16G of the 17G polite budget in use)"
+  assert(within(5000, () -> view(home, ids(2)).why == blocked), view(home, ids(2)).why)
+  // once settled each holds 1G, its floor, and every job runs
+  assert(within(60000, () -> runningOf(home, ids) == 4), m(home, "ls").out)
+  assert(within(30000, () -> ids.forall(id -> view(home, id).resvFrom == "settled")), m(home, "ls").out)
+  for id in ids do assertEq(view(home, id).resv, G)
+  assert(eventsOf(home, ids(0)).contains("settled"), eventsOf(home, ids(0)).mkString(","))
+  val status = m(home, "status").out
+  assert(status.contains("held 4.0G"), status)
+  for id in ids do assertEq(m(home, "kill", id.toString()).code, 0)
+
+@test("e2e sizing: a settled job that then grows is evicted under pressure, requeued at its peak and a quarter, alone")
+sizingSpikeEvicted()
+  val home = newHome(
+    "{\"memory\": \"10G\", \"settle_window\": \"4s\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\", \"evict_interval\": \"60s\"}"
+  )
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 40 * G)
+  // small until told to grow, then 1.2G: past the 1G it held when it settled (the size is read at
+  // run time, since perl folds a constant string as it compiles)
+  val program = "$n = 1200; sleep 1 until -e '" + home + "/grow'; $x = 'x' x ($n * 1024 * 1024); sleep 300"
+  val spiker = submitted(home, "--", "perl", "-e", program)
+  assert(reaches(home, spiker, "running"), m(home, "ls").out)
+  assert(within(30000, () -> view(home, spiker).resvFrom == "settled"), m(home, "ls").out)
+  assertEq(view(home, spiker).resv, G)
+  // a job started after it: the newest, so only being over what it settled at puts the spiker first
+  val other = submitted(home, "--mem", "1G", "--", "sleep", "300")
+  assert(reaches(home, other, "running"), m(home, "ls").out)
+  fs.writeText(home + "/grow", "").ok.get
+  assert(within(30000, () -> view(home, spiker).peak > long(1100) * 1024 * 1024), m(home, "ls").out)
+  // its hold followed the peak
+  assert(view(home, spiker).resv >= 2 * long(1100) * 1024 * 1024, m(home, "ls").out)
+  setPressure(home, 4, 0, 256 * 1024 * 1024)
+  assert(within(20000, () -> view(home, spiker).evictions == 1), m(home, "ls").out)
+  setPressure(home, 1, 0, 40 * G)
+  val v = view(home, spiker)
+  assertEq(v.resvFrom, "evicted")
+  assertEq(v.resv, v.peak * 5 / 4)
+  assert(v.state == "queued" || v.state == "running", v.state)
+  val o = view(home, other)
+  assertEq(o.state, "running")
+  assertEq(o.evictions, 0)
+  assertEq(o.preemptions, 0)
+  // it runs again, now holding what it reserved after the eviction, and probes no more
+  assert(reaches(home, spiker, "running"), m(home, "ls").out)
+  assertEq(view(home, spiker).resvFrom, "evicted")
+  for id in [spiker, other] do assertEq(m(home, "kill", id.toString()).code, 0)

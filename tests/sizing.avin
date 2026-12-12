@@ -1,0 +1,141 @@
+module tests
+
+// In-run sizing (design 3.6), without a daemon: a job reserving `default_mem` with nothing learned
+// holds the default until its peak settles, then twice its peak (at least 1G), following the peak
+// upward; learned, given and external reservations are held as they were; what that frees starts
+// queued jobs in the same pass, polite mode's share included; a settled job that grows is evicted
+// first; and which of the daemon's jobs probe their size.
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.protocol.Spec
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Start, Evict, Fixed, Settling, Settled}
+import dev.avinlang.marshal.sched.{Normal, PressureNormal, PressureCritical}
+
+private val szG: long = 1073741824
+private val szM: long = 1048576
+
+// A normal job of `resv` bytes, eligible since 0.
+private szJob(id: long, resv: long) -> Job = Job(id, id, Normal, resv, 0)
+
+// `j` running since 0, measured at `measured` with peak `peak`, sized by `sizing`.
+private szRun(j: Job, measured: long, peak: long, sizing: sched.Sizing, borrower: bool = false) -> Running =
+  Running(j, 0, measured, borrower, false, false, peak, sizing)
+
+private val szCalm: Reading = Reading(PressureNormal, 64 * szG)
+
+@test(
+  "sizing: a settled unlearned job holds twice its peak, at least 1G, and a job that did not fit starts in that pass"
+)
+szSettledHoldStartsQueued()
+  // three jobs probing their size hold the 8G default each: 24G of a 32G budget, so a 9G job waits
+  val ids: Vector[long] = [1, 2, 3]
+  val settling = ids.map(id -> szRun(szJob(id, 8 * szG), 1 * szG, 1536 * szM, Settling))
+  val queued = [szJob(4, 9 * szG)]
+  val cfg = Config(32 * szG)
+  assertEq(sched.decide(queued, settling, [], szCalm, cfg, 100), [])
+  // the first settles at a 1.5G peak and holds 3G: 19G held, and the 9G job starts in the same pass
+  val oneSettled = [szRun(szJob(1, 8 * szG), 1 * szG, 1536 * szM, Settled(1536 * szM))] ++ settling.drop(1)
+  assertEq(sched.holding(oneSettled(0)), 3 * szG)
+  assertEq(sched.held(oneSettled(0)), 3 * szG)
+  assertEq(sched.decide(queued, oneSettled, [], szCalm, cfg, 100), [Start(4, false)])
+  // a tiny job holds the 1G minimum, never less
+  val tiny = szRun(szJob(5, 8 * szG), 8 * szM, 9 * szM, Settled(9 * szM))
+  assertEq(sched.holding(tiny), szG)
+  assertEq(sched.held(tiny), szG)
+
+@test("sizing: a settled job's hold follows its peak upward and never falls below twice it")
+szHoldFollowsPeak()
+  val j = szJob(1, 8 * szG)
+  // settled at 600M (1.2G held); its peak since rose to 3G: it holds 6G, more than the default
+  assertEq(sched.holding(szRun(j, 2 * szG, 3 * szG, Settled(600 * szM))), 6 * szG)
+  assertEq(sched.holding(szRun(j, 5 * szG, 5 * szG, Settled(600 * szM))), 10 * szG)
+  // the measurement falling back does not lower it: it follows the peak, not the measurement
+  assertEq(sched.holding(szRun(j, 100 * szM, 5 * szG, Settled(600 * szM))), 10 * szG)
+  // the live check keeps what it holds but has not touched: 10G held, 1G measured, 9G kept, so a 9G
+  // job with the 2G floor needs 20G available
+  val r = [szRun(j, 1 * szG, 5 * szG, Settled(600 * szM))]
+  val reading = Reading(PressureNormal, 19 * szG)
+  assertEq(sched.decide([szJob(2, 9 * szG)], r, [], reading, Config(64 * szG), 100), [])
+  assertEq(
+    sched.decide([szJob(2, 9 * szG)], r, [], Reading(PressureNormal, 20 * szG), Config(64 * szG), 100),
+    [
+      Start(2, false)
+    ]
+  )
+
+@test("sizing: learned, given and external reservations are held as they were, whatever the job measures")
+szFixedUnchanged()
+  val learned = szRun(szJob(1, 6 * szG), 100 * szM, 120 * szM, Fixed)
+  assertEq(sched.holding(learned), 6 * szG)
+  assertEq(sched.held(learned), 6 * szG)
+  // over its reservation, it is charged what it measures
+  assertEq(sched.held(szRun(szJob(1, 6 * szG), 7 * szG, 7 * szG, Fixed)), 7 * szG)
+  // the daemon sizes only a defaulted reservation by measurement
+  val spec = Spec(["true"], "/tmp")
+  assertEq(daemon.sizingOf(dmJob(spec, "learned")), Fixed)
+  assertEq(daemon.sizingOf(dmJob(spec, "parent")), Fixed)
+  assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", mem = 8 * szG), "given")), Fixed)
+  assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", mem = 8 * szG, external = true), "external")), Fixed)
+  // a defaulted reservation with --mem or --exclusive is not probed either
+  assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", mem = 8 * szG), "default")), Fixed)
+  assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", exclusive = true), "default")), Fixed)
+  assertEq(daemon.sizingOf(dmJob(spec, "evicted")), Fixed)
+  assertEq(daemon.sizingOf(dmJob(spec, "default")), Settling)
+  val settled = dmJob(spec, "default")
+  settled.settledPeak = 300 * szM
+  assertEq(daemon.sizingOf(settled), Settled(300 * szM))
+
+// A daemon job of `spec` whose reservation of 8G came from `from`.
+private dmJob(spec: Spec, from: string) -> daemon.Job =
+  daemon.Job(1, spec, "/dev/null", 0, "normal", "o", "d", "k", 8 * szG, from, 0, "default")
+
+@test("sizing: a job still settling holds the default; it settles after the window once its peak is still")
+szSettling()
+  val w = sched.SettleWindowMs
+  val flat = [szG, szG, szG, szG]
+  // before the window, or with fewer than four samples, it does not settle
+  assert(!sched.settles(0, w - 1, w, flat), "inside the window")
+  assert(!sched.settles(0, w, w, [szG, szG, szG]), "three samples")
+  assert(sched.settles(0, w, w, flat), "a flat peak after the window settles")
+  // a peak still rising more than 10% over the last three samples keeps it settling
+  assert(!sched.settles(0, 4 * w, w, [szG, szG * 12 / 10, szG * 14 / 10, szG * 16 / 10]), "rising")
+  assert(!sched.settles(0, 4 * w, w, [szG, szG, szG, szG * 111 / 100]), "11% over three samples")
+  // only the last three samples count: an older, lower peak does not hold it back
+  assert(sched.settles(0, 4 * w, w, [szG / 2, szG, szG, szG, szG * 11 / 10]), "10% over three samples")
+  // nothing measured yet: it does not settle on a zero
+  assert(!sched.settles(0, 4 * w, w, [0, 0, 0, 0]), "never measured")
+  val r = szRun(szJob(1, 8 * szG), 100 * szM, 100 * szM, Settling)
+  assertEq(sched.holding(r), 8 * szG)
+  assertEq(sched.held(r), 8 * szG)
+
+@test("sizing: polite mode's share is checked against what running jobs hold, and its WHY says so")
+szPoliteHolds()
+  // a 17G polite share; two settling jobs hold 16G, so a third 8G one waits
+  val cfg = Config(17 * szG)
+  val ids: Vector[long] = [1, 2]
+  val two = ids.map(id -> szRun(szJob(id, 8 * szG), 200 * szM, 200 * szM, Settling))
+  val third = szJob(3, 8 * szG)
+  assertEq(sched.decide([third], two, [], szCalm, cfg, 100), [])
+  val why = daemon.whyOf(third, "queued", None, false, szCalm, two, [], None, cfg, None, None, true)
+  assertEq(why, "polite: blocked (needs 8.0G; 16G of the 17G polite budget in use)")
+  // not polite, it says what is free
+  assertEq(
+    daemon.whyOf(third, "queued", None, false, szCalm, two, [], None, cfg, None, None),
+    "blocked (needs 8.0G, 1.0G free)"
+  )
+  // both settle at 200M and hold 1G each: the third starts, then a fourth
+  val settled = ids.map(id -> szRun(szJob(id, 8 * szG), 200 * szM, 200 * szM, Settled(200 * szM)))
+  assertEq(sched.decide([third, szJob(4, 8 * szG)], settled, [], szCalm, cfg, 100), [Start(3, false)])
+
+@test("sizing: a settled job that grows past what it held when it settled is evicted first under pressure")
+szSettledSpikeEvictedFirst()
+  // it settled at 300M (1G held) and has grown to 3G; its hold followed it to 6G, so the books still
+  // fit, but it is over what it settled at, ahead of a borrower and of an older job
+  val spiker = Running(szJob(1, 8 * szG), 50, 3 * szG, false, false, false, 3 * szG, Settled(300 * szM))
+  val borrower = Running(szJob(2, 4 * szG), 60, 1 * szG, true)
+  val old = Running(szJob(3, 4 * szG), 10, 1 * szG, false)
+  val crit = Reading(PressureCritical, 20 * szG)
+  assertEq(sched.decide([], [old, borrower, spiker], [], crit, Config(32 * szG), 100), [Evict(1)])
+  // one still within what it settled at is not over: the borrower goes first
+  val calmJob = Running(szJob(1, 8 * szG), 50, 900 * szM, false, false, false, 900 * szM, Settled(300 * szM))
+  assertEq(sched.decide([], [old, borrower, calmJob], [], crit, Config(32 * szG), 100), [Evict(2)])

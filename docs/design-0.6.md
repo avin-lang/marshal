@@ -18,7 +18,8 @@ Each rule below is testable against the scheduler core (section 3) with a fake p
 clock, and the e2e ones against a real daemon.
 
 - **I1 Memory fit.** No job starts unless `Σ held(running) + Σ nominated + resv(J) ≤ budget` and the
-  live check (3.3) passes. `held(R) = max(resv(R), measured(R))`.
+  live check (3.3) passes. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
+  now: its reservation, or, for an unlearned job once it has settled, twice its peak (3.6).
 - **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
 - **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
   for longer than one scheduler tick plus the preemption grace. (Such a job is a borrower of J and
@@ -146,7 +147,7 @@ IDEs, VMs):
 
 ```
 live(J) = reading.pressure == normal
-      and reading.available - Σ_running max(0, resv(R) - measured(R)) ≥ J.resv + cfg.memFloor
+      and reading.available - Σ_running max(0, hold(R) - measured(R)) ≥ J.resv + cfg.memFloor
 ```
 
 The subtraction keeps room for what running jobs have reserved but not yet touched. The live check
@@ -212,6 +213,53 @@ happens next depends on the platform:
 
 An evicted or `oom` job is requeued once, in its place, with `noBorrow` and its reservation raised
 to `peak × 1.25`. A second eviction or OOM ends it for good (outcome `evicted` or `oom`).
+
+### 3.6 In-run sizing: what a running job holds
+
+Added after 0.6.0 shipped (owner, 2026-12-12). With nothing learned yet, every job reserved
+`default_mem` (8G) for its whole run. On the owner's machine an hour after a fresh start, jobs that
+had peaked at 8.5M to 1.9G each held 8G, the books (and polite's 17G cap) were full at 16G held
+against 1.6G measured, and six jobs queued beside 36G of free memory. So the amount a running job
+holds in the books, `hold(R)`, is no longer fixed at its start. This is Borg Autopilot's approach:
+size a running task from what it is measured using, not from its request.
+
+```
+sizing(R) = Fixed       learned (own or parent), --mem, --external, --exclusive, raised by eviction
+          | Settling    reserved default_mem: nothing learned, no --mem; not yet settled
+          | Settled(p)  settled with peak p
+hold(R)   = Fixed, Settling : resv(R)
+            Settled(_)      : max(peak(R) × 2, 1G)          // peak so far: it only rises
+held(R)   = max(hold(R), measured(R))                       // what I1 charges
+```
+
+- **Settling.** A job settles at the first 2s sample when it has run for the settle window
+  (`settle_window`, 30s), has at least four samples, and its peak so far is above zero and no more
+  than 10% above its peak three samples earlier. Until then it holds the default; a job whose peak is
+  still rising keeps holding it.
+- **Settled.** From the settle point it holds twice its peak so far, at least 1G. That figure
+  follows the peak upward and never falls; the settle point is the only time a hold falls. Freed
+  room lets queued jobs start on the next pass (a measurement runs one), with I1, I2, I4 and the live
+  check unchanged: admission still asks for live available memory plus `memFloor`, the live check
+  keeps `hold(R) − measured(R)` for each running job, and nothing starts under pressure.
+- **Fixed.** Learned, given and external reservations hold exactly what they reserved at start, and
+  a job over its reservation is charged `measured` as in 3.5 (`held = max(resv, measured)`). An
+  exclusive job is charged the whole budget as before.
+- **Polite** (`marshal polite`) is the budget in `accounting`, so it caps the sum of holds, not the
+  start-time placeholders. Its WHY reads `polite: blocked (needs 8.0G; 16G of the 17G polite budget
+  in use)`.
+- **Shown.** `ls` and `top` show a running job's hold as RESV, with `?` after it while it settles
+  (`8.0G?`); the protocol's `resvFrom` is `settling` or `settled` for such a job. `status`'s `held`
+  is `Σ held(R)` and its `reserved` `Σ hold(R)`. The settle point is an event, `settled`.
+- **Safety net.** The one 3.5 already has. A settled job that outgrows memory brings pressure, and
+  `evictOne` handles it. For eviction, a settled job is "over its reservation" when it measures more
+  than it held at its settle point (`max(p × 2, 1G)`), so the job that grew goes first though its
+  hold has followed it. It is requeued with `peak × 1.25` (at least 1G, even below the default:
+  its size was measured) and is `Fixed` from then on.
+- **Trade-off.** A job that is small for a long time and spikes late can cause an eviction while its
+  key is unlearned: it is admitted beside others on its small figure, and the spike lands on a full
+  machine. The eviction kills only that job (it is over what it settled at), its requeue reserves
+  the spike, and its run teaches its key, so it happens at most once per key. Holding 8G for every
+  unlearned job for its whole run cost an idle machine every day.
 
 ## 4. Learning
 
@@ -307,7 +355,10 @@ reason.
 
 **Self-correction.** A measured peak above the reservation does three things at once: it raises
 the live charge (3.5), it is recorded as a lower bound even if the run is later killed, and so the
-next run of the key reserves at least `peak × 1.25`. Downward, the reservation falls as old peaks
+next run of the key reserves at least `peak × 1.25`. **Within a run** (3.6), a job of a key that has
+learned nothing holds `default_mem` only until its peak settles (30s, and under 10% growth over the
+last three samples), then `max(peak × 2, 1G)`, following the peak upward; learned, given and
+external reservations are held unchanged. Downward, the reservation falls as old peaks
 leave the 10-run window. A single spike is forgotten after 10 runs; a real drop takes effect after
 10 runs. `--external` jobs reserve exactly `--mem` and are never learned.
 

@@ -310,8 +310,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       reportedVersion(),
       process.pid(),
       config.budget,
-      running.map(j -> larger(j.resv, j.measured)).sum,
-      running.map(j -> j.resv).sum,
+      running.map(j -> sched.held(schedRunning(j))).sum,
+      running.map(j -> sched.holding(schedRunning(j))).sum,
       running.map(j -> j.measured).sum,
       nominations.map(n -> n.memory).sum,
       pressureName(),
@@ -424,6 +424,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.starts += 1
     j.measured = 0
     j.peak = 0
+    j.settledPeak = 0
+    j.peaks = []
     j.cores = -1
     j.known = []
     j.stopWhy = ""
@@ -520,9 +522,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       requeue(j, "preempted")
     elif how == learn.Evicted && j.evictions == 0
       j.evictions += 1
-      // in its place, with a reservation that covers what it was measured using
-      val raised = j.peak * 5 / 4
-      if raised > j.resv
+      // in its place, with a reservation that covers what it was measured using; a job that probed
+      // its size takes that figure even below the default, since it was measured, and probes no more
+      val raised = if probing(j) then larger(j.peak * 5 / 4, sched.SettledMin) else j.peak * 5 / 4
+      if raised > j.resv || probing(j)
         j.resv = if raised > config.budget then config.budget else raised
         j.resvFrom = "evicted"
       requeue(j, "evicted")
@@ -624,6 +627,18 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val disk = marshal.diskFree(dirs).getOrElse(-1)
       events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk, outside)))
 
+  // After a sample at `at`: a job probing its size whose peak has held still for the settle window
+  // settles, and from then on holds what it was measured using (design 3.6); the next pass may start
+  // what that frees room for.
+  settleSize(j: Job, at: long)
+    if !probing(j) || j.settledPeak > 0 || j.state != "running" then return
+    j.peaks = (j.peaks ++ [j.peak]).takeRight(sched.SettleSamples + 1)
+    if sched.settles(j.startedAt, at, config.settleWindowMs, j.peaks)
+      j.settledPeak = j.peak
+      j.peaks = []
+      // (the event's view carries the peak, and as `resv` what it holds now)
+      record("settled", j)
+
   // take-slot's live runs as measured at `at` (pid, bytes): a run seen before keeps its arrival, one
   // not found any more has ended and is charged no longer.
   measuredOutside(at: long, found: Vector[(long, long)])
@@ -644,6 +659,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       for j in jobs.get(id).filter(j -> alive(j.state)).toList
         j.measured = bytes
         if bytes > j.peak then j.peak = bytes
+        settleSize(j, at)
     for (id, samples) in cpu
       for j in jobs.get(id).filter(j -> alive(j.state)).toList
         j.meter = j.meter.sampled(samples, at, ncpu)
@@ -845,22 +861,19 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         continue
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
-      val why = politeWhy(
-        self,
+      val why = whyOf(
+        sj,
+        j.state,
+        if j.state == "waiting" then firstAfter else None,
+        holdsAll(),
+        r,
+        running,
+        noms,
+        nominations.find(n -> n.id == sj.id),
         cfg,
-        whyOf(
-          sj,
-          j.state,
-          if j.state == "waiting" then firstAfter else None,
-          holdsAll(),
-          r,
-          running,
-          noms,
-          nominations.find(n -> n.id == sj.id),
-          cfg,
-          blocker,
-          res.map(v -> v.owner)
-        )
+        blocker,
+        res.map(v -> v.owner),
+        cfg.budget < config.budget
       )
       if why != j.why
         j.why = why

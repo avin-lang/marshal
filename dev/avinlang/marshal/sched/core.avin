@@ -8,7 +8,8 @@ module dev.avinlang.marshal.sched
 //
 // - Order is level (critical, urgent, normal, low) then submission number, nothing else: no age.
 // - A job starts when it fits: its reservation fits the budget beside what running jobs hold
-//   (`max(reservation, measured)`) and the room nominated for other waiting jobs, the live check
+//   (`max(holding, measured)`, where a job probing its size holds less once it settles: `holding`)
+//   and the room nominated for other waiting jobs, the live check
 //   passes (the machine's free memory, less what running jobs reserved but have not touched, leaves
 //   `memFloor` beside it), the disk is not full, and no exclusive job stands in the way.
 // - A job that starts while an eligible job ahead of it does not fit is a borrower. A borrower is
@@ -59,12 +60,33 @@ data Job(
     outside: bool = false
 )
 
+// How the reservation a running job holds in the books is sized while it runs (design 3.6).
+// `Fixed`: what it reserved at its start, all its run: a learned, given (`--mem`, `--external`) or
+// raised reservation. `Settling`: a job reserving `default_mem` with nothing learned and no `--mem`,
+// not yet measured long enough to know its size; it holds the default. `Settled(peak)`: such a job
+// once its peak, `peak` then, has held still for the settle window (`settles`); from then on it holds
+// `settledHold` of its peak so far, which only follows the peak upward.
+data Sizing
+  Fixed
+  Settling
+  Settled(peak: long)
+
 // A running job: started at `startedAt` (the daemon's clock), using `measured` bytes now, a borrower
 // when it started while an eligible job ahead of it did not fit. `stopping` is a job already being
 // ended (preempted or evicted, within its grace): it still holds its memory until it is gone, and it
 // is never chosen again. `outside` is a run marshal did not start and cannot stop (a take-slot.zsh
-// holder): it is charged as any running job, but never preempted or evicted.
-data Running(job: Job, startedAt: long, measured: long, borrower: bool, stopping: bool = false, outside: bool = false)
+// holder): it is charged as any running job, but never preempted or evicted. `peak` is the most it
+// has been measured using since it started, and `sizing` how its hold is sized (`holding`).
+data Running(
+    job: Job,
+    startedAt: long,
+    measured: long,
+    borrower: bool,
+    stopping: bool = false,
+    outside: bool = false,
+    peak: long = 0,
+    sizing: Sizing = Fixed
+)
 
 // What the platform reads of the machine: its pressure, the bytes it has available, whether the
 // disk the jobs write to has room, and whether the landing lane (take-slot.zsh's `land.lock`) is free
@@ -114,8 +136,44 @@ inOrder(jobs: Vector[Job]) -> Vector[Job] = jobs.sortWith(
 // Whether a job is eligible to start: not held, and its `--after` jobs have ended as it requires.
 eligible(j: Job) -> bool = !j.held && j.ready
 
-// What admission charges a running job: its reservation, or what it is measured using where that is more.
-held(r: Running) -> long = larger(r.job.resv, r.measured)
+// The least a settled job holds, and the multiple of its peak it holds above that.
+val SettledMin: long = 1024 * 1024 * 1024
+val SettledFactor: long = 2
+
+// The settle window's default, and how much a peak may rise over the last `SettleSamples` samples
+// while it still counts as settled: 10%.
+val SettleWindowMs: long = 30000
+val SettleSamples: int = 3
+
+// The reservation running job `r` holds in the books now: its own reservation, or, once it has
+// settled, twice its peak so far and at least `SettledMin`. Since a peak never falls, neither does a
+// settled hold; it can fall only once, at the settle point.
+holding(r: Running) -> long = r.sizing match
+  Settled(_) -> settledHold(r.peak)
+  _ -> r.job.resv
+
+// What a settled job holds for a peak of `peak` bytes.
+settledHold(peak: long) -> long = larger(peak * SettledFactor, SettledMin)
+
+// What admission charges a running job: what it holds, or what it is measured using where that is more.
+held(r: Running) -> long = larger(holding(r), r.measured)
+
+// What a running job is judged over its reservation against, for eviction: its own reservation, or
+// for a settled job what it held when it settled. A settled job that grows past that is the job that
+// changed, so it goes first, though its hold has followed it.
+basis(r: Running) -> long = r.sizing match
+  Settled(p) -> settledHold(p)
+  _ -> r.job.resv
+
+// Whether a job probing its size has settled at `now`: it started at `startedAt` at least `window`
+// ago, it has been sampled at least `SettleSamples + 1` times, and its peak so far (`peaks`, after
+// each sample, oldest first) has been measured above zero and has risen by no more than 10% over the
+// last `SettleSamples` samples. A job whose peak is still rising holds `default_mem` until it is not.
+settles(startedAt: long, now: long, window: long, peaks: Vector[long]) -> bool
+  val n = peaks.length
+  if n < SettleSamples + 1 || now - startedAt < window then return false
+  val last = peaks(n - 1)
+  last > 0 && last * 10 <= peaks(n - 1 - SettleSamples) * 11
 
 // Whether running job `r` may be preempted for waiting job `j`: a borrower behind `j` that started
 // after `j` became eligible. A start in the very instant `j` became eligible counts as after it: the
@@ -141,7 +199,7 @@ passOrder(jobs: Vector[Job], reservation: Option[Reservation]) -> Vector[Job] = 
 charge(j: Job, cfg: Config) -> long = if j.exclusive then cfg.budget else j.resv
 
 // `r` marked as being ended.
-stopped(r: Running) -> Running = Running(r.job, r.startedAt, r.measured, r.borrower, true)
+stopped(r: Running) -> Running = Running(r.job, r.startedAt, r.measured, r.borrower, true, r.outside, r.peak, r.sizing)
 
 private larger(a: long, b: long) -> long = if a > b then a else b
 
@@ -172,7 +230,7 @@ fits(
   val others = nominated.filter(n -> n.id != j.id).map(n -> n.memory).sum
   val accounting = heldSum + others + charge(j, cfg) <= cfg.budget
   val calm = reading.pressure == PressureNormal || reading.pressure == PressureUnknown
-  val untouched = left.map(r -> larger(0, r.job.resv - r.measured)).sum
+  val untouched = left.map(r -> larger(0, holding(r) - r.measured)).sum
   val live = calm && reading.available + freed - untouched - others >= j.resv + cfg.memFloor
   val exclusiveOk = !left.exists(r -> r.job.exclusive) && (!j.exclusive || left.isEmpty)
   val landingOk = j.level != Critical || reading.landingFree
@@ -228,12 +286,12 @@ evictionOrder(a: Running, b: Running) -> int
   if ga != gb then return ga - gb
   if a.job.level != b.job.level then return rank(a.job.level) - rank(b.job.level)
   if ga == 0
-    val ea = a.measured - a.job.resv
-    val eb = b.measured - b.job.resv
+    val ea = a.measured - basis(a)
+    val eb = b.measured - basis(b)
     if ea != eb then return if ea > eb then -1 else 1
   victimOrder(a, b)
 
-private evictionGroup(r: Running) -> int = if r.measured > r.job.resv then 0 else if r.borrower then 1 else 2
+private evictionGroup(r: Running) -> int = if r.measured > basis(r) then 0 else if r.borrower then 1 else 2
 
 // The one job to evict now, if any runs that is not already stopping and is marshal's own.
 evictOne(running: Vector[Running]) -> Option[Running] =

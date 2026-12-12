@@ -7,6 +7,7 @@ import avin.time
 import dev.avinlang.json.{JsonDecoder, JsonEncoder}
 import dev.avinlang.marshal
 import dev.avinlang.marshal.{CpuMeter, QuietClock, Resident}
+import dev.avinlang.marshal.learn
 import dev.avinlang.marshal.protocol.{JobView, NominationView, Spec}
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.takeslot
@@ -54,8 +55,11 @@ class Job(
     var preemptions: int = 0,
     var evictions: int = 0,
     var starts: int = 0,
-    var why: string = ""
+    var why: string = "",
+    var settledPeak: long = 0
 ) derives JsonEncoder, JsonDecoder
+  // its peak after each of its last few samples, oldest first, while it settles (`sched.settles`)
+  var peaks: Vector[long] = []
   // processor use since it last started, for display
   var meter: CpuMeter = marshal.startMeter(0)
   // how long its log has been silent, for `--quiet-timeout`
@@ -117,9 +121,28 @@ schedJob(j: Job, held: bool) -> sched.Job =
     j.owner
   )
 
+// Whether job `j` probes its size while it runs: it reserves `default_mem` because its key has learned
+// nothing, and was given no `--mem`, `--external` or `--exclusive`. Such a job holds the default
+// until it settles, then what it was measured using (design 3.6).
+probing(j: Job) -> bool =
+  j.resvFrom == learn.FromDefault && j.spec.mem < 0 && !j.spec.external && !j.spec.exclusive
+
+// How running job `j`'s hold is sized: `settledPeak` is its peak when it settled, 0 before.
+sizingOf(j: Job) -> sched.Sizing =
+  if !probing(j) then sched.Fixed elif j.settledPeak > 0 then sched.Settled(j.settledPeak) else sched.Settling
+
 // The scheduler's view of a running job.
 schedRunning(j: Job) -> sched.Running =
-  sched.Running(schedJob(j, false), j.startedAt, j.measured, j.borrower, j.state == "stopping")
+  sched.Running(
+    schedJob(j, false),
+    j.startedAt,
+    j.measured,
+    j.borrower,
+    j.state == "stopping",
+    false,
+    j.peak,
+    sizingOf(j)
+  )
 
 // The scheduler's view of the live take-slot run `pid`, first seen at `since` and measured using
 // `measured` bytes: a normal run by its arrival that reserves `defaultMem`, so it is charged
@@ -153,7 +176,15 @@ waiterJob(w: takeslot.Waiter, nextId: long, defaultMem: long) -> sched.Job =
     true
   )
 
-// A job as a client sees it.
+// Where the reservation a client is shown came from: for a running job probing its size, `settling`
+// while it holds the default and `settled` once it holds what it was measured using.
+resvFromShown(j: Job) -> string = if alive(j.state) then sizingOf(j) match
+  sched.Settling -> "settling"
+  sched.Settled(_) -> "settled"
+  _ -> j.resvFrom
+else j.resvFrom
+
+// A job as a client sees it: a running job's `resv` is what it holds in the books now.
 viewOf(j: Job) -> JobView =
   JobView(
     j.id,
@@ -166,8 +197,8 @@ viewOf(j: Job) -> JobView =
     j.spec.argv,
     j.spec.dir,
     j.log,
-    j.resv,
-    j.resvFrom,
+    if alive(j.state) then sched.holding(schedRunning(j)) else j.resv,
+    resvFromShown(j),
     j.measured,
     j.peak,
     j.borrower,
@@ -214,7 +245,9 @@ private sizeText(bytes: long) -> string = marshal.roundSize(if bytes > 0 then by
 // Why queued job `j` has not started, after a pass that did not start it: `ls`'s WHY. `held` and
 // `paused` are the job's hold and the queue's; `firstAfter` the first of its `after` jobs not ended;
 // `nomination` the room held for it, with the jobs it preempted; `blocker` the first eligible job
-// ahead of it that did not start; `reservedFor` the owner of the reservation standing, if any.
+// ahead of it that did not start; `reservedFor` the owner of the reservation standing, if any;
+// `polite` whether `cfg.budget` is polite mode's share, which a job blocked by it is told against
+// what running jobs hold now (`sched.held`), not what they reserved when they started.
 whyOf(
     j: sched.Job,
     state: string,
@@ -226,7 +259,8 @@ whyOf(
     nomination: Option[NominationView],
     cfg: sched.Config,
     blocker: Option[long],
-    reservedFor: Option[string]
+    reservedFor: Option[string],
+    polite: bool = false
 ) -> string
   if state == "held" then return "held"
   for id in firstAfter.toList do return s"after #$id"
@@ -254,11 +288,12 @@ whyOf(
   val free = cfg.budget - held - others
   val outsideHeld = running.filter(r -> r.outside).map(r -> sched.held(r)).sum
   val takeSlot = if outsideHeld > 0 then s"; take-slot holds ${sizeText(outsideHeld)}" else ""
-  if sched.charge(
-    j,
-    cfg
-  ) > free then return s"blocked (needs ${sizeText(sched.charge(j, cfg))}, ${sizeText(free)} free$takeSlot)"
-  val untouched = running.map(r -> if r.job.resv > r.measured then r.job.resv - r.measured else 0).sum
+  val needs = sched.charge(j, cfg)
+  if needs > free
+    return if polite
+      s"polite: blocked (needs ${sizeText(needs)}; ${sizeText(held + others)} of the ${sizeText(cfg.budget)} polite budget in use$takeSlot)"
+    else s"blocked (needs ${sizeText(needs)}, ${sizeText(free)} free$takeSlot)"
+  val untouched = running.map(r -> if sched.holding(r) > r.measured then sched.holding(r) - r.measured else 0).sum
   val machine = reading.available - untouched - others
   if machine < j.resv + cfg.memFloor then return s"blocked (machine: ${sizeText(machine)} free$takeSlot)"
   for b in blocker.toList do return s"behind #$b"
