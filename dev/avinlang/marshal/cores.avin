@@ -129,40 +129,67 @@ groupedCpuTable(text: string) -> Vector[GroupedCpu]
       _ -> ()
   out.toVector
 
+// The processor time counted over one interval (`cpuCounted`): what the job's processes used in it,
+// in hundredths of a second, and the credit still `owed`: by live process, what its ended
+// descendants were last seen using that its reaped time has not grown by yet.
+data CpuUse(used: long, owed: Map[long, long] = Map())
+
 // The processor time, in hundredths of a second, that the processes `now` used since `before` was
-// taken (by pid). A process seen before counts what it has used since, its own and its reaped
-// children's; one not seen before counts all it has used, since it started (or joined the job's
-// groups) since. A process whose time went down is a new process with an old one's pid, and counts
-// all it has used.
+// taken (by pid), with the credit the sample before left `owed`. A process seen before counts what
+// it has used since, its own and its reaped children's; one not seen before counts all it has
+// used, since it started (or joined the job's groups) since.
+//
+// The two times of a process are told apart, so that nothing it used is counted again:
+// - its own time going down means a new process has an old one's pid: the old one ended, and the new
+//   one counts all it has used;
+// - its reaped time alone going down means it replaced its program (`exec`), which keeps its own
+//   time and starts its reaped time again from 0: its own time counts as it grew, and its reaped
+//   time as much as it now is.
 //
 // A process that ends is reaped by its parent, whose reaped time then grows by all the ended one
-// used, the part already counted while it lived included. So each process of `before` that is not
-// in `now` has what it was last seen using taken off the growth of its nearest ancestor still in
-// `now` (by the parents `before` records), no more than that growth: a short program that lived and
-// ended between two samples counts in full through its parent, and one seen while it ran is not
-// counted twice. What a process used after it was last seen counts where its ancestor reaps it; one
-// whose parent ended first is reaped by process 1, and that tail is not counted.
-cpuUsedSince(before: Map[long, CpuSample], now: Vector[CpuSample]) -> long
-  val live = now.map(s -> s.pid).toSet
-  // what the ended processes were last seen using, by the live ancestor that reaps it
+// used, the part already counted while it lived included. So each process of `before` that has
+// ended has what it was last seen using taken off the growth of its nearest ancestor still in `now`
+// (by the parents `before` records): a short program that lived and ended between two samples
+// counts in full through its parent, and one seen while it ran is not counted twice. The parent may
+// reap it only after this sample read the parent, so what its growth does not match yet is carried
+// in `owed` to the next sample, and no further: an ended process whose parent ended first is reaped
+// by process 1, and credit for it would otherwise be taken off growth it has no part in. A process
+// that ends while owed credit hands it to its own nearest live ancestor, which reaps it with all it
+// reaped. What a process used after it was last seen counts where its ancestor reaps it; the tail
+// of one reaped by process 1 is not counted.
+cpuCounted(before: Map[long, CpuSample], now: Vector[CpuSample], owed: Map[long, long] = Map()) -> CpuUse
+  val current = now.map(s -> (s.pid, s)).toMap
+  // whether the process `before` saw as `was` is still the one in `now`
+  val same = (was: CpuSample) -> current.get(was.pid).exists(s -> s.cpu >= was.cpu)
+  // what the ended processes were last seen using, and were owed, by the live ancestor that reaps it
   val credit = MutableMap[long, long]()
   for pid in before.keys
-    if live.contains(pid) then continue
     val was = before(pid)
+    if same(was) then continue
     var at = was.ppid
     var steps = 0
-    while at > 1 && !live.contains(at) && steps <= before.size
+    while at > 1 && !before.get(at).forall(p -> same(p)) && steps <= before.size
       at = before.get(at).map(p -> p.ppid).getOrElse(0)
       steps += 1
-    if at > 1 && live.contains(at) then credit(at) = credit.get(at).getOrElse(0) + was.cpu + was.reaped
+    if at > 1 && current.contains(at) then credit(at) = credit.get(at).getOrElse(0) + was.cpu + was.reaped + owed.get(
+      pid
+    ).getOrElse(0)
   var used: long = 0
+  val carried = MutableMap[long, long]()
   for s in now
-    val (own, reaped) = before.get(s.pid) match
-      Some(w) if s.cpu >= w.cpu && s.reaped >= w.reaped -> (s.cpu - w.cpu, s.reaped - w.reaped)
-      _ -> (s.cpu, s.reaped)
-    val gained = reaped - credit.get(s.pid).getOrElse(0)
-    used += own + (if gained > 0 then gained else 0)
-  used
+    val seen = before.get(s.pid).filter(w -> s.cpu >= w.cpu)
+    val own = seen.map(w -> s.cpu - w.cpu).getOrElse(s.cpu)
+    val grown = seen.filter(w -> s.reaped >= w.reaped).map(w -> s.reaped - w.reaped).getOrElse(s.reaped)
+    // credit carried from the sample before comes off first, and what is left of it lapses
+    val old = if seen.isDefined then owed.get(s.pid).getOrElse(0) else 0
+    val afterOld = if grown > old then grown - old else 0
+    val fresh = credit.get(s.pid).getOrElse(0)
+    if fresh > afterOld then carried(s.pid) = fresh - afterOld
+    used += own + (if afterOld > fresh then afterOld - fresh else 0)
+  CpuUse(used, carried.toMap)
+
+// `cpuCounted`'s processor time alone, for one interval with no credit owed from before it.
+cpuUsedSince(before: Map[long, CpuSample], now: Vector[CpuSample]) -> long = cpuCounted(before, now).used
 
 // The processor use of a running job as measured. Each sample lists the processes of its groups and
 // what each has used (`seen`) at `atMs` on the daemon's clock. Over one interval, cores are the
@@ -171,14 +198,17 @@ cpuUsedSince(before: Map[long, CpuSample], now: Vector[CpuSample]) -> long
 // ones counts at half: a peak is a level the job held, not a spike. A job that ended within its first
 // interval was never measured, and both stay -1. `cpuMs` is all the processor time counted, in
 // milliseconds. `primed` false makes the next sample only a baseline, counting nothing: a daemon
-// that took the job over in a restart does not know what its processes had used before.
+// that took the job over in a restart does not know what its processes had used before. `owed` is
+// the credit the last sample left for the next (`cpuCounted`).
 //
 // `windows` counts how many times each level was measured (hundredths of a core to the number of
-// samples that found it), and so holds what the run kept up rather than only its top: `held` is
-// the level three quarters of its samples were at or below. A run that bursts to eight cores while
-// it compiles and then runs lighter for most of its time holds its lighter level, and that, not
-// its burst, is what its units are learned from. The levels are whole hundredths no higher than
-// the machine's cores, so the counts stay a few thousand entries at most however long a run is.
+// samples that found it), and so holds what the run kept up rather than only its top: `held`
+// (`heldOf`) is the level three quarters of its samples were at or below, and no less than their
+// mean. A run that bursts to eight cores while it compiles and then runs lighter for most of its
+// time holds its lighter level or its mean, whichever is more, and that, not its burst, is what
+// its units are learned from. The levels are whole hundredths no higher than the machine's cores
+// (`sampled` counts no more processor time than they could give), so the counts stay a few
+// thousand entries at most however long a run is.
 data CpuMeter(
     seen: Map[long, CpuSample],
     atMs: long,
@@ -188,21 +218,26 @@ data CpuMeter(
     peak: long,
     cpuMs: long,
     primed: bool,
-    windows: Map[long, long] = Map()
+    windows: Map[long, long] = Map(),
+    owed: Map[long, long] = Map()
 )
 
 impl CpuMeter
   // The meter after a sample `table` taken at `t`. A sample no later than the last counts nothing,
   // and so does an empty one: a job with no process left, or a listing that could not be made, has
-  // nothing to count, and what was seen stays the baseline for the next.
-  sampled(table: Vector[CpuSample], t: long) -> CpuMeter
+  // nothing to count, and what was seen stays the baseline for the next. On a machine of `ncpu`
+  // processors (0 where not known) an interval counts no more than all of them busy for the whole
+  // of it: more than that is not time the job used in the interval, whatever its processes report.
+  sampled(table: Vector[CpuSample], t: long, ncpu: int = 0) -> CpuMeter
     if table.isEmpty then return self
     val seenNow = table.map(s -> (s.pid, s)).toMap
     if !primed then return CpuMeter(seenNow, t, 0, 0, now, peak, cpuMs, true, windows)
     val wall = t - atMs
     if wall <= 0 then return self
+    val counted = cpuCounted(seen, table, owed)
     // hundredths of a second, as milliseconds
-    val used = cpuUsedSince(seen, table) * 10
+    val most = long(ncpu) * wall
+    val used = if ncpu > 0 && counted.used * 10 > most then most else counted.used * 10
     val window = coresOver(used + lastCpu, wall + lastMs)
     CpuMeter(
       seenNow,
@@ -213,11 +248,11 @@ impl CpuMeter
       if window > peak then window else peak,
       cpuMs + used,
       true,
-      windows.updated(window, windows.getOrElse(window, 0) + 1)
+      windows.updated(window, windows.getOrElse(window, 0) + 1),
+      counted.owed
     )
 
-  // The level the run held: what three quarters of its measured levels were at or below, in
-  // hundredths of a core; -1 while none has been measured.
+  // The level the run held (`heldOf`), in hundredths of a core; -1 while none has been measured.
   held() -> long = heldOf(windows)
 
   // The meter once the job's own process has ended and been reaped having used `totalMs` in all,
@@ -225,19 +260,24 @@ impl CpuMeter
   // that and what the samples counted, which also took in what was used before the last sample
   // under a process that left the job's own process's line of descent. It never goes down.
   ended(totalMs: long) -> CpuMeter =
-    if totalMs <= cpuMs then self else CpuMeter(seen, atMs, lastCpu, lastMs, now, peak, totalMs, primed, windows)
+    if totalMs <= cpuMs then self else CpuMeter(seen, atMs, lastCpu, lastMs, now, peak, totalMs, primed, windows, owed)
 
-// The level three quarters of the counted levels `windows` (level to count) are at or below; -1
-// where there are none.
+// The level a run with the counted levels `windows` (level to count) held: the level three quarters
+// of them are at or below, or their mean (the nearest hundredth) where that is more; -1 where there
+// are none. The percentile alone falls under what a run uses when it is busy for less than a
+// quarter of its time but far busier then: a run at 16 cores for a fifth of its time and half a
+// core for the rest averages 3.6 cores, and jobs weighed at its half core would together use
+// several times the budget they were admitted against.
 heldOf(windows: Map[long, long]) -> long
   val total = windows.values.sum
   if total <= 0 then return -1
+  val mean = (windows.keys.toVector.map(level -> level * windows(level)).sum + total / 2) / total
   // the smallest level with at least three quarters of the samples at or below it
   val wanted = (total * 3 + 3) / 4
   var seen: long = 0
   for level in windows.keys.toVector.sorted
     seen += windows(level)
-    if seen >= wanted then return level
+    if seen >= wanted then return if mean > level then mean else level
   -1
 
 // A meter for a job started at `t`: nothing seen yet, so every process it starts counts.

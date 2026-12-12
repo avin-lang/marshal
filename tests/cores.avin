@@ -143,8 +143,102 @@ cpuReapedSeen()
   // a loop of parents in what was seen ends the walk
   val cycle = seenOf([CpuSample(10, 0, 0, 1), CpuSample(30, 5, 0, 31), CpuSample(31, 5, 0, 30)])
   assertEq(marshal.cpuUsedSince(cycle, [CpuSample(10, 1, 0, 1)]), long(1))
-  // a reaped time that went down is a new process with an old pid: all of it counts
-  assertEq(marshal.cpuUsedSince(seenOf([CpuSample(10, 5, 100, 1)]), [CpuSample(10, 5, 40, 1)]), long(45))
+  // a reaped time alone that went down is a process that replaced its program: what it has reaped
+  // since counts, and its own time only as it grew
+  assertEq(marshal.cpuUsedSince(seenOf([CpuSample(10, 5, 100, 1)]), [CpuSample(10, 5, 40, 1)]), long(40))
+
+@test("a process that replaces its program does not have its own time counted again")
+cpuExec()
+  // a compiler driver that used 3000 itself and reaped 200, then became the program it built: the
+  // kernel keeps its own time and starts its reaped time from 0
+  val before = seenOf([CpuSample(1, 0, 0, 0), CpuSample(10, 300000, 20000, 1)])
+  assertEq(marshal.cpuUsedSince(before, [CpuSample(1, 0, 0, 0), CpuSample(10, 300050, 0, 1)]), long(50))
+  // and what it reaps as the new program counts from there
+  assertEq(marshal.cpuUsedSince(before, [CpuSample(1, 0, 0, 0), CpuSample(10, 300050, 70, 1)]), long(120))
+  // over a run, the level stays what was used: one core, not the 3000 seconds again
+  var meter = marshal.resumedMeter(0, -1, -1, 0).sampled([CpuSample(10, 300000, 20000, 1)], 1000)
+  meter = meter.sampled([CpuSample(10, 300100, 20000, 1)], 2000)
+  meter = meter.sampled([CpuSample(10, 300200, 0, 1)], 3000)
+  assertEq(meter.now, long(100))
+  assertEq(meter.sampled([CpuSample(10, 300300, 0, 1)], 4000).peak, long(100))
+
+@test("a pid taken by a new process: the old one's time comes off the parent that reaped it")
+cpuPidReused()
+  // 11 had used 500 when last seen; it ended, its parent reaped it (520 in all), and a new process
+  // has its pid and has used 30
+  val before = seenOf([CpuSample(10, 5, 0, 1), CpuSample(11, 500, 0, 10)])
+  assertEq(marshal.cpuUsedSince(before, [CpuSample(10, 5, 520, 1), CpuSample(11, 30, 0, 10)]), long(50))
+  // the new process under another parent: the old one's reaper is still credited
+  assertEq(marshal.cpuUsedSince(before, [CpuSample(10, 5, 520, 1), CpuSample(11, 30, 0, 77)]), long(50))
+  // an ended child of the replaced process is credited to the live ancestor above it
+  val deep = seenOf([CpuSample(10, 5, 0, 1), CpuSample(11, 500, 0, 10), CpuSample(12, 40, 0, 11)])
+  assertEq(marshal.cpuUsedSince(deep, [CpuSample(10, 5, 560, 1), CpuSample(11, 30, 0, 10)]), long(50))
+
+@test("a child reaped only after its parent was read is credited in the next sample, and no later")
+cpuCreditCarried()
+  val before = seenOf([CpuSample(10, 5, 0, 1), CpuSample(11, 3000, 0, 10)])
+  // 11 has left the listing but 10's reaped time has not grown yet: nothing counted, 3000 owed
+  val first = marshal.cpuCounted(before, [CpuSample(10, 5, 0, 1)])
+  assertEq((first.used, first.owed), (long(0), [(long(10), long(3000))].toMap))
+  // the next sample finds 10 grown by all 11 used, 3040: only the 40 since it was last seen count
+  val second = marshal.cpuCounted(seenOf([CpuSample(10, 5, 0, 1)]), [CpuSample(10, 6, 3040, 1)], first.owed)
+  assertEq((second.used, second.owed), (long(41), Map[long, long]()))
+  // without the credit carried, all 3040 would count again
+  assertEq(marshal.cpuUsedSince(seenOf([CpuSample(10, 5, 0, 1)]), [CpuSample(10, 6, 3040, 1)]), long(3041))
+  // growth that matches part of the credit: the rest of it lapses rather than waiting for ever,
+  // since a child whose parent ended first is reaped by process 1 and never shows in 10
+  val part = marshal.cpuCounted(seenOf([CpuSample(10, 5, 0, 1)]), [CpuSample(10, 5, 1000, 1)], first.owed)
+  assertEq((part.used, part.owed), (long(0), Map[long, long]()))
+  val later = marshal.cpuCounted(seenOf([CpuSample(10, 5, 1000, 1)]), [CpuSample(10, 5, 1200, 1)], part.owed)
+  assertEq(later.used, long(200))
+  // credit owed and credit of this sample both come off one growth
+  val both = marshal.cpuCounted(
+    seenOf([CpuSample(10, 5, 0, 1), CpuSample(12, 100, 0, 10)]),
+    [CpuSample(10, 5, 3200, 1)],
+    first.owed
+  )
+  assertEq((both.used, both.owed), (long(100), Map[long, long]()))
+  // a process that ends while owed credit hands it to the ancestor that reaps it
+  val up = marshal.cpuCounted(
+    seenOf([CpuSample(2, 0, 0, 0), CpuSample(10, 5, 0, 2)]),
+    [CpuSample(2, 0, 0, 0)],
+    first.owed
+  )
+  assertEq((up.used, up.owed), (long(0), [(long(2), long(3005))].toMap))
+  // credit owed to a pid a new process has taken is not that process's
+  val reused = marshal.cpuCounted(seenOf([CpuSample(10, 5, 0, 1)]), [CpuSample(10, 2, 900, 1)], first.owed)
+  assertEq(reused.used, long(902))
+
+@test("a meter carries the credit between samples: a heavy child reaped late raises no level")
+meterCreditCarried()
+  // a runner (10) and a compiler (11) that keeps one core busy for 50 seconds
+  var meter = marshal.startMeter(0)
+  for second in 1 .. 50
+    meter = meter.sampled([CpuSample(10, 0, 0, 1), CpuSample(11, long(second) * 100, 0, 10)], long(second) * 1000)
+  assertEq((meter.now, meter.peak), (long(100), long(100)))
+  // it ends: gone from the sample one second, in the runner's reaped time the next
+  meter = meter.sampled([CpuSample(10, 0, 0, 1)], 51000)
+  assertEq(meter.owed, [(long(10), long(5000))].toMap)
+  meter = meter.sampled([CpuSample(10, 0, 5050, 1)], 52000)
+  assertEq(meter.peak, long(100))
+  assertEq(meter.cpuMs, long(50500))
+  assertEq(meter.owed, Map[long, long]())
+
+@test("an interval counts no more processor time than the machine's processors could give")
+meterHeldToMachine()
+  val base = marshal.startMeter(0).sampled([CpuSample(1, 0)], 1000)
+  // 400 seconds reported in one second on 18 processors: 18 cores, and 18 seconds counted
+  val wild = base.sampled([CpuSample(1, 40000)], 2000, 18)
+  assertEq((wild.now, wild.peak, wild.cpuMs), (long(900), long(900), long(18000)))
+  assertEq(wild.sampled([CpuSample(1, 80000)], 3000, 18).peak, long(1800))
+  // within the machine: as measured, to the processor
+  assertEq(base.sampled([CpuSample(1, 1800)], 2000, 18).cpuMs, long(18000))
+  assertEq(base.sampled([CpuSample(1, 1700)], 2000, 18).cpuMs, long(17000))
+  // a longer interval allows as much more
+  assertEq(base.sampled([CpuSample(1, 40000)], 4000, 18).cpuMs, long(54000))
+  // processors not known: nothing is held
+  assertEq(base.sampled([CpuSample(1, 40000)], 2000).cpuMs, long(400000))
+  assertEq(base.sampled([CpuSample(1, 40000)], 2000, 0).cpuMs, long(400000))
 
 @test("a job of twenty short sequential programs is counted in full by reaped time, and never goes down")
 meterCountsReaped()
@@ -364,7 +458,11 @@ private job(
     units: int = 16,
     learned: bool = false,
     cores: long = -1,
-    peak: long = -1
+    peak: long = -1,
+    held: long = -1,
+    external: bool = false,
+    quick: bool = false,
+    exclusive: bool = false
 ) -> JobInfo =
   JobInfo(
     3,
@@ -385,8 +483,42 @@ private job(
     unitsLearned = learned,
     cores = cores,
     peakCores = peak,
-    cpuMs = if peak >= 0 then 4200 else 0
+    cpuMs = if peak >= 0 then 4200 else 0,
+    heldCores = held,
+    external = external,
+    quick = quick,
+    exclusive = exclusive
   )
+
+@test("USED ends with ! where a job uses far more than it weighs: 2 units above and twice")
+usedMarked()
+  // running, by the cores it keeps busy now: 1 unit and 3 cores is the least marked
+  assertEq(marshal.usedText(job(units = 4, cores = 300)), "3!")
+  assertEq(marshal.usedText(job(units = 4, cores = 275)), "2.8")
+  assertEq(marshal.usedText(job(units = 4, cores = 276)), "2.8!")
+  // twice as well as 2 units above: 4 units need 8 cores, not 6
+  assertEq(marshal.usedText(job(units = 16, cores = 700)), "7")
+  assertEq(marshal.usedText(job(units = 16, cores = 800)), "8!")
+  assertEq(marshal.usedText(job(units = 1, cores = 225)), "2.3!")
+  assertEq(marshal.usedText(job(units = 1, cores = 200)), "2")
+  // within what it weighs, idle, or not measured
+  assertEq(marshal.usedText(job(units = 16, cores = 400)), "4")
+  assertEq(marshal.usedText(job(units = 4, cores = 0)), "0")
+  assertEq(marshal.usedText(job(units = 4)), "-")
+  // ended: the peak is shown, and the mark is for the level it held, not for a burst
+  assertEq(marshal.usedText(job(state = "done", units = 4, peak = 800, held = 100)), "8")
+  assertEq(marshal.usedText(job(state = "done", units = 4, peak = 800, held = 300)), "8!")
+  assertEq(marshal.usedText(job(state = "done", units = 4, peak = 800)), "8")
+  // a running job's held level so far is not what marks it
+  assertEq(marshal.usedText(job(units = 4, cores = 100, held = 900)), "1")
+  // a job that has not run
+  assertEq(marshal.usedText(job(state = "queued", units = 4, cores = 900, held = 900)), "-")
+  assert(!marshal.underWeighed(job(state = "queued", units = 4, cores = 900, held = 900)))
+  // jobs whose units are not weighed against their tree's use are never marked
+  assertEq(marshal.usedText(job(units = 4, cores = 900, external = true)), "9")
+  assertEq(marshal.usedText(job(units = 4, cores = 900, quick = true)), "9")
+  assertEq(marshal.usedText(job(units = 4, cores = 900, exclusive = true)), "9")
+  assert(marshal.underWeighed(job(units = 4, cores = 900)))
 
 @test("UNITS marks learned units with ~, and USED is a running job's cores and an ended one's peak")
 shownInListing()
@@ -484,17 +616,35 @@ savedState()
 
 // ---- the level a run held
 
-@test("the level held is what three quarters of the measured levels are at or below; -1 for none")
+@test(
+  "the level held is what three quarters of the measured levels are at or below, and no less than their mean; -1 for none"
+)
 heldPercentile()
   assertEq(marshal.heldOf(Map()), long(-1))
   assertEq(marshal.heldOf([(long(300), long(1))].toMap), long(300))
-  // three of four at 100: the fourth, higher, is above the level held
-  assertEq(marshal.heldOf([(long(100), long(3)), (long(800), long(1))].toMap), long(100))
-  // two and two: three quarters reach into the higher level
+  // three of four at 100 and the fourth at 800: the mean, 275, is above the three quarters' level
+  assertEq(marshal.heldOf([(long(100), long(3)), (long(800), long(1))].toMap), long(275))
+  // two and two: three quarters reach into the higher level, which is above the mean
   assertEq(marshal.heldOf([(long(100), long(2)), (long(200), long(2))].toMap), long(200))
-  // order of the levels does not matter, only their counts
-  assertEq(marshal.heldOf([(long(900), long(1)), (long(0), long(6)), (long(50), long(1))].toMap), long(0))
+  // order of the levels does not matter, only their counts; the mean is the nearest hundredth
+  assertEq(marshal.heldOf([(long(900), long(1)), (long(0), long(6)), (long(50), long(1))].toMap), long(119))
   assertEq(marshal.heldOf([(long(0), long(1)), (long(50), long(1)), (long(900), long(2))].toMap), long(900))
+  // a level a little above most of the run: the three quarters' level stands
+  assertEq(marshal.heldOf([(long(100), long(30)), (long(110), long(10))].toMap), long(103))
+  assertEq(marshal.heldOf([(long(100), long(29)), (long(110), long(11))].toMap), long(110))
+  // idle throughout
+  assertEq(marshal.heldOf([(long(0), long(40))].toMap), long(0))
+
+@test("a run far busier for a small part of its time holds its mean, not its quiet level")
+heldSkewed()
+  // 16 cores for a fifth of the time, half a core for the rest: 3.6 on average
+  val skewed: Map[long, long] = [(long(1600), long(20)), (long(50), long(80))].toMap
+  assertEq(marshal.heldOf(skewed), long(360))
+  assertEq(marshal.learnedUnits([marshal.heldOf(skewed)], 48), Some(15))
+  // a suite that builds for a minute at 8 cores and then waits for 23: its mean, in quarters
+  val suite: Map[long, long] = [(long(800), long(60)), (long(10), long(1380))].toMap
+  assertEq(marshal.heldOf(suite), long(43))
+  assertEq(marshal.learnedUnits([marshal.heldOf(suite)], 48), Some(2))
 
 // The meter after `seconds` one-second samples each adding `perSecond` hundredths of processor time.
 private ran(m: CpuMeter, from: long, seconds: int, perSecond: long, cpu: long) -> (CpuMeter, long, long)
@@ -507,19 +657,19 @@ private ran(m: CpuMeter, from: long, seconds: int, perSecond: long, cpu: long) -
     meter = meter.sampled([CpuSample(1, used)], t)
   (meter, t, used)
 
-@test("a run that bursts and then runs lighter holds its lighter level; its peak stays the burst")
+@test("a run that bursts and then runs lighter holds its mean, above its lighter level; its peak stays the burst")
 heldBurstThenQuiet()
   val (burst, t, cpu) = ran(marshal.startMeter(0), 0, 10, 800, 0)
   assertEq((burst.peak, burst.held()), (long(800), long(800)))
   val (quiet, _, _) = ran(burst, t, 39, 100, cpu)
   assertEq(quiet.peak, long(800))
-  assertEq(quiet.held(), long(100))
+  assertEq(quiet.held(), long(250))
   // ten windows at 8 cores, one across the change at 4.5, the other 38 at 1
   assertEq(quiet.windows.values.sum, long(49))
   assertEq(quiet.windows(100), long(38))
   assertEq(quiet.windows(450), long(1))
-  // and what that teaches: one unit, where the peak taught eight
-  assertEq(marshal.learnedUnits([marshal.taught(quiet.held(), quiet.peak)], 48), Some(4))
+  // and what that teaches: two and a half units, where the peak taught eight
+  assertEq(marshal.learnedUnits([marshal.taught(quiet.held(), quiet.peak)], 48), Some(10))
   assertEq(marshal.learnedUnits([quiet.peak], 48), Some(32))
 
 @test("a steady run holds its level, and an idle one holds 0")
@@ -546,14 +696,15 @@ heldMostlyBusy()
 heldResumed()
   val windows: Map[long, long] = [(long(200), long(6)), (long(900), long(1))].toMap
   val r = marshal.resumedMeter(10000, 150, 900, 9000, windows)
-  assertEq(r.held(), long(200))
+  // six at 2 cores and one at 9: their mean, 3
+  assertEq(r.held(), long(300))
   // the baseline adds no level
   val b = r.sampled([CpuSample(1, 500000)], 11000)
   assertEq(b.windows, windows)
   val c = b.sampled([CpuSample(1, 500900)], 12000)
   assertEq(c.windows.values.sum, long(8))
-  // six of eight at 2 cores: still the level held
-  assertEq(c.held(), long(200))
+  // six of eight at 2 cores, two at 9: the mean again
+  assertEq(c.held(), long(375))
   // four of ten at 9 cores: three quarters now reach it
   val e = c.sampled([CpuSample(1, 501800)], 13000).sampled([CpuSample(1, 502700)], 14000)
   assertEq(e.windows, [(long(200), long(6)), (long(900), long(4))].toMap)

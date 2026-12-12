@@ -11,6 +11,7 @@ module dev.avinlang.marshal
 //   the ticks counted in it, times the processor count;
 // - a process's use is its own processor time and that of the children it has reaped
 //   (`proc_pid_rusage`), so a shell's loop of short programs counts in full while the shell lives.
+import avin.c.{Errno, ESRCH}
 
 @c(const: "HOST_CPU_LOAD_INFO")
 private val hostCpuLoadInfo: int
@@ -115,10 +116,11 @@ machToCenti(t: long, numer: long, denom: long) -> long
   ns / 10000000
 
 // The processor time process `pid` has used, in hundredths of a second: its own (user and system)
-// and that of the children it has reaped, each of them with what it reaped in turn. None where it
-// cannot be asked: a process that has ended, or one of another user's.
-processCpu(pid: long) -> Option[(long, long)]
-  if pid <= 0 || pid > long(int.MaxValue) then return None
+// and that of the children it has reaped, each of them with what it reaped in turn; or why it
+// cannot be asked: `ESRCH` for a process that has ended (or a `pid` no process has), `EPERM` for one
+// of another user's. A process that has ended and waits to be reaped still answers.
+processCpuAsked(pid: long) -> Result[(long, long), Errno]
+  if pid <= 0 || pid > long(int.MaxValue) then return Err(ESRCH)
   rusage(int(pid), rusageInfoV2) match
     Ok(info) ->
       val (numer, denom) = timebase
@@ -128,5 +130,10 @@ processCpu(pid: long) -> Option[(long, long)]
         numer,
         denom
       )
-      Some((own, reaped))
-    Err(_) -> None
+      Ok((own, reaped))
+    Err(e) -> Err(e)
+
+// `processCpuAsked`'s times; None where the process cannot be asked.
+processCpu(pid: long) -> Option[(long, long)] = processCpuAsked(pid) match
+  Ok(times) -> Some(times)
+  Err(_) -> None

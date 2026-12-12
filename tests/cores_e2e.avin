@@ -154,6 +154,32 @@ realPsSmoke()
   assert(end("cpu_ms").asLong.exists(ms -> ms > 0), s"$end")
   cleanUp(home)
 
+// A program that keeps one core busy for 3 seconds of processor time, runs and reaps a short child,
+// rests long enough to be sampled with its reaped time, and then replaces itself with `sleep`.
+private val ExecScript: string = """
+my $until = 3;
+while ((times)[0] + (times)[1] < $until) { my $x = 0; $x += $_ for 1 .. 20000; }
+my $pid = fork();
+if ($pid == 0) { while ((times)[0] + (times)[1] < 0.3) { my $x = 0; $x += $_ for 1 .. 20000; } exit 0; }
+waitpid($pid, 0);
+select(undef, undef, undef, 2.5);
+exec("sleep", "3");
+"""
+
+@test("with the real ps, a program that replaces itself is not counted again: one core stays one core")
+realPsExec()
+  val home = newHome()
+  fs.writeText(home + "/exec.pl", ExecScript).ok.get
+  val id = submitted(home, "--kind", "cpu", "--dir", home, "--", "perl", "exec.pl")
+  assertEq(m(home, "wait", id.toString()).code, 0)
+  val end = endingOf(home, id)
+  // one thread at a time: never much over a core, where counting its 3 seconds again at the
+  // exec made the two seconds around it read over 1.6
+  assert(end("peak_cores").asReal.exists(c -> 0.0 < c <= 1.3), s"$end")
+  // 3.3 seconds used in all, not 6.6
+  assert(end("cpu_ms").asLong.exists(ms -> 2500 <= ms <= 5000), s"$end")
+  cleanUp(home)
+
 @test("idle runs learn a quarter unit, and four of them then run together in a budget of one")
 idleQuarter()
   val home = newHome("{\"units\": 1, \"learn_min_runs\": 1}")
