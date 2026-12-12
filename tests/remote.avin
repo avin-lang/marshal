@@ -1,0 +1,419 @@
+module tests
+
+// The remote API's parts that read no socket (remote/remote.avin): config.json's `remote`, the
+// token, the bearer check, the JSON of a job and of the status in 0.6's fields, the order of the
+// jobs, and the pieces of a log. The listener itself is remote_e2e.avin's.
+import avin.fs
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.protocol.{JobView, NominationView, ReservationView, StatusView}
+import dev.avinlang.marshal.remote
+import dev.avinlang.marshal.remote.RemoteSettings
+
+private readRemoteOf(text: string) -> Result[RemoteSettings, string] =
+  marshal.readConfig(text, 64 * 1024 * 1024 * 1024).map(c -> c.remote)
+
+@test("remote: config.json's remote: off by default, on with enabled, port 7177 and bind 127.0.0.1 unless given")
+remoteConfigReads()
+  assertEq(readRemoteOf(""), Ok(RemoteSettings(false, 7177, "127.0.0.1")))
+  assertEq(readRemoteOf("{\"memory\": \"10G\"}"), Ok(RemoteSettings(false, 7177, "127.0.0.1")))
+  assertEq(readRemoteOf("{\"remote\": {}}"), Ok(RemoteSettings(false, 7177, "127.0.0.1")))
+  assertEq(readRemoteOf("{\"remote\": {\"enabled\": true}}"), Ok(RemoteSettings(true, 7177, "127.0.0.1")))
+  assertEq(
+    readRemoteOf("{\"remote\": {\"enabled\": true, \"port\": 7200}}"),
+    Ok(RemoteSettings(true, 7200, "127.0.0.1"))
+  )
+  assertEq(readRemoteOf("{\"remote\": {\"enabled\": false, \"port\": 1}}"), Ok(RemoteSettings(false, 1, "127.0.0.1")))
+  assertEq(readRemoteOf("{\"remote\": {\"port\": 65535}}"), Ok(RemoteSettings(false, 65535, "127.0.0.1")))
+  assertEq(
+    readRemoteOf("{\"remote\": {\"enabled\": true, \"bind\": \"0.0.0.0\"}}"),
+    Ok(RemoteSettings(true, 7177, "0.0.0.0"))
+  )
+  assertEq(readRemoteOf("{\"remote\": {\"bind\": \"192.168.1.20\"}}"), Ok(RemoteSettings(false, 7177, "192.168.1.20")))
+
+@test("remote: config.json's remote refuses what is not an object, an unknown key, a bad enabled, port or bind")
+remoteConfigRefuses()
+  val shape = "config.json: `remote` is an object such as {\"enabled\": true, \"port\": 7177}"
+  assertEq(readRemoteOf("{\"remote\": true}"), Err(shape))
+  assertEq(readRemoteOf("{\"remote\": [1]}"), Err(shape))
+  assertEq(readRemoteOf("{\"remote\": {\"host\": \"x\"}}"), Err("config.json: no setting `remote.host`"))
+  assertEq(readRemoteOf("{\"remote\": {\"enabled\": \"yes\"}}"), Err("config.json: `remote.enabled` is true or false"))
+  val port = "config.json: `remote.port` is a port number from 1 to 65535"
+  for p in ["0", "65536", "-1", "\"7177\"", "71.5", "null"]
+    assert(readRemoteOf(s"{\"remote\": {\"enabled\": true, \"port\": $p}}") == Err(port), p)
+  val bind = "config.json: `remote.bind` is an IPv4 address, such as \"0.0.0.0\" for every interface"
+  for b in [
+    "\"\"",
+    "\"localhost\"",
+    "\"0.0.0\"",
+    "\"1.2.3.4.5\"",
+    "\"256.0.0.1\"",
+    "\"1..2.3\"",
+    "\"::1\"",
+    "0",
+    "true",
+    "\"a.b.c.d\"",
+    "\"1234.0.0.1\""
+  ]
+    assert(readRemoteOf(s"{\"remote\": {\"bind\": $b}}") == Err(bind), b)
+
+@test("remote: a top-level `bind` is no setting: the address is remote.bind")
+topLevelBindRefused()
+  assertEq(readRemoteOf("{\"bind\": \"0.0.0.0\"}"), Err("config.json: no setting `bind`"))
+
+@test("remote: isLoopback: 127.0.0.0/8 serves this machine alone; 0.0.0.0 and a LAN address do not")
+loopbackAddresses()
+  assert(remote.isLoopback("127.0.0.1"))
+  assert(remote.isLoopback("127.1.2.3"))
+  assert(!remote.isLoopback("0.0.0.0"))
+  assert(!remote.isLoopback("192.168.1.20"))
+  assert(!remote.isLoopback("10.127.0.1"))
+
+// A job as the daemon shows it, with the fields the JSON tests give.
+private aJob(
+    id: long,
+    state: string,
+    kind: string = "",
+    label: string = "",
+    why: string = "",
+    outcome: string = "",
+    code: long = 0,
+    startedAt: long = 0,
+    endedAt: long = 0,
+    deadlineMs: long = 0,
+    borrower: bool = false,
+    noBorrow: bool = false
+) -> JobView = JobView(
+  id,
+  id,
+  "urgent",
+  state,
+  "sysl",
+  kind,
+  label,
+  ["sleep", "1"],
+  "/tmp/w",
+  "/tmp/log",
+  8589934592,
+  "learned",
+  measured = 1073741824,
+  peak = 2147483648,
+  borrower = borrower,
+  noBorrow = noBorrow,
+  deadlineMs = deadlineMs,
+  submittedAt = 1765000000000,
+  startedAt = startedAt,
+  endedAt = endedAt,
+  outcome = outcome,
+  code = code,
+  why = why,
+  preemptions = if noBorrow then 1 else 0,
+  elapsedMs = 61999
+)
+
+private keysOf(j: Json) -> Vector[string] = j.asMembers.get.map(m -> m.0)
+
+@test(
+  "remote: a job's JSON: every 0.6 field, in order: level, owner, kind, label, reservation, measured memory, WHY, borrowing"
+)
+jobJsonFields()
+  val j = remote.jobJson(
+    aJob(3, "running", kind = "gate", label = "the gate", startedAt = 1765000001000, borrower = true)
+  )
+  assertEq(keysOf(j), remote.JobFields)
+  assertEq(j("id").asLong, Some(3))
+  assertEq(j("level").asString, Some("urgent"))
+  assertEq(j("state").asString, Some("running"))
+  assertEq(j("owner").asString, Some("sysl"))
+  assertEq(j("kind").asString, Some("gate"))
+  assertEq(j("label").asString, Some("the gate"))
+  assertEq(j("dir").asString, Some("/tmp/w"))
+  assertEq(j("resv_bytes").asLong, Some(8589934592))
+  assertEq(j("resv_from").asString, Some("learned"))
+  assertEq(j("measured_bytes").asLong, Some(1073741824))
+  assertEq(j("peak_bytes").asLong, Some(2147483648))
+  assertEq(j("borrower").asBool, Some(true))
+  assertEq(j("preempted").asBool, Some(false))
+  assertEq(j("submitted").asString, Some("2025-12-06T05:46:40Z"))
+  assertEq(j("started").asString, Some("2025-12-06T05:46:41Z"))
+  assertEq(j("elapsed_s").asLong, Some(61))
+  for k in ["why", "ended", "deadline_s", "outcome", "exit"]
+    assert(j(k) == Json.Null, k)
+  // the command, its environment and pids are not the API's
+  for k in ["argv", "env", "pid", "pgid", "log"]
+    assert(j.get(k).isEmpty, k)
+
+@test("remote: a waiting job's JSON carries its WHY; a preempted one says so; empty kind and label are null")
+jobJsonWhyAndPreempted()
+  val j = remote.jobJson(aJob(4, "queued", why = "waits for 9G; 2G free", noBorrow = true, deadlineMs = 7200000))
+  assertEq(j("why").asString, Some("waits for 9G; 2G free"))
+  assertEq(j("preempted").asBool, Some(true))
+  assertEq(j("preemptions").asLong, Some(1))
+  assertEq(j("borrower").asBool, Some(false))
+  assertEq(j("kind"), Json.Null)
+  assertEq(j("label"), Json.Null)
+  assertEq(j("started"), Json.Null)
+  assertEq(j("deadline_s").asLong, Some(7200))
+
+@test("remote: an ended job's JSON: its outcome, its exit status as run and wait exit with, its end")
+jobJsonEnded()
+  val ok = remote.jobJson(
+    aJob(5, "ended", outcome = "exit", code = 0, startedAt = 1765000001000, endedAt = 1765000002000)
+  )
+  assertEq(ok("outcome").asString, Some("exit"))
+  assertEq(ok("exit").asLong, Some(0))
+  assertEq(ok("ended").asString, Some("2025-12-06T05:46:42Z"))
+  val failed = remote.jobJson(aJob(6, "ended", outcome = "exit", code = 3, endedAt = 1))
+  assertEq(failed("exit").asLong, Some(3))
+  val evicted = remote.jobJson(aJob(7, "ended", outcome = "evicted", endedAt = 1))
+  assertEq(evicted("outcome").asString, Some("evicted"))
+  assertEq(evicted("exit").asLong, Some(137))
+
+private aStatus(reservation: Option[ReservationView], available: long) -> StatusView = StatusView(
+  "0.6.0",
+  42,
+  10737418240,
+  4294967296,
+  3221225472,
+  1073741824,
+  536870912,
+  "warn",
+  available,
+  0,
+  "process-group",
+  true,
+  reservation,
+  [NominationView(9, 536870912, [3])],
+  2,
+  5,
+  diskFree = 21474836480
+)
+
+@test(
+  "remote: the status's JSON: version, host, memory figures, pressure and available memory, the reservation, the counts"
+)
+statusJsonFields()
+  val s = remote.statusJson(aStatus(Some(ReservationView("sysl", 1765000060000, 59999)), 6442450944), "my-mac")
+  assertEq(
+    keysOf(s),
+    [
+      "version", "host", "memory", "pressure", "available_bytes", "swap_used_bytes", "disk_free_bytes", "containment",
+      "paused", "reservation", "jobs"
+    ]
+  )
+  assertEq(s("version").asString, Some("0.6.0"))
+  assertEq(s("host").asString, Some("my-mac"))
+  val mem = s("memory")
+  assertEq(keysOf(mem), ["budget_bytes", "held_bytes", "reserved_bytes", "measured_bytes", "nominated_bytes"])
+  assertEq(mem("budget_bytes").asLong, Some(10737418240))
+  assertEq(mem("held_bytes").asLong, Some(4294967296))
+  assertEq(mem("reserved_bytes").asLong, Some(3221225472))
+  assertEq(mem("measured_bytes").asLong, Some(1073741824))
+  assertEq(mem("nominated_bytes").asLong, Some(536870912))
+  assertEq(s("pressure").asString, Some("warn"))
+  assertEq(s("available_bytes").asLong, Some(6442450944))
+  assertEq(s("disk_free_bytes").asLong, Some(21474836480))
+  assertEq(s("containment").asString, Some("process-group"))
+  assertEq(s("paused").asBool, Some(true))
+  assertEq(s("reservation")("owner").asString, Some("sysl"))
+  assertEq(s("reservation")("until").asString, Some("2025-12-06T05:47:40Z"))
+  assertEq(s("reservation")("left_s").asLong, Some(59))
+  assertEq(s("jobs")("running").asLong, Some(2))
+  assertEq(s("jobs")("queued").asLong, Some(5))
+
+@test("remote: the status's JSON: no reservation and memory not read are null")
+statusJsonUnknowns()
+  val s = remote.statusJson(aStatus(None, -1), "h")
+  assertEq(s("reservation"), Json.Null)
+  assertEq(s("available_bytes"), Json.Null)
+
+@test(
+  "remote: the jobs' JSON: running and stopping by id, then the ones not started by id, then the ended, latest first"
+)
+jobsOrder()
+  val jobs = [
+    aJob(1, "ended", endedAt = 100),
+    aJob(2, "queued"),
+    aJob(3, "running"),
+    aJob(4, "ended", endedAt = 300),
+    aJob(5, "held"),
+    aJob(6, "stopping"),
+    aJob(7, "waiting"),
+    aJob(8, "ended", endedAt = 200)
+  ]
+  val listed = remote.jobsJson(jobs)("jobs").asVector.get.map(j -> j("id").asLong.get)
+  assertEq(listed, [3, 6, 2, 5, 7, 4, 8, 1])
+
+@test("remote: a new token is 26 lower-case base32 characters, a different one each time")
+newTokens()
+  val a = remote.newToken()
+  val b = remote.newToken()
+  assertEq(a.byteLength, 26)
+  assert(remote.isToken(a), a)
+  assert(remote.isToken(b), b)
+  assert(a != b)
+  assert(a.forall(c -> 'a' <= c <= 'z' || '2' <= c <= '7'), a)
+
+@test("remote: isToken: exactly 26 characters of a-z and 2-7")
+tokenShape()
+  assert(remote.isToken("abcdefghijklmnopqrstuvwxyz"))
+  assert(remote.isToken("22222222222222222222222222"))
+  assert(remote.isToken("77777777777777777777777777"))
+  assert(!remote.isToken(""))
+  assert(!remote.isToken("abcdefghijklmnopqrstuvwxy"))
+  assert(!remote.isToken("abcdefghijklmnopqrstuvwxyza"))
+  assert(!remote.isToken("Abcdefghijklmnopqrstuvwxyz"))
+  assert(!remote.isToken("abcdefghijklmnopqrstuvwxy1"))
+  assert(!remote.isToken("abcdefghijklmnopqrstuvwxy8"))
+  assert(!remote.isToken("abcdefghijklmnopqrstuvwxy="))
+  assert(!remote.isToken("abcdefghijklmnopqrstuvwxyé"))
+
+@test("remote: ensureToken makes the token file mode 0600 once, and answers the same token after")
+ensureTokenOnce()
+  val home = fs.createTempDir("marshal-remote-").ok.get
+  val t = remote.ensureToken(home).ok.get
+  assert(remote.isToken(t), t)
+  assertEq(fs.readText(home + "/remote-token").ok, Some(t + "\n"))
+  assertEq(fs.permissions(home + "/remote-token").ok, Some(0o600))
+  assertEq(remote.ensureToken(home).ok, Some(t))
+  assertEq(remote.readToken(home), Some(t))
+  // no temporary file is left beside it
+  assertEq(fs.listDir(home).ok, Some(["remote-token"]))
+  val _ = fs.removeDirAll(home)
+
+@test("remote: ensureToken puts a token file loosened by hand back to 0600, and replaces one that holds no token")
+ensureTokenRepairs()
+  val home = fs.createTempDir("marshal-remote-").ok.get
+  val t = remote.ensureToken(home).ok.get
+  fs.setPermissions(home + "/remote-token", 0o644).ok.get
+  assertEq(remote.ensureToken(home).ok, Some(t))
+  assertEq(fs.permissions(home + "/remote-token").ok, Some(0o600))
+  fs.writeText(home + "/remote-token", "not a token\n").ok.get
+  assertEq(remote.readToken(home), None)
+  val u = remote.ensureToken(home).ok.get
+  assert(remote.isToken(u) && u != t, u)
+  assertEq(fs.permissions(home + "/remote-token").ok, Some(0o600))
+  val _ = fs.removeDirAll(home)
+
+@test("remote: ensureToken makes marshal's home where it is missing")
+ensureTokenMakesHome()
+  val dir = fs.createTempDir("marshal-remote-").ok.get
+  val home = dir + "/new/home"
+  assert(remote.isToken(remote.ensureToken(home).ok.get))
+  assertEq(fs.permissions(home + "/remote-token").ok, Some(0o600))
+  val _ = fs.removeDirAll(dir)
+
+@test("remote: rotateToken replaces the token with a new one, mode 0600")
+rotateTokens()
+  val home = fs.createTempDir("marshal-remote-").ok.get
+  val t = remote.ensureToken(home).ok.get
+  val u = remote.rotateToken(home).ok.get
+  assert(remote.isToken(u) && u != t, u)
+  assertEq(remote.readToken(home), Some(u))
+  assertEq(fs.permissions(home + "/remote-token").ok, Some(0o600))
+  assertEq(fs.listDir(home).ok, Some(["remote-token"]))
+  val _ = fs.removeDirAll(home)
+
+@test(
+  "remote: readToken: None for no file, an empty one, or one holding no token; a token is read without its line feed"
+)
+readTokens()
+  val home = fs.createTempDir("marshal-remote-").ok.get
+  assertEq(remote.readToken(home), None)
+  fs.writeText(home + "/remote-token", "").ok.get
+  assertEq(remote.readToken(home), None)
+  fs.writeText(home + "/remote-token", "abcdefghijklmnopqrstuvwxyz").ok.get
+  assertEq(remote.readToken(home), Some("abcdefghijklmnopqrstuvwxyz"))
+  fs.writeText(home + "/remote-token", "  abcdefghijklmnopqrstuvwxyz \n").ok.get
+  assertEq(remote.readToken(home), Some("abcdefghijklmnopqrstuvwxyz"))
+  val _ = fs.removeDirAll(home)
+
+@test("remote: authorized: a Bearer header with the token, the scheme in any case; nothing else")
+bearerCheck()
+  val t = "abcdefghijklmnopqrstuvwxyz"
+  assert(remote.authorized(Some("Bearer " + t), Some(t)))
+  assert(remote.authorized(Some("bearer " + t), Some(t)))
+  assert(remote.authorized(Some("BEARER " + t), Some(t)))
+  assert(remote.authorized(Some("Bearer  " + t + " "), Some(t)))
+  // missing, wrong, the wrong scheme, a token one character off at the end or the start
+  assert(!remote.authorized(None, Some(t)))
+  assert(!remote.authorized(Some(""), Some(t)))
+  assert(!remote.authorized(Some("Bearer"), Some(t)))
+  assert(!remote.authorized(Some("Bearer "), Some(t)))
+  assert(!remote.authorized(Some(t), Some(t)))
+  assert(!remote.authorized(Some("Basic " + t), Some(t)))
+  assert(!remote.authorized(Some("Bearer: " + t), Some(t)))
+  assert(!remote.authorized(Some("Bearer abcdefghijklmnopqrstuvwxy2"), Some(t)))
+  assert(!remote.authorized(Some("Bearer 2bcdefghijklmnopqrstuvwxyz"), Some(t)))
+  assert(!remote.authorized(Some("Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ"), Some(t)))
+  assert(!remote.authorized(Some("Bearer " + t + "a"), Some(t)))
+  assert(!remote.authorized(Some("Bearer " + t.dropRight(1)), Some(t)))
+  assert(!remote.authorized(Some("Bearer " + t + " " + t), Some(t)))
+  // with no token at all nothing is authorized, the empty one included
+  assert(!remote.authorized(Some("Bearer " + t), None))
+  assert(!remote.authorized(Some("Bearer "), None))
+  assert(!remote.authorized(None, None))
+
+@test("remote: an error body is {\"error\": message}, escaped as JSON")
+remoteErrors()
+  assertEq(remote.errorBody("unauthorized"), "{\"error\":\"unauthorized\"}")
+  assertEq(remote.errorBody("a \"b\""), "{\"error\":\"a \\\"b\\\"\"}")
+
+private bytesOf(codes: Vector[int]) -> Array[byte] = codes.map(c -> byte(c)).toArray()
+
+@test("remote: cutOff: where a character the bytes end inside begins, else their length")
+cutOffs()
+  assertEq(remote.cutOff(bytesOf([])), 0)
+  assertEq(remote.cutOff(bytesOf([0x61])), 1)
+  // é is C3 A9; € is E2 82 AC; 😀 is F0 9F 98 80
+  assertEq(remote.cutOff(bytesOf([0x61, 0xC3, 0xA9])), 3)
+  assertEq(remote.cutOff(bytesOf([0x61, 0xC3])), 1)
+  assertEq(remote.cutOff(bytesOf([0xE2, 0x82, 0xAC])), 3)
+  assertEq(remote.cutOff(bytesOf([0xE2, 0x82])), 0)
+  assertEq(remote.cutOff(bytesOf([0x61, 0xE2])), 1)
+  assertEq(remote.cutOff(bytesOf([0xF0, 0x9F, 0x98, 0x80])), 4)
+  assertEq(remote.cutOff(bytesOf([0x61, 0xF0, 0x9F, 0x98])), 1)
+  assertEq(remote.cutOff(bytesOf([0x61, 0xF0, 0x9F])), 1)
+  // a byte that is not UTF-8 at the end, or stray continuation bytes, are not cut characters
+  assertEq(remote.cutOff(bytesOf([0x61, 0xFF])), 2)
+  assertEq(remote.cutOff(bytesOf([0x80, 0x80])), 2)
+  assertEq(remote.cutOff(bytesOf([0x80, 0x80, 0x80, 0x80, 0x80])), 5)
+
+@test("remote: logPiece: from the start, from the middle, at the end, done only once ended and at the end")
+logPieces()
+  val text = "hello\nworld\n".utf8
+  assertEq(remote.logPiece(text, 0, 12, false), remote.LogPiece(0, 12, false, "hello\nworld\n"))
+  assertEq(remote.logPiece(text, 0, 12, true), remote.LogPiece(0, 12, true, "hello\nworld\n"))
+  assertEq(remote.logPiece(text.slice(0, 5), 0, 12, true), remote.LogPiece(0, 5, false, "hello"))
+  assertEq(remote.logPiece(text.slice(6, 12), 6, 12, true), remote.LogPiece(6, 12, true, "world\n"))
+  assertEq(remote.logPiece(Array.empty[byte](), 12, 12, false), remote.LogPiece(12, 12, false, ""))
+  assertEq(remote.logPiece(Array.empty[byte](), 12, 12, true), remote.LogPiece(12, 12, true, ""))
+  assertEq(remote.logPiece(Array.empty[byte](), 0, 0, true), remote.LogPiece(0, 0, true, ""))
+
+@test("remote: logPiece: bytes that are not UTF-8 are U+FFFD, the offsets the raw bytes'")
+logPieceInvalid()
+  val bytes = bytesOf([0x61, 0xFF, 0x62, 0x80, 0x63])
+  assertEq(remote.logPiece(bytes, 10, 15, true), remote.LogPiece(10, 15, true, "a\u{fffd}b\u{fffd}c"))
+  // a piece beginning inside a character reads its continuation bytes as U+FFFD
+  assertEq(remote.logPiece(bytesOf([0xA9, 0x61]), 1, 3, true), remote.LogPiece(1, 3, true, "\u{fffd}a"))
+
+@test("remote: logPiece: a character cut by max is left whole for the next piece")
+logPieceCutByMax()
+  // "aé€" is 61 C3 A9 E2 82 AC
+  val all = bytesOf([0x61, 0xC3, 0xA9, 0xE2, 0x82, 0xAC])
+  assertEq(remote.logPiece(all.slice(0, 2), 0, 6, true), remote.LogPiece(0, 1, false, "a"))
+  assertEq(remote.logPiece(all.slice(1, 5), 1, 6, true), remote.LogPiece(1, 3, false, "é"))
+  assertEq(remote.logPiece(all.slice(3, 6), 3, 6, true), remote.LogPiece(3, 6, true, "€"))
+  // a piece that could hold no whole character gives the cut bytes, so the next one moves on
+  assertEq(remote.logPiece(all.slice(3, 4), 3, 6, true), remote.LogPiece(3, 4, false, "\u{fffd}"))
+  assertEq(remote.logPiece(all.slice(1, 2), 1, 6, false), remote.LogPiece(1, 2, false, "\u{fffd}"))
+
+@test(
+  "remote: logPiece: at the log's end, a cut character waits for the rest while the job runs, and is U+FFFD once it has ended"
+)
+logPieceCutAtEnd()
+  val bytes = bytesOf([0x61, 0xE2, 0x82])
+  assertEq(remote.logPiece(bytes, 0, 3, false), remote.LogPiece(0, 1, false, "a"))
+  assertEq(remote.logPiece(bytes.slice(1, 3), 1, 3, false), remote.LogPiece(1, 1, false, ""))
+  assertEq(remote.logPiece(bytes, 0, 3, true), remote.LogPiece(0, 3, true, "a\u{fffd}"))

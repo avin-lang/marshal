@@ -49,6 +49,7 @@ import dev.avinlang.marshal.protocol.{
 import dev.avinlang.marshal.protocol.{Submitted, Ended, Found, Listing, Status, Done, Killed, Failed, Hi}
 import dev.avinlang.marshal.protocol.{Amend, Rerun, Polite, Kinds}
 import dev.avinlang.marshal.ledger
+import dev.avinlang.marshal.remote
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Evict}
 
@@ -122,6 +123,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   var restartWhenClear: Option[(string, Channel[Reply])] = None
   // polite mode as the user last set it by hand (amend.avin)
   var polite: Option[marshal.PoliteSetting] = None
+  // the remote API while it serves (remote/server.avin)
+  var remoteRun: Option[remote.RemoteRun] = None
 
   settings() -> learn.Settings = learn.Settings(config.defaultMem, config.budget)
 
@@ -799,8 +802,29 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     dirty = true
     save()
     val _ = fs.remove(home + "/sock") // the new image binds it again
+    stopRemote() // the new image binds its port again
     val e = process.exec(program, ["daemon", "--resume"]).err.get
     eprintln(s"marshal: cannot restart as $program: ${e.message}; this daemon goes on")
+    startRemote()
+
+  // ---- the remote API ----
+
+  // Starts the remote API where config.json turns it on. It asks this daemon as a client does, by
+  // `FromClient`, its reply channel holding one reply so the daemon never waits on it.
+  startRemote()
+    if !config.remote.enabled then return ()
+    val channel = events
+    remoteRun = remote.start(home, config.remote, request -> asked(channel, request), reportedVersion())
+
+  stopRemote()
+    for r in remoteRun.toList do remote.stop(r)
+    remoteRun = None
+
+// The daemon's reply to `request`, asked as a client asks it; None where the daemon has stopped.
+asked(events: Channel[Message], request: Request) -> Option[Reply]
+  val back = Channel[Reply](1)
+  events.send(FromClient(request, back))
+  back.receive()
 
 // Serves one client: each request line is handed to the daemon's thread and its reply written back.
 // A client that goes away only ends this thread.
@@ -867,6 +891,7 @@ run(home: string, resumed: bool = false) -> int
   d.reading = marshal.readMemory()
   d.diskFree = marshal.diskFree([home]).getOrElse(-1)
   d.restore(resumed)
+  d.startRemote()
   spawn(() ->
     loop
       listener.accept() match
@@ -902,4 +927,5 @@ run(home: string, resumed: bool = false) -> int
   d.pass()
   d.save()
   d.serve()
+  d.stopRemote()
   0

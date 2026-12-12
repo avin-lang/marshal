@@ -1,0 +1,296 @@
+module tests
+
+// End to end, the remote API (remote/server.avin) against a daemon on a free port: off unless
+// config.json turns it on; on 127.0.0.1 by default, refused at the machine's LAN address and not
+// advertised; answering at the LAN address with `remote.bind` 0.0.0.0, advertised by a stand-in for
+// `dns-sd` (`$MARSHAL_TEST_DNS_SD`) that ends with the daemon and is replaced by a restart; each
+// endpoint's 0.6 fields; the token, refused when missing or wrong; and a job's log served by byte
+// offsets. The helpers not defined here are e2e.avin's and daemon_e2e.avin's.
+import avin.fs
+import avin.net.{TcpListener, TcpStream}
+import avin.net.http
+import avin.process
+import avin.process.Command
+import avin.time.seconds
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.remote
+
+// A port nothing listens on now.
+freePort() -> int
+  val l = TcpListener.bind("127.0.0.1", 0).ok.get
+  val p = l.port()
+  val _ = l.close()
+  p
+
+// This machine's first IPv4 address that is not loopback, as `ifconfig` lists it: the address
+// another machine on the network would reach it at.
+lanAddress() -> string
+  val text = Command("ifconfig").output().getOrElse("")
+  for line in text.lines
+    val words = line.trim.split(" ").toVector
+    if words.length >= 2 && words(0) == "inet" && !remote.isLoopback(words(1)) then return words(1)
+  fail(s"this machine has no IPv4 address but loopback; ifconfig says:\n$text")
+
+// The stand-in for `dns-sd`: it adds a line of its pid and arguments to `dns-sd.log` in the home,
+// then sleeps as the real one stays registered.
+private val FakeDnsSd: string = """
+#!/bin/sh
+echo "$$ $*" >> "$(dirname "$0")/dns-sd.log"
+exec sleep 600
+"""
+
+// A home whose config.json turns the remote API on at `port`, with `bind` where it is not empty and
+// `extra` members before `remote`, with the stand-in for `dns-sd` beside it.
+remoteHome(port: int, bind: string = "", extra: string = "") -> string
+  val b = if bind.isEmpty then "" else s", \"bind\": \"$bind\""
+  val home = newHome(s"{$extra\"remote\": {\"enabled\": true, \"port\": $port$b}}")
+  fs.writeText(home + "/dns-sd.sh", FakeDnsSd).ok.get
+  assertEq(Command("chmod", "+x", home + "/dns-sd.sh").run().ok, Some(process.ExitStatus.Exited(0)))
+  home
+
+daemonLog(home: string) -> string = fs.readText(home + "/daemon.log").getOrElse("")
+
+// Starts the daemon of `home` (by `ls`, with the stand-in for `dns-sd`) and answers the token once
+// the listener is up.
+remoteDaemon(home: string) -> string
+  assertEq(mWith(home, [("MARSHAL_TEST_DNS_SD", home + "/dns-sd.sh")], "ls").code, 0)
+  assert(within(5000, () -> daemonLog(home).contains("remote API listening on")), daemonLog(home))
+  m(home, "remote", "token").out.trim
+
+// A GET of `path` at `host`.
+rget(port: int, path: string, headers: Vector[(string, string)] = [], host: string = "127.0.0.1") -> http.Response =
+  http.get(s"http://$host:$port$path", headers).ok.get
+
+private bearer(token: string) -> Vector[(string, string)] = [("Authorization", s"Bearer $token")]
+
+// A GET of `path` with the bearer token `token`, which must answer 200: its JSON.
+rjson(port: int, path: string, token: string) -> Json
+  val r = rget(port, path, bearer(token))
+  assert(r.status == 200, s"$path: ${r.status} ${r.text}")
+  assertEq(r.header("Content-Type"), Some("application/json"))
+  json.parse(r.text).ok.get
+
+// Asserts `r` is the error `status` with `{"error": message}`.
+rerror(r: http.Response, status: int, message: string)
+  assert(r.status == status, s"${r.status} ${r.text}")
+  assertEq(r.text, "{\"error\":" + Json.str(message).render + "}")
+
+// Whether a TCP connection to `host`:`port` is refused.
+refused(port: int, host: string = "127.0.0.1") -> bool = TcpStream.connect(host, port, seconds(2)).isErr
+
+// The pids the stand-in for `dns-sd` recorded, in the order it started.
+dnsSdPids(home: string) -> Vector[long] =
+  fs.readText(home + "/dns-sd.log").getOrElse("").lines.filter(l -> l.nonEmpty).map(
+    l -> l.split(" ")(0).toLong()
+  ).toVector
+
+private alive(pid: long) -> bool = process.signal(pid, 0).isOk
+
+@test("remote e2e: off unless config.json turns it on: nothing listens, no token is made")
+remoteOffByDefault()
+  val port = freePort()
+  val home = newHome(s"{\"remote\": {\"port\": $port}}")
+  defer cleanUp(home)
+  assertEq(m(home, "ls").code, 0)
+  assert(refused(port))
+  assert(!fs.exists(home + "/remote-token"))
+  assert(!daemonLog(home).contains("remote API"), daemonLog(home))
+
+@test("remote e2e: a bad remote.bind keeps the daemon from starting, saying why")
+remoteBadBind()
+  val home = newHome("{\"remote\": {\"enabled\": true, \"bind\": \"everywhere\"}}")
+  defer cleanUp(home)
+  val r = m(home, "ls")
+  assertEq(r.code, 2)
+  assert(r.out.contains("config.json: `remote.bind` is an IPv4 address"), r.out)
+
+@test(
+  "remote e2e: by default it binds 127.0.0.1: it answers there, is refused at the LAN address, and is not advertised"
+)
+remoteLoopbackByDefault()
+  val port = freePort()
+  val lan = lanAddress()
+  val home = remoteHome(port)
+  defer cleanUp(home)
+  val t = remoteDaemon(home)
+  assert(daemonLog(home).contains(s"marshal: remote API listening on 127.0.0.1:$port"), daemonLog(home))
+  assertEq(fs.permissions(home + "/remote-token").ok, Some(0o600))
+  assert(remote.isToken(t), t)
+  assertEq(rget(port, "/v1/status", bearer(t)).status, 200)
+  assert(refused(port, lan), s"$lan:$port answered a loopback bind")
+  assertEq(dnsSdPids(home), [])
+
+@test(
+  "remote e2e: bind 0.0.0.0 answers at the LAN address, is advertised, and the advertisement follows a restart and ends with the daemon"
+)
+remoteLanBind()
+  val port = freePort()
+  val lan = lanAddress()
+  val home = remoteHome(port, bind = "0.0.0.0")
+  defer cleanUp(home)
+  val t = remoteDaemon(home)
+  assert(daemonLog(home).contains(s"marshal: remote API listening on 0.0.0.0:$port"), daemonLog(home))
+  val r = rget(port, "/v1/status", bearer(t), host = lan)
+  assertEq(r.status, 200)
+  rerror(rget(port, "/v1/status", [], host = lan), 401, "unauthorized")
+  assert(within(3000, () -> dnsSdPids(home).length == 1))
+  assert(fs.readText(home + "/dns-sd.log").ok.get.contains(s"_marshal._tcp local $port v=1"))
+  // a restart stops the first image's advertisement and listener; the new image binds and advertises again
+  val restarted = m(home, "restart")
+  assert(restarted.code == 0, restarted.out)
+  assert(within(5000, () -> dnsSdPids(home).length == 2), fs.readText(home + "/dns-sd.log").getOrElse(""))
+  val pids = dnsSdPids(home)
+  assert(within(3000, () -> !alive(pids(0))), "the first image's dns-sd outlived the restart")
+  assert(within(5000, () -> rget(port, "/v1/status", bearer(t), host = lan).status == 200), daemonLog(home))
+  assertEq(m(home, "stop").code, 0)
+  assert(within(3000, () -> !alive(pids(1))), "dns-sd outlived the daemon")
+  assert(within(3000, () -> refused(port)))
+
+@test("remote e2e: a missing, wrong or ill-formed token is 401 on every endpoint; rotate refuses the old token at once")
+remoteTokenRefused()
+  val port = freePort()
+  val home = remoteHome(port)
+  defer cleanUp(home)
+  val t = remoteDaemon(home)
+  val id = submitted(home, "--mem", "1G", "--", "echo", "hi")
+  for path in ["/v1/status", "/v1/jobs", s"/v1/jobs/$id", s"/v1/jobs/$id/log", "/nope"]
+    rerror(rget(port, path), 401, "unauthorized")
+    rerror(rget(port, path, bearer("abcdefghijklmnopqrstuvwxyz")), 401, "unauthorized")
+    rerror(rget(port, path, [("Authorization", "Basic " + t)]), 401, "unauthorized")
+    rerror(rget(port, path, [("Authorization", t)]), 401, "unauthorized")
+  val u = m(home, "remote", "rotate").out.trim
+  assert(remote.isToken(u) && u != t, u)
+  rerror(rget(port, "/v1/status", bearer(t)), 401, "unauthorized")
+  assertEq(rget(port, "/v1/status", bearer(u)).status, 200)
+  assertEq(m(home, "remote", "token").out.trim, u)
+
+@test("remote e2e: remote token works without a daemon and prints the same token again; other words are refused")
+remoteTokenCommand()
+  val home = newHome()
+  defer cleanUp(home)
+  val t = m(home, "remote", "token")
+  assertEq(t.code, 0)
+  assert(remote.isToken(t.out.trim), t.out)
+  assertEq(m(home, "remote", "token").out, t.out)
+  assert(!fs.exists(home + "/daemon.pid"), "remote token started a daemon")
+  assertEq(m(home, "remote").code, 2)
+  assertEq(m(home, "remote", "show").code, 2)
+  assert(m(home, "remote", "--json").out.contains("unknown option `--json`"))
+
+@test(
+  "remote e2e: /v1/status, /v1/jobs and /v1/jobs/{id} give 0.6's fields: level, owner, kind, label, reservation, memory, WHY, pressure"
+)
+remoteEndpointsFields()
+  val port = freePort()
+  val home = remoteHome(port, extra = "\"memory\": \"10G\", ")
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 21474836480)
+  val t = remoteDaemon(home)
+  val a = submitted(
+    home,
+    "--urgent",
+    "--owner",
+    "alpha",
+    "--kind",
+    "gate",
+    "--label",
+    "the gate",
+    "--mem",
+    "8G",
+    "--",
+    "sleep",
+    "300"
+  )
+  assert(reaches(home, a, "running"), m(home, "ls").out)
+  val b = submitted(home, "--low", "--owner", "beta", "--mem", "9G", "--", "sleep", "300")
+  assert(within(5000, () -> view(home, b).why.nonEmpty), m(home, "ls").out)
+  val s = rjson(port, "/v1/status", t)
+  assertEq(s("version").asString, Some(protocol.Version))
+  assert(s("host").asString.get.nonEmpty)
+  assertEq(s("memory")("budget_bytes").asLong, Some(10737418240))
+  assertEq(s("memory")("reserved_bytes").asLong, Some(8589934592))
+  for k in ["held_bytes", "measured_bytes", "nominated_bytes"]
+    assert(s("memory")(k).asLong.isDefined, k)
+  assertEq(s("pressure").asString, Some("normal"))
+  assertEq(s("available_bytes").asLong, Some(21474836480))
+  assertEq(s("containment").asString.isDefined, true)
+  assertEq(s("paused").asBool, Some(false))
+  assertEq(s("reservation"), Json.Null)
+  assertEq(s("jobs")("running").asLong, Some(1))
+  assertEq(s("jobs")("queued").asLong, Some(1))
+  val jobs = rjson(port, "/v1/jobs", t)("jobs").asVector.get
+  assertEq(jobs.map(j -> j("id").asLong.get), [a, b])
+  for j in jobs do assertEq(j.asMembers.get.map(x -> x.0), remote.JobFields)
+  val ja = jobs(0)
+  assertEq(ja("level").asString, Some("urgent"))
+  assertEq(ja("state").asString, Some("running"))
+  assertEq(ja("owner").asString, Some("alpha"))
+  assertEq(ja("kind").asString, Some("gate"))
+  assertEq(ja("label").asString, Some("the gate"))
+  assertEq(ja("resv_bytes").asLong, Some(8589934592))
+  assertEq(ja("resv_from").asString, Some("given"))
+  assert(ja("measured_bytes").asLong.isDefined, ja.render)
+  assertEq(ja("borrower").asBool, Some(false))
+  assertEq(ja("preempted").asBool, Some(false))
+  assert(ja("started").asString.isDefined, ja.render)
+  assertEq(ja("exit"), Json.Null)
+  val jb = rjson(port, s"/v1/jobs/$b", t)
+  assertEq(jb, jobs(1))
+  assertEq(jb("level").asString, Some("low"))
+  assertEq(jb("state").asString, Some("queued"))
+  assertEq(jb("owner").asString, Some("beta"))
+  assertEq(jb("why").asString, Some(view(home, b).why))
+  assertEq(jb("kind"), Json.Null)
+  assertEq(jb("started"), Json.Null)
+  // an ended job: its outcome and exit status
+  assertEq(m(home, "kill", a.toString()).code, 0)
+  assertEq(m(home, "wait", a.toString()).code, 143)
+  val ended = rjson(port, s"/v1/jobs/$a", t)
+  assertEq(ended("state").asString, Some("ended"))
+  assertEq(ended("outcome").asString, Some("killed"))
+  assertEq(ended("exit").asLong, Some(143))
+  assert(ended("ended").asString.isDefined, ended.render)
+  for word in ["999", "0", "-1", "x"]
+    rerror(rget(port, s"/v1/jobs/$word", bearer(t)), 404, "no such job")
+  rerror(rget(port, "/v2/status", bearer(t)), 404, "not found")
+  val post = http.send(http.Request("POST", s"http://127.0.0.1:$port/v1/jobs", bearer(t))).ok.get
+  rerror(post, 405, "method not allowed")
+  assertEq(post.header("Allow"), Some("GET, HEAD"))
+
+@test(
+  "remote e2e: /v1/jobs/{id}/log serves the job's log by byte offset, done once the job has ended and the end is read"
+)
+remoteLogServed()
+  val port = freePort()
+  val home = remoteHome(port)
+  defer cleanUp(home)
+  val t = remoteDaemon(home)
+  val x = submitted(home, "--mem", "1G", "--", "sh", "-c", "echo first line; echo second line; exec sleep 300")
+  assert(within(5000, () -> logOf(home, x).contains("second line")), logOf(home, x))
+  val raw = fs.readText(s"$home/jobs/$x.log").ok.get
+  val size = long(raw.byteLength)
+  val path = s"/v1/jobs/$x/log"
+  val whole = rjson(port, path, t)
+  assertEq(whole.asMembers.get.map(p -> p.0), ["from", "next", "done", "text"])
+  assertEq(whole("from").asLong, Some(0))
+  assertEq(whole("next").asLong, Some(size))
+  assertEq(whole("done").asBool, Some(false))
+  assertEq(whole("text").asString, Some(raw))
+  val tailStart = size - long("second line\n".byteLength)
+  assertEq(
+    rjson(port, s"$path?from=$tailStart", t).render,
+    s"{\"from\":$tailStart,\"next\":$size,\"done\":false,\"text\":\"second line\\n\"}"
+  )
+  assertEq(rjson(port, s"$path?from=$tailStart&max=6", t)("text").asString, Some("second"))
+  rerror(rget(port, s"$path?from=-1", bearer(t)), 400, "`from` is a byte offset: a whole number, at least 0")
+  rerror(rget(port, s"$path?max=0", bearer(t)), 400, "`max` is a number of bytes: a whole number, at least 1")
+  rerror(rget(port, "/v1/jobs/999/log", bearer(t)), 404, "no such job")
+  assertEq(m(home, "kill", x.toString()).code, 0)
+  assertEq(m(home, "wait", x.toString()).code, 143)
+  val end = long(fs.readText(s"$home/jobs/$x.log").ok.get.byteLength)
+  val last = rjson(port, s"$path?from=$tailStart", t)
+  assertEq(last("next").asLong, Some(end))
+  assertEq(last("done").asBool, Some(true))
+  assertEq(rjson(port, s"$path?max=4", t)("done").asBool, Some(false))

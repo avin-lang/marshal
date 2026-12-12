@@ -1,0 +1,288 @@
+module dev.avinlang.marshal.remote
+
+// The remote API's parts that read no socket: its settings in config.json, the token that guards
+// it, and the JSON it answers with. The listener is in server.avin.
+//
+// The API is read-only, plain HTTP/1.1 with JSON bodies, for a phone or a dashboard: the daemon's
+// status, its jobs, and each job's log by byte offset. It listens on 127.0.0.1 unless config.json's
+// `remote.bind` names another address; from another machine it is reached through `ssh -L`. Every
+// request carries `Authorization: Bearer <token>`, the token being 128 random bits written as 26
+// lower-case base32 characters in `<home>/remote-token`, mode 0600.
+import avin.crypto
+import avin.encoding
+import avin.fs
+import avin.io.IoError
+import avin.process
+import avin.random.SecureRandom
+import avin.time
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{JobView, ReservationView, StatusView}
+
+// config.json's `remote`: whether the daemon serves the remote API, the address it binds and its
+// port. Read when the daemon starts, so a change takes effect at its next start or `marshal restart`.
+data RemoteSettings(enabled: bool = false, port: int = DefaultPort, bind: string = Loopback)
+
+// The port the remote API listens on unless `remote.port` names another.
+val DefaultPort: int = 7177
+
+// The address the remote API binds unless `remote.bind` names another: this machine alone.
+val Loopback: string = "127.0.0.1"
+
+// The keys `remote` may hold.
+val RemoteKeys: Vector[string] = ["enabled", "port", "bind"]
+
+// `remote` as config.json gives it, such as `{"enabled": true, "port": 7177, "bind": "0.0.0.0"}`,
+// each key optional; the API stays off unless `enabled` is true, and binds 127.0.0.1 unless `bind`
+// names another IPv4 address.
+readRemote(j: Option[Json]) -> Result[RemoteSettings, string]
+  val r = j match
+    None -> return Ok(RemoteSettings())
+    Some(v) -> v
+  if r.asMembers.isEmpty then return Err(
+    "config.json: `remote` is an object such as {\"enabled\": true, \"port\": 7177}"
+  )
+  for key in r.keys
+    if !RemoteKeys.contains(key) then return Err(s"config.json: no setting `remote.$key`")
+  val enabled = r.get("enabled") match
+    None -> false
+    Some(v) -> v.asBool match
+      Some(b) -> b
+      None -> return Err("config.json: `remote.enabled` is true or false")
+  val port = r.get("port") match
+    None -> DefaultPort
+    Some(v) -> v.asInt.filter(p -> 1 <= p <= 65535) match
+      Some(p) -> p
+      None -> return Err("config.json: `remote.port` is a port number from 1 to 65535")
+  val bind = r.get("bind") match
+    None -> Loopback
+    Some(v) -> v.asString.filter(isAddress) match
+      Some(a) -> a
+      None -> return Err("config.json: `remote.bind` is an IPv4 address, such as \"0.0.0.0\" for every interface")
+  Ok(RemoteSettings(enabled, port, bind))
+
+// Whether `text` is an IPv4 address in dotted form: four numbers from 0 to 255.
+isAddress(text: string) -> bool
+  val parts = text.split(".").toVector
+  parts.length == 4 && parts.forall(p ->
+    p.nonEmpty && p.byteLength <= 3 && p.forall(c -> '0' <= c <= '9') && p.toInt() <= 255)
+
+// Whether binding `address` serves this machine alone: an address in 127.0.0.0/8.
+isLoopback(address: string) -> bool = address.startsWith("127.")
+
+// The token's file in marshal's home.
+tokenFile(home: string) -> string = home + "/remote-token"
+
+// How many characters a token has: 128 bits in base32, five bits a character.
+val TokenLength: int = 26
+
+// A new token: 128 bits from the operating system's entropy, in lower-case unpadded base32.
+newToken() -> string = encoding.toBase32Lower(SecureRandom.nextBytes(16).toVector)
+
+// Whether `text` is a token as `newToken` writes one.
+isToken(text: string) -> bool = text.byteLength == TokenLength && text.forall(c -> 'a' <= c <= 'z' || '2' <= c <= '7')
+
+// The token `home` holds, None where its file is missing or holds no token.
+readToken(home: string) -> Option[string] = fs.readText(tokenFile(home)).ok.map(t -> t.trim).filter(isToken)
+
+// The token `home` holds, made first where it holds none; its file is mode 0600 either way.
+ensureToken(home: string) -> Result[string, IoError] = readToken(home) match
+  Some(t) -> fs.setPermissions(tokenFile(home), 0o600).map(_ -> t)
+  None -> writeToken(home, newToken())
+
+// Replaces the token `home` holds with a new one and answers it. The listener reads the file at every
+// request, so the old token is refused from the next request on.
+rotateToken(home: string) -> Result[string, IoError] = writeToken(home, newToken())
+
+// Writes `token` to `home`'s token file, mode 0600 from its first byte: under a temporary name made
+// 0600, then renamed into place, so a reader sees the old token or the new one, never half of one.
+private writeToken(home: string, token: string) -> Result[string, IoError]
+  fs.createDirAll(home)?
+  val file = tokenFile(home)
+  val tmp = s"$file.tmp-${process.pid()}"
+  val written = fs.create(tmp, 0o600).flatMap(f ->
+    val w = f.writeText(token + "\n")
+    val c = f.close()
+    w.flatMap(_ -> c)).flatMap(_ -> fs.setPermissions(tmp, 0o600)).flatMap(_ -> fs.rename(tmp, file))
+  if written.isErr then val _ = fs.remove(tmp) // the write's error is the one reported
+  written.map(_ -> token)
+
+// Whether the `Authorization` header `header` carries `token` as a bearer token. The scheme's name is
+// read in either case, as HTTP's are; the token itself is compared in constant time. No token (no
+// file, or one that holds none) authorizes nothing.
+authorized(header: Option[string], token: Option[string]) -> bool
+  val (h, t) = (header, token) match
+    (Some(h), Some(t)) -> (h.trim, t)
+    _ -> return false
+  val space = h.indexOf(' ')
+  if space < 0 || !h.slice(0, space).equalsIgnoreCase("Bearer") then return false
+  crypto.constantTimeEquals(h.drop(space + 1).trim, t)
+
+// A time on the wall clock, milliseconds since 1970, as RFC 3339 in UTC; null for 0, not yet.
+timeJson(ms: long) -> Json = if ms > 0 then Json.str(time.epochMillis(ms).toString()) else Json.Null
+
+// A string, null where it is empty.
+private textJson(text: string) -> Json = if text.isEmpty then Json.Null else Json.str(text)
+
+// The fields of a job as the remote API writes it, in order.
+val JobFields: Vector[string] = [
+  "id", "level", "state", "owner", "kind", "label", "dir", "why", "resv_bytes", "resv_from", "measured_bytes",
+  "peak_bytes", "borrower", "preempted", "preemptions", "evictions", "exclusive", "external", "submitted", "started",
+  "ended", "elapsed_s", "deadline_s", "outcome", "exit"
+]
+
+// A job as the remote API writes it: every field of `JobFields` present, null where marshal does
+// not know it. `why` is `ls`'s WHY for a job that waits; `borrower` says it started while a job ahead
+// of it waited, so it may be preempted; `preempted` that it has been preempted or evicted, and so
+// never borrows again.
+jobJson(j: JobView) -> Json = Json.obj(
+  ("id", Json.num(j.id)),
+  ("level", Json.str(j.level)),
+  ("state", Json.str(j.state)),
+  ("owner", Json.str(j.owner)),
+  ("kind", textJson(j.kind)),
+  ("label", textJson(j.label)),
+  ("dir", Json.str(j.dir)),
+  ("why", textJson(j.why)),
+  ("resv_bytes", Json.num(j.resv)),
+  ("resv_from", textJson(j.resvFrom)),
+  ("measured_bytes", Json.num(j.measured)),
+  ("peak_bytes", Json.num(j.peak)),
+  ("borrower", Json.Bool(j.borrower)),
+  ("preempted", Json.Bool(j.noBorrow)),
+  ("preemptions", Json.num(j.preemptions)),
+  ("evictions", Json.num(j.evictions)),
+  ("exclusive", Json.Bool(j.exclusive)),
+  ("external", Json.Bool(j.external)),
+  ("submitted", timeJson(j.submittedAt)),
+  ("started", timeJson(j.startedAt)),
+  ("ended", timeJson(j.endedAt)),
+  ("elapsed_s", Json.num(j.elapsedMs / 1000)),
+  ("deadline_s", if j.deadlineMs > 0 then Json.num(j.deadlineMs / 1000) else Json.Null),
+  ("outcome", textJson(j.outcome)),
+  ("exit", if protocol.isEnded(j.state) then Json.num(protocol.exitCode(j)) else Json.Null)
+)
+
+// The order `/v1/jobs` lists jobs in: running (and stopping) ones first, then those not started,
+// each by id; then the ended ones, the latest first.
+ordered(jobs: Vector[JobView]) -> Vector[JobView]
+  val running = jobs.filter(j -> j.state == "running" || j.state == "stopping").sortBy(j -> j.id)
+  val ended = jobs.filter(j -> protocol.isEnded(j.state)).sortBy(j -> -j.endedAt)
+  val waiting = jobs.filter(j -> !protocol.isEnded(j.state) && j.state != "running" && j.state != "stopping").sortBy(
+    j -> j.id
+  )
+  running ++ waiting ++ ended
+
+// `/v1/jobs`: every job the daemon lists, in `ordered`'s order.
+jobsJson(jobs: Vector[JobView]) -> Json = Json.obj(("jobs", Json.Arr(ordered(jobs).map(jobJson))))
+
+// A size that may be unknown (-1) as a JSON number, or null.
+private known(n: long) -> Json = if n < 0 then Json.Null else Json.num(n)
+
+// `/v1/status`: marshal's version, the computer's name, the memory budget and what running jobs hold,
+// reserve and measure against it, the room nominated for waiting jobs, the machine's pressure and
+// available memory, the containment, whether the queue is paused, the owner reservation standing, and
+// how many jobs run and wait.
+statusJson(s: StatusView, host: string) -> Json = Json.obj(
+  ("version", Json.str(s.version)),
+  ("host", Json.str(host)),
+  (
+    "memory",
+    Json.obj(
+      ("budget_bytes", known(s.budget)),
+      ("held_bytes", Json.num(s.held)),
+      ("reserved_bytes", Json.num(s.reserved)),
+      ("measured_bytes", Json.num(s.measured)),
+      ("nominated_bytes", Json.num(s.nominated))
+    )
+  ),
+  ("pressure", Json.str(s.pressure)),
+  ("available_bytes", known(s.available)),
+  ("swap_used_bytes", known(s.swapUsed)),
+  ("disk_free_bytes", known(s.diskFree)),
+  ("containment", Json.str(s.containment)),
+  ("paused", Json.Bool(s.paused)),
+  ("reservation", s.reservation.map(reservationJson).getOrElse(Json.Null)),
+  ("jobs", Json.obj(("running", Json.num(s.running)), ("queued", Json.num(s.queued))))
+)
+
+// The owner reservation standing: for whom, until when, and how many seconds it has left.
+private reservationJson(r: ReservationView) -> Json = Json.obj(
+  ("owner", Json.str(r.owner)),
+  ("until", timeJson(r.until)),
+  ("left_s", Json.num(r.leftMs / 1000))
+)
+
+// The error body the remote API answers with.
+errorBody(message: string) -> string = Json.obj(("error", Json.str(message))).render
+
+// How many bytes of a log one answer gives unless `max` says.
+val LogDefault: int = 65536
+
+// The most bytes of a log one answer gives, whatever `max` asks: a client tails by asking again.
+val LogCeiling: int = 1048576
+
+// One answer of `/v1/jobs/{id}/log`: the bytes of the log from `from` to `next` as text, and whether
+// the job has ended and `next` is the log's end.
+data LogPiece(from: long, next: long, done: bool, text: string)
+
+logPieceJson(p: LogPiece) -> Json = Json.obj(
+  ("from", Json.num(p.from)),
+  ("next", Json.num(p.next)),
+  ("done", Json.Bool(p.done)),
+  ("text", Json.str(p.text))
+)
+
+// The piece of a log of `size` bytes asked for from `from` with at most `max` bytes, of which `bytes`
+// are the ones read from `start` (`from`, or the log's end where `from` is past it). `ended` says the
+// job had ended before the log was read, so it does not grow. A character whose bytes the piece cuts
+// off is left for the next piece, which then begins with it whole, where more of the log follows or
+// the job may yet write it, unless that would leave the piece empty with more of the log to come,
+// which would never move on: then the cut bytes are given, each read as U+FFFD. Every other sequence
+// that is not UTF-8 is read as U+FFFD too; the offsets are the raw log's.
+logPiece(bytes: Array[byte], start: long, size: long, ended: bool) -> LogPiece
+  val more = start + long(bytes.length) < size
+  val keep = kept(cutOff(bytes), bytes.length, more, ended)
+  val next = start + long(keep)
+  LogPiece(start, next, ended && next >= size, string.fromUtf8Lossy(bytes.slice(0, keep)))
+
+// How many of `length` bytes a piece keeps, its last character beginning at `cut` (`length` where
+// none is cut off): `more` says the log goes on past them, `ended` that the job has ended.
+private kept(cut: int, length: int, more: bool, ended: bool) -> int
+kept(cut, length, _, _) | cut == length = length
+kept(0, length, true, _) = length
+kept(cut, _, true, _) = cut
+kept(cut, _, false, false) = cut
+kept(_, length, false, true) = length
+
+// Where the last character of `bytes` begins when its bytes run past their end, else their length:
+// a lead byte among the last four bytes followed by fewer continuation bytes than it begins.
+cutOff(bytes: Array[byte]) -> int
+  val n = bytes.length
+  var i = n - 1
+  while i >= 0 && n - i <= 4
+    val b = int(bytes(i)) & 255
+    if (b & 0xC0) != 0x80 then return if n - i < sequenceLength(b) then i else n
+    i -= 1
+  n
+
+// How many bytes the UTF-8 sequence led by the byte `b` has; 1 for a byte that leads none.
+private sequenceLength(b: int) -> int
+sequenceLength(b) | (b & 0xE0) == 0xC0 = 2
+sequenceLength(b) | (b & 0xF0) == 0xE0 = 3
+sequenceLength(b) | (b & 0xF8) == 0xF0 = 4
+sequenceLength(_) = 1
+
+// The piece of the log at `file` from `from`, at most `max` bytes (`logPiece`). `ended` says the job
+// had ended before the log was read. None where the log is not there: not written yet, or removed.
+readLog(file: string, from: long, max: int, ended: bool) -> Option[LogPiece]
+  val f = fs.open(file) match
+    Ok(f) -> f
+    Err(_) -> return None
+  val piece = f.size().flatMap(size ->
+    val start = if from < size then from else size
+    val n = if size - start < long(max) then int(size - start) else max
+    f.readAt(start, n).map(bytes -> logPiece(bytes, start, size, ended)))
+  val _ = f.close() // read only: nothing is lost where closing fails
+  Some(piece.getOrElse(LogPiece(0, 0, ended, "")))
