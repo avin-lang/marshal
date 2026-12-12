@@ -386,6 +386,7 @@ marshal 0.5 left.
 | `nofile` | the hard limit | the soft limit on open files every job inherits |
 | `polite_schedule` | none | windows of the week in which marshal is polite |
 | `remote` | off | the read-only HTTP API: `{"enabled": true, "port": 7177, "bind": "127.0.0.1"}` |
+| `take_slot` | off | the directory take-slot.zsh shares; marshal coordinates with it there |
 
 ## Merge trains
 
@@ -399,6 +400,13 @@ A read-only HTTP API (status, jobs, a job's log) for a phone or a dashboard, beh
 (`marshal remote token`). It is off unless `remote.enabled` is set and listens on `127.0.0.1` unless
 `remote.bind` names another address; from another machine, reach it with `ssh -L`. Endpoints and
 fields: `docs/remote.md`.
+
+## Sharing the machine with take-slot.zsh
+
+With `take_slot` set in config.json (the directory take-slot.zsh uses), marshal charges each
+running take-slot run its measured memory (at least `default_mem`), writes its own jobs' learned
+cores where take-slot reads them, ranks take-slot's waiters with its normal jobs in one
+first-come order, and holds `land.lock` while a critical job runs. Details: `docs/takeslot.md`.
 
 ## Building and testing
 
