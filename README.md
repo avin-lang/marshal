@@ -121,7 +121,7 @@ back: one that cannot start waits `queued (low: no spare room)`. KIND marks it `
 becomes a normal job, said in its log and by a `promoted` event; a running low job is never stopped.
 
 **Deadlines, in short.** After 3 successful runs a command's deadline is learned (twice the median,
-or 1.5 times the longest, at least 5 minutes), and enforced at 1.5 times that (`deadline_margin`), so
+or 1.5 times the longest, and 10% more, at least 5 minutes), and enforced at 1.5 times that (`deadline_margin`), so
 a run somewhat slower than any so far still finishes. Before that it is 20 minutes for a build, 45 for a
 test, 30 for anything else and 120 for a landing job — so a new command known to take longer needs
 `--deadline`. Time queued never counts against it.
@@ -1001,7 +1001,7 @@ running job's `eta_ms` (with `eta_late` and `eta_guess` where true) and a queued
 A job's deadline is learned from the last 20 successful runs of the first key of its chain with at
 least 3 of them (its command in its directory, its command anywhere, its command made alike in its
 project, its kind in its project): twice their median or 1.5 times the longest of them, whichever
-is later, never under 5 minutes. A kind alone is never learned from. Until a key has 3 runs it is 20
+is later, and a tenth more (rounded up to the millisecond), never under 5 minutes (the floor gets no tenth). A kind alone is never learned from. Until a key has 3 runs it is 20
 minutes for a build, 45 for a test, 30 for anything else and 120 for a landing job. A run its
 deadline stopped took at least that long, so until its work next exits 0, the deadline of the same
 work (its command, in its directory or anywhere, or made alike in its project) is at least 1.5
