@@ -5,6 +5,8 @@ module tests
 // arrival and priority; a running or paused one is refused; a low one is refused until `priority`
 // takes it out of low; the quick cap, the exclusive lane's units and quiet load are worked out as
 // `submit` works them out; and the event, `status --json`, `ls`, `rerun` and a restart show the lane.
+import avin.fs
+import avin.time
 import avin.threads
 import avin.time.millis
 import dev.avinlang.json.Json
@@ -211,6 +213,143 @@ amendLaneQuickDeadline()
   assertEq(m(home, "amend", short.toString(), "--dev").code, 0)
   val sd = laneStatusOf(home, short)
   assertEq((sd("deadline_ms").asLong, sd("deadline_from").asString), (Some(long(60000)), Some("given")))
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+// A job of the type `name` (its file's text `text`, in a project under `home`) submitted by
+// `run-type` with `args`, held so it stays queued.
+heldTyped(home: string, name: string, text: string, args: string*) -> long
+  val project = home + "/project-" + name
+  fs.createDirAll(project + "/.marshal/types").ok.get
+  fs.writeText(s"$project/.marshal/types/$name.job", text).ok.get
+  val r = m(home, (["run-type", "--submit", "--dir", project] ++ args.toVector ++ [name])*)
+  assert(r.code == 0, r.out)
+  val id = idIn(r.out)
+  assertEq(m(home, "hold", id.toString()).code, 0)
+  id
+
+// The deadline of job `id` and where it came from, as `status --json` shows them.
+deadlineShown(home: string, id: long) -> (Option[long], Option[string])
+  val j = laneStatusOf(home, id)
+  (j("deadline_ms").asLong, j("deadline_from").asString)
+
+// The spec of job `id` as its last `submitted` or `amended` event has it.
+lastSpec(home: string, id: long) -> Json = events(home).filter(
+  e -> e("id").asLong == Some(id) && (
+    e("event").asString == Some("submitted") || e("event").asString == Some("amended")
+  )
+).last("spec")
+
+@test(
+  "a job type's own deadline is `type` in status, across a restart too, and gives way to the cap on amend --quick; one run-type --deadline gave, or amend set, still refuses the move"
+)
+amendLaneTypeDeadline()
+  val (home, blocker) = laneHome()
+  val ten = "{\"deadline\": \"10m\", \"steps\": [{\"name\": \"say\", \"run\": [\"true\"]}]}"
+  val one = "{\"deadline\": \"1m\", \"steps\": [{\"name\": \"say\", \"run\": [\"true\"]}]}"
+  val typed = heldTyped(home, "ten", ten)
+  assertEq(deadlineShown(home, typed), (Some(long(600000)), Some("type")))
+  assertEq(lastSpec(home, typed)("deadline_of_type").asBool, Some(true))
+  assert(m(home, "ls").out.contains("/type "), m(home, "ls").out)
+  restarted(home)
+  assertEq(deadlineShown(home, typed), (Some(long(600000)), Some("type")))
+  assertEq(m(home, "amend", typed.toString(), "--quick").code, 0)
+  assertEq(deadlineShown(home, typed), (Some(long(120000)), Some("quick")))
+  assertEq(laneShown(home, typed), "quick")
+  assertEq(lastSpec(home, typed)("deadline_ms"), Json.Null)
+  assert(!lastSpec(home, typed).has("deadline_of_type"), lastSpec(home, typed).render)
+  // leaving quick, it has no deadline of its own: one is learned, as for a run-type --quick job
+  assertEq(m(home, "amend", typed.toString(), "--dev").code, 0)
+  val left = deadlineShown(home, typed)
+  assert(left.1 != Some("type") && left.1 != Some("quick") && left.1 != Some("given"), left.toString())
+  // a type's deadline within the cap is kept in the lane, and is its type's again on leaving
+  val short = heldTyped(home, "one", one)
+  assertEq(deadlineShown(home, short), (Some(long(60000)), Some("type")))
+  assertEq(m(home, "amend", short.toString(), "--lane", "quick").code, 0)
+  assertEq(deadlineShown(home, short), (Some(long(60000)), Some("quick")))
+  assertEq(m(home, "amend", short.toString(), "--dev").code, 0)
+  assertEq(deadlineShown(home, short), (Some(long(60000)), Some("type")))
+  // into a lane that is not quick, a type's deadline stays its type's
+  val landed = heldTyped(home, "ten", ten)
+  assertEq(m(home, "amend", landed.toString(), "--landing").code, 0)
+  assertEq(deadlineShown(home, landed), (Some(long(600000)), Some("type")))
+  // --deadline on run-type is the user's: given, and it refuses the move
+  val given = heldTyped(home, "ten", ten, "--deadline", "10m")
+  assertEq(deadlineShown(home, given), (Some(long(600000)), Some("given")))
+  assert(!lastSpec(home, given).has("deadline_of_type"), lastSpec(home, given).render)
+  refusedWith(
+    m(home, "amend", given.toString(), "--quick"),
+    s"job $given was given a deadline of 10m00s, over the quick lane's 2m00s cap"
+  )
+  // a type's deadline that amend changed is the user's too, across a restart as well
+  val amended = heldTyped(home, "ten", ten)
+  assertEq(m(home, "amend", amended.toString(), "--deadline", "15m").code, 0)
+  assertEq(deadlineShown(home, amended), (Some(long(900000)), Some("amended")))
+  refusedWith(m(home, "amend", amended.toString(), "--quick"), s"job $amended was given a deadline of 15m00s")
+  restarted(home)
+  refusedWith(m(home, "amend", amended.toString(), "--quick"), s"job $amended was given a deadline of 15m00s")
+  refusedWith(m(home, "amend", given.toString(), "--quick"), s"job $given was given a deadline of 10m00s")
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test(
+  "amend --quick and --lane quick are refused with exit 2 for a command marshal has learned will not finish in the cap; --quick-anyway moves it, and a command it knows nothing of moves as before"
+)
+amendLaneUnfit()
+  val home = newHome("{\"units\": 8}")
+  val line = (
+      id: long,
+      kind: string,
+      event: string,
+      ms: long
+  ) -> s"{\"ts\":${time.now().epochMillis},\"event\":\"$event\",\"id\":$id,\"kind\":\"$kind\",\"landing\":false,\"cmd\":[\"true\"],\"exit\":${if event == "timeout" then 124 else 0},\"run_ms\":$ms}"
+  fs.writeText(
+    home + "/events.jsonl",
+    (
+      [line(1, "stopped", "timeout", 125000)] ++ [long(2), 3, 4].map(i -> line(i, "slow", "finished", 240000)) ++ [long(5), 6, 7].map(
+        i -> line(i, "brisk", "finished", 30000)
+      ) ++ [line(8, "shortstop", "timeout", 30000)]
+    ).mkString("\n") + "\n"
+  ).ok.get
+  val blocker = submitted(home, "--units", "8", "--", "sleep", "60")
+  startedGroup(home, blocker)
+  val stopped = heldJob(home, "stopped")
+  val overrun = s"job $stopped is not moved into the quick lane: a run of it was stopped by its deadline after 2m05s and it has not finished since, and the quick lane stops a job at 2m00s: `marshal amend $stopped --quick-anyway` moves it all the same"
+  refusedWith(m(home, "amend", stopped.toString(), "--quick"), overrun)
+  refusedWith(m(home, "amend", stopped.toString(), "--lane", "quick"), overrun)
+  refusedWith(m(home, "amend", stopped.toString(), "--quick", "--deadline", "1m"), overrun)
+  val slow = heldJob(home, "slow")
+  refusedWith(
+    m(home, "amend", slow.toString(), "--quick"),
+    s"job $slow is not moved into the quick lane: its last 3 clean runs took 4m00s at the median"
+  )
+  assertEq(laneEvents(home, stopped) ++ laneEvents(home, slow), [])
+  assertEq((laneShown(home, stopped), laneShown(home, slow)), ("dev", "dev"))
+  // the refusal is the quick lane's alone
+  assertEq(m(home, "amend", slow.toString(), "--landing").code, 0)
+  assertEq(m(home, "amend", slow.toString(), "--dev").code, 0)
+  // a new daemon reads what was learned back
+  restarted(home)
+  refusedWith(m(home, "amend", stopped.toString(), "--quick"), overrun)
+  // --quick-anyway is the quick lane, insisted on, and the job keeps that
+  assertEq(m(home, "amend", stopped.toString(), "--quick-anyway").code, 0)
+  assertEq(laneShown(home, stopped), "quick")
+  assertEq(deadlineShown(home, stopped), (Some(long(120000)), Some("quick")))
+  assertEq(lastSpec(home, stopped)("quick_anyway").asBool, Some(true))
+  restarted(home)
+  assertEq(laneShown(home, stopped), "quick")
+  // amended further in the lane it stays there; leaving the lane ends the insisting
+  assertEq(m(home, "amend", stopped.toString(), "--label", "kept").code, 0)
+  assertEq(lastSpec(home, stopped)("quick_anyway").asBool, Some(true))
+  assertEq(m(home, "amend", stopped.toString(), "--dev").code, 0)
+  assert(!lastSpec(home, stopped).has("quick_anyway"), lastSpec(home, stopped).render)
+  refusedWith(m(home, "amend", stopped.toString(), "--quick"), overrun)
+  // commands that fit, were stopped under the cap, or are unknown move as before
+  for kind in ["brisk", "shortstop", "unknown"]
+    val id = heldJob(home, kind)
+    assertEq(m(home, "amend", id.toString(), "--quick").code, 0)
+    assertEq(laneShown(home, id), "quick")
+    assert(!lastSpec(home, id).has("quick_anyway"), lastSpec(home, id).render)
   m(home, "kill", blocker.toString())
   cleanUp(home)
 

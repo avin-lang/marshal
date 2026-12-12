@@ -32,7 +32,10 @@ val Version: string = "0.4.10"
 // it as `--owner` named them, "" where it was not named and is derived from the directory and the
 // label (`ownerOf`). `low` queues it behind every job not low and starts it only in spare room
 // (low.avin). A given memory is a ceiling as given units are (memory.avin's `memoryCeiling`) unless
-// `memExact` (`--mem-exact`) keeps it as it is.
+// `memExact` (`--mem-exact`) keeps it as it is. `deadlineOfType` says its `deadlineMs` is its job
+// type's own (the type's file wrote it, `run-type` gave none), which gives way to the quick lane's cap
+// where one its submitter gave does not. `quickAnyway` (`--quick-anyway`) puts it in the quick lane
+// though what marshal has learned says it will not finish there (quick.avin's `quickUnfit`).
 data JobSpec(
     kind: string,
     units: int,
@@ -59,7 +62,9 @@ data JobSpec(
     unitsExact: bool = false,
     unitsAsked: int = 0,
     low: bool = false,
-    memExact: bool = false
+    memExact: bool = false,
+    deadlineOfType: bool = false,
+    quickAnyway: bool = false
 )
 
 // The units `s` was given, in quarters: those it asked for when it weighs fewer, else its own.
@@ -96,7 +101,9 @@ withSizing(s: JobSpec, units: int, asked: int) -> JobSpec =
     s.unitsExact,
     asked,
     s.low,
-    s.memExact
+    s.memExact,
+    s.deadlineOfType,
+    s.quickAnyway
   )
 
 // The longest label, in characters.
@@ -135,7 +142,7 @@ data Request
   // from when it sends its path, else the one at the daemon's own path.
   Restart(program: Option[string])
   // Submits again a job that has ended, as it was submitted.
-  Rerun(id: long)
+  Rerun(id: long, quickAnyway: bool)
   // Holds the queue, both lanes: running jobs go on and nothing new starts.
   PauseQueue
   // Releases the queue PauseQueue held.
@@ -184,7 +191,9 @@ data Priority
 // What `amend` changes; None leaves a setting as it is. `deadlineMs` is a deadline measured from the
 // job's start, or, with `extend`, what is added to the deadline it has. `units` is in quarters and
 // `memory` in bytes, both as `submit` gives them. `after` replaces the jobs it waits for, `afterAny`
-// saying how (as `JobSpec`'s). `lane` moves it into a lane, one of amend.avin's `LaneNames`.
+// saying how (as `JobSpec`'s). `lane` moves it into a lane, one of amend.avin's `LaneNames`;
+// `quickAnyway` (`--quick-anyway`) moves it into the quick lane though what marshal has learned says
+// it will not finish there.
 data Amendment(
     deadlineMs: Option[long] = None,
     extend: bool = false,
@@ -195,7 +204,8 @@ data Amendment(
     quietMs: Option[long] = None,
     after: Option[Vector[long]] = None,
     afterAny: bool = false,
-    lane: Option[string] = None
+    lane: Option[string] = None,
+    quickAnyway: bool = false
 )
 
 // Whether an amendment changes nothing.
@@ -657,7 +667,9 @@ encodeRequest(Hello) = Json.obj(("op", Json.str("version")))
 encodeRequest(Restart(program)) = Json.Obj(
   [("op", Json.str("restart"))] ++ program.map(p -> [("program", Json.str(p))]).getOrElse([])
 )
-encodeRequest(Rerun(id)) = Json.obj(("op", Json.str("rerun")), ("id", Json.num(id)))
+encodeRequest(Rerun(id, quickAnyway)) = Json.Obj(
+  [("op", Json.str("rerun")), ("id", Json.num(id))] ++ flagMember("quick_anyway", quickAnyway)
+)
 encodeRequest(Clean(rule)) = Json.obj(
   ("op", Json.str("clean")),
   ("older_ms", rule.olderMs.map(n -> Json.num(n)).getOrElse(Json.Null)),
@@ -800,6 +812,7 @@ private amendmentMembers(a: Amendment) -> Vector[(string, Json)]
     out += ("after", longs(ids))
     out += ("after_any", Json.Bool(a.afterAny))
   for l in a.lane.toList do out += ("lane", Json.str(l))
+  if a.quickAnyway then out += ("quick_anyway", Json.Bool(true))
   out.toVector
 
 // An `amend` request's amendment, each setting checked as `submit` checks it.
@@ -829,8 +842,10 @@ private decodeAmendment(j: Json) -> Result[Amendment, string]
     quiet,
     after.map(ids -> ids.distinct),
     optional(j, "after_any", v -> v.asBool, "a bool", false)?,
-    lane
+    lane,
+    optional(j, "quick_anyway", v -> v.asBool, "a bool", false)?
   )
+  if a.quickAnyway && a.lane != Some(QuickLaneName) then return Err("`quick_anyway` goes with the lane `quick`")
   if emptyAmendment(a) then return Err("an amend changes at least one setting")
   Ok(a)
 
@@ -890,7 +905,10 @@ encodeSpec(s: JobSpec) -> Json = Json.Obj(
   ) ++ quickMember(s.quick) ++ exclusiveMembers(s.exclusive, s.quietLoad) ++ ownerMember(s.owner) ++ sizingMembers(
     s.unitsExact,
     s.unitsAsked
-  ) ++ flagMember("low", s.low) ++ flagMember("mem_exact", s.memExact)
+  ) ++ flagMember("low", s.low) ++ flagMember("mem_exact", s.memExact) ++ flagMember(
+    "deadline_of_type",
+    s.deadlineOfType && s.deadlineMs.isDefined
+  ) ++ flagMember("quick_anyway", s.quickAnyway && s.quick)
 )
 
 // A flag's member of an object: none while it is false, as with a label, so what marshal wrote
@@ -1025,7 +1043,10 @@ decodeSpec(j: Json) -> Result[JobSpec, string]
       askedOf(j)?,
       // absent from what marshal wrote before low jobs and memory ceilings, and while false
       optional(j, "low", v -> v.asBool, "a bool", false)?,
-      optional(j, "mem_exact", v -> v.asBool, "a bool", false)?))
+      optional(j, "mem_exact", v -> v.asBool, "a bool", false)?,
+      // absent from what marshal wrote before it kept either, and while false
+      optional(j, "deadline_of_type", v -> v.asBool, "a bool", false)?,
+      optional(j, "quick_anyway", v -> v.asBool, "a bool", false)?))
 
 // What a `units` field must be.
 private val unitsWanted: string = "a number of units in steps of 0.25"
@@ -1079,7 +1100,12 @@ decodeRequest(text: string) -> Result[Request, string]
     )
     "version" -> Ok(Hello)
     "restart" -> Ok(Restart(if j.has("program") then Some(field(j, "program", v -> v.asString, "a string")?) else None))
-    "rerun" -> Ok(Rerun(field(j, "id", v -> v.asLong, "a whole number")?))
+    "rerun" -> Ok(
+      Rerun(
+        field(j, "id", v -> v.asLong, "a whole number")?,
+        optional(j, "quick_anyway", v -> v.asBool, "a bool", false)?
+      )
+    )
     "pause" -> if j.has("id") then Ok(PauseJob(field(j, "id", v -> v.asLong, "a whole number")?)) else Ok(PauseQueue)
     "resume" -> if j.has("id") then Ok(ResumeJob(field(j, "id", v -> v.asLong, "a whole number")?)) else Ok(ResumeQueue)
     "hold" -> Ok(Hold(field(j, "id", v -> v.asLong, "a whole number")?))

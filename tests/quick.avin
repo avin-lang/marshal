@@ -4,8 +4,9 @@ module tests
 // spec's round trips and how listings show the lane.
 import dev.avinlang.json
 import dev.avinlang.marshal
+import dev.avinlang.marshal.cli
 import dev.avinlang.marshal.top
-import dev.avinlang.marshal.{Budget, JobInfo, JobSpec, Reply, Started, Usage, Waiting, Why}
+import dev.avinlang.marshal.{Amendment, Budget, JobInfo, JobSpec, Reply, Request, Started, Usage, Waiting, Why}
 import dev.avinlang.marshal.{NoUnits, NoMemory, Draining, Behind, Starting, QuickFull}
 
 // `hour` is sched.avin's, `minute` deadline.avin's and `ids` sched.avin's.
@@ -262,3 +263,125 @@ quickListings()
   val queued = status("queued").asVector.get(0)
   assertEq(queued("why").asString, Some("quick-lane"))
   assertEq(queued("quick").asBool, Some(true))
+
+@test("a command marshal knows nothing of fits the quick lane, and so does one whose overrun is under the cap")
+unfitUnknown()
+  val l = marshal.defaultLearning
+  assertEq(marshal.quickUnfit(l, [], 0), None)
+  assertEq(marshal.quickUnfit(l, [[], [], []], 0), None)
+  // a quick run stopped at a shorter --deadline says nothing of the cap
+  assertEq(marshal.quickUnfit(l, [[]], 30000), None)
+  assertEq(marshal.quickUnfit(l, [[]], marshal.QuickCapMs - 1), None)
+
+@test("a run its deadline stopped at the cap or later, with no clean run since, does not fit the quick lane")
+unfitOverrun()
+  val l = marshal.defaultLearning
+  assertEq(
+    marshal.quickUnfit(l, [[]], marshal.QuickCapMs),
+    Some("a run of it was stopped by its deadline after 2m00s and it has not finished since")
+  )
+  assertEq(
+    marshal.quickUnfit(l, [], 125000),
+    Some("a run of it was stopped by its deadline after 2m05s and it has not finished since")
+  )
+  // it speaks before the clean runs do: they are all older than it
+  assert(marshal.quickUnfit(l, [[long(1000), 1000, 1000]], 125000).exists(w -> w.contains("2m05s")))
+
+@test(
+  "clean runs over the cap at the median do not fit once there are learn_min_runs of them; at the cap, or fewer, they fit"
+)
+unfitTypical()
+  val l = marshal.defaultLearning
+  val cap = marshal.QuickCapMs
+  assertEq(
+    marshal.quickUnfit(l, [[3 * minute, 3 * minute, 3 * minute]], 0),
+    Some("its last 3 clean runs took 3m00s at the median")
+  )
+  // one run short of learn_min_runs
+  assertEq(marshal.quickUnfit(l, [[3 * minute, 3 * minute]], 0), None)
+  // the median decides: at the cap it fits, a millisecond over it does not
+  assertEq(marshal.quickUnfit(l, [[cap, cap, cap]], 0), None)
+  assert(marshal.quickUnfit(l, [[cap + 1, cap + 1, cap + 1]], 0).isDefined)
+  // one slow run among quick ones is not the median; two of three are
+  assertEq(marshal.quickUnfit(l, [[long(20000), 10 * minute, 20000]], 0), None)
+  assert(marshal.quickUnfit(l, [[10 * minute, 20000, 10 * minute]], 0).isDefined)
+  // a configured learn_min_runs is the count asked for
+  val one = marshal.Learning(l.window, 1, l.factor, l.floorMs)
+  assertEq(marshal.quickUnfit(one, [[3 * minute]], 0), Some("its last 1 clean runs took 3m00s at the median"))
+
+@test("the most particular key with enough runs decides, and only the learning window's runs count")
+unfitChain()
+  val l = marshal.defaultLearning
+  val slow = [5 * minute, 5 * minute, 5 * minute]
+  val fast = [long(9000), 9000, 9000]
+  // the first key with enough runs ends the search, whichever way it says
+  assertEq(marshal.quickUnfit(l, [fast, slow], 0), None)
+  assert(marshal.quickUnfit(l, [slow, fast], 0).isDefined)
+  // a key with too few runs is passed over
+  assert(marshal.quickUnfit(l, [[long(9000)], slow], 0).isDefined)
+  assertEq(marshal.quickUnfit(l, [[5 * minute], fast], 0), None)
+  // old slow runs fall out of the window, and old quick ones do
+  val manyFast = (0 ..< l.window).map(i -> long(9000)).toVector
+  val manySlow = (0 ..< l.window).map(i -> 5 * minute).toVector
+  assertEq(marshal.quickUnfit(l, [slow ++ manyFast], 0), None)
+  assertEq(
+    marshal.quickUnfit(l, [fast ++ manySlow], 0),
+    Some(s"its last ${l.window} clean runs took 5m00s at the median")
+  )
+
+@test("the refusals of an unfit command name what was learned, the cap and --quick-anyway")
+unfitRefusals()
+  assertEq(marshal.QuickAnyway, "--quick-anyway")
+  assertEq(
+    marshal.quickUnfitRefusal("its last 3 clean runs took 3m00s at the median"),
+    "--quick refused: its last 3 clean runs took 3m00s at the median, and the quick lane stops a job at 2m00s: drop --quick, or give --quick-anyway to put it there all the same"
+  )
+  assertEq(
+    marshal.quickUnfitMove(7, "its last 3 clean runs took 3m00s at the median"),
+    "job 7 is not moved into the quick lane: its last 3 clean runs took 3m00s at the median, and the quick lane stops a job at 2m00s: `marshal amend 7 --quick-anyway` moves it all the same"
+  )
+
+@test(
+  "--quick-anyway and a type's own deadline go through the spec's JSON and are absent while false; rerun and amend carry --quick-anyway"
+)
+anywayRoundTrips()
+  val s = JobSpec("test", 4, 0, false, "/w", None, ["t"], [], quick = true, quickAnyway = true)
+  assertEq(marshal.decodeSpec(marshal.encodeSpec(s)), Ok(s))
+  assertEq(marshal.encodeSpec(s)("quick_anyway").asBool, Some(true))
+  val t = JobSpec("test", 4, 0, false, "/w", Some(600000), ["t"], [], deadlineOfType = true)
+  assertEq(marshal.decodeSpec(marshal.encodeSpec(t)), Ok(t))
+  assertEq(marshal.encodeSpec(t)("deadline_of_type").asBool, Some(true))
+  val plain = marshal.encodeSpec(qSpec(quick = true, deadline = Some(1000)))
+  assert(!plain.has("quick_anyway") && !plain.has("deadline_of_type"), plain.render)
+  assertEq(marshal.decodeSpec(plain).map(x -> (x.quickAnyway, x.deadlineOfType)), Ok((false, false)))
+  // sizing a spec keeps both
+  assertEq(marshal.withUnits(s, 8).quickAnyway, true)
+  assertEq(marshal.withUnits(t, 8).deadlineOfType, true)
+  for anyway in [false, true]
+    val r = Request.Rerun(5, anyway)
+    assertEq(marshal.decodeRequest(marshal.encodeRequest(r).render), Ok(r))
+  // a rerun request as an older marshal sends it
+  assertEq(marshal.decodeRequest("{\"op\":\"rerun\",\"id\":5}"), Ok(Request.Rerun(5, false)))
+  val a = Request.Amend(5, Amendment(lane = Some("quick"), quickAnyway = true))
+  assertEq(marshal.decodeRequest(marshal.encodeRequest(a).render), Ok(a))
+  assert(
+    marshal.decodeRequest("{\"op\":\"amend\",\"id\":5,\"lane\":\"dev\",\"quick_anyway\":true}").isErr,
+    "quick_anyway with another lane"
+  )
+
+@test("submit, run-type and amend read --quick-anyway as the quick lane, insisted on")
+anywayOptions()
+  assertEq(
+    cli.typeLine(["--quick-anyway", "say"]).map(l -> (l.quick, l.quickAnyway, l.rest)),
+    Ok((true, true, ["say"]))
+  )
+  assertEq(cli.typeLine(["--quick", "say"]).map(l -> (l.quick, l.quickAnyway)), Ok((true, false)))
+  assertEq(cli.parseAmendment(["--quick-anyway"]), Ok(Amendment(lane = Some("quick"), quickAnyway = true)))
+  assertEq(cli.parseAmendment(["--quick"]), Ok(Amendment(lane = Some("quick"))))
+  assertEq(
+    cli.parseAmendment(["--quick-anyway", "--landing"]),
+    Err("give one lane: a job is in one lane at a time")
+  )
+  assert(cli.commandHelp("amend").get.contains("--quick-anyway"))
+  assert(cli.commandHelp("submit").get.contains("--quick-anyway"))
+  assert(cli.usage.contains("rerun <id> [--quick-anyway]"), cli.usage)

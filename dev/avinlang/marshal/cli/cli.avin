@@ -51,8 +51,8 @@ val Commands: Vector[(string, string)] = [
     "stops the job's whole process tree (a queued or waiting job is cancelled); --owner <name>, --label <text> or --all stops every job selected (marshal kill --help)"
   ),
   (
-    "rerun <id>",
-    "submits an ended job again: its command, directory, environment, kind, label and resources; prints the new id"
+    "rerun <id> [--quick-anyway]",
+    "submits an ended job again: its command, directory, environment, kind, label and resources; prints the new id. A quick job marshal has learned will not finish in 2m is refused (exit 2) unless --quick-anyway"
   ),
   (
     "clean [--older-than <t>] [--keep <n>] [--dry-run]",
@@ -155,7 +155,12 @@ Options of submit and run:
                     not niced, backfilled or not
   --quick           run it in the quick lane: at once, outside the unit budget, niced, while its
                     memory fits; at most 2 at a time, and a deadline of at most 2m (default 2m;
-                    a shorter --deadline is kept, a longer one refused). Not with --landing
+                    a shorter --deadline is kept, a longer one refused). Not with --landing.
+                    Refused (exit 2) for a command marshal has learned will not finish in 2m:
+                    a run of it was stopped by its deadline after 2m or more and it has not
+                    finished since, or its recent clean runs (learn_min_runs or more) took over
+                    2m at the median. A command it knows nothing of is admitted
+  --quick-anyway    --quick, whatever marshal has learned of the command
   --exclusive       own the machine, for a benchmark: start once no other job runs in any lane,
                     and start nothing else until it ends. It stops nobody: it waits for the
                     running jobs, and jobs queued after it wait for it, but a landing job
@@ -215,8 +220,11 @@ Options of amend (each as submit takes it; give at least one):
   --quick, --landing, --exclusive, --dev, --lane <dev|quick|landing|exclusive>
                     not running yet: move it into that lane (--dev: none of the others), checked
                     as submit checks the lane; it keeps its arrival, priority and urgency. Into
-                    quick, a deadline it was given over 2m needs --deadline 2m or less with it;
-                    a learned one becomes the 2m cap, and leaving quick it is learned again.
+                    quick, a deadline it was given or amended to over 2m needs --deadline 2m or
+                    less with it; a learned one, or its job type's own, becomes the 2m cap, and
+                    leaving quick it is learned again. A command marshal has learned will not
+                    finish in 2m is refused, as submit --quick refuses it
+  --quick-anyway    --quick, whatever marshal has learned of the command
                     Leaving exclusive drops its --quiet-load and weighs --units or its learned units
 
 A queued, held or waiting job keeps its place. A running job's --units, --mem and lane are refused
@@ -363,7 +371,7 @@ optionsAskHelp(args, i)
     i
   ) == "--landing" || args(
     i
-  ) == "--urgent" || args(i) == "--external" || args(i) == "--quick" || args(i) == "--exclusive" = optionsAskHelp(
+  ) == "--urgent" || args(i) == "--external" || args(i) == "--quick" || args(i) == marshal.QuickAnyway || args(i) == "--exclusive" = optionsAskHelp(
     args,
     i + 1
   )
@@ -391,7 +399,7 @@ main(args: Vector[string]) -> int
     "run-steps" -> runSteps(rest)
     "wait" -> if rest.contains("--until") then waitUntil(rest) else waitJob(rest)
     "events" -> events(rest)
-    "rerun" -> withId(rest, id -> rerun(id))
+    "rerun" -> rerun(rest)
     "clean" -> clean(rest)
     "kill" ->
       if rest.exists(a -> a.startsWith("--")) then killMany(rest)
@@ -708,16 +716,18 @@ parseAmendment(args: Vector[string]) -> Result[marshal.Amendment, string]
   val after = Buffer[long]()
   var afterMode: Option[string] = None
   var lane: Option[string] = None
+  var anyway = false
   var i = 0
   while i < args.length
     val word = args(i)
     for why in marshal.amendRefusal(word).toList do return Err(why)
     if !word.startsWith("--") then return Err(s"`$word` is not an option: amend takes one job id, then options")
-    // a lane is a flag, or `--lane <name>`; one lane an amend
-    val flag = marshal.laneOption(word)
+    // a lane is a flag, or `--lane <name>`; one lane an amend. `--quick-anyway` is the quick lane.
+    val flag = if word == marshal.QuickAnyway then Some(marshal.QuickLaneName) else marshal.laneOption(word)
     if flag.isDefined
       if lane.isDefined then return Err("give one lane: a job is in one lane at a time")
       lane = flag
+      if word == marshal.QuickAnyway then anyway = true
       i += 1
       continue
     if i + 1 >= args.length then return Err(s"`$word` needs a value")
@@ -761,7 +771,8 @@ parseAmendment(args: Vector[string]) -> Result[marshal.Amendment, string]
     quiet,
     if afterMode.isDefined then Some(after.toVector.distinct) else None,
     afterMode == Some("--after-any"),
-    lane
+    lane,
+    anyway
   )
   if marshal.emptyAmendment(a) then return Err(
     "give at least one setting to change (`marshal amend --help` lists them)"
@@ -778,6 +789,7 @@ parseSubmission(args: Vector[string], dir: string, env: Vector[(string, string)]
   var landing = false
   var urgent = false
   var quick = false
+  var quickAnyway = false
   var workDir = dir
   var deadline: Option[long] = None
   var quiet: long = 0
@@ -822,6 +834,11 @@ parseSubmission(args: Vector[string], dir: string, env: Vector[(string, string)]
       continue
     if word == "--quick"
       quick = true
+      i += 1
+      continue
+    if word == marshal.QuickAnyway
+      quick = true
+      quickAnyway = true
       i += 1
       continue
     if word == "--exclusive"
@@ -902,7 +919,9 @@ parseSubmission(args: Vector[string], dir: string, env: Vector[(string, string)]
     exact,
     0,
     low,
-    memExact
+    memExact,
+    false,
+    quickAnyway
   )
   for why in marshal.exclusiveRefusal(spec).toList do return Err(why)
   for why in marshal.lowRefusal(spec).toList do return Err(why)
@@ -990,8 +1009,13 @@ waitJob(args: Vector[string]) -> int
   finished.compareAndSet(0, 1)
   code
 
-// `rerun <id>`: prints the id of the job that runs job `id` again.
-rerun(id: long) -> int = askDaemon(Request.Rerun(id)) match
+// `rerun <id> [--quick-anyway]`: prints the id of the job that runs job `id` again. A refusal exits 2,
+// as `submit`'s does.
+rerun(args: Vector[string]) -> int
+  val anyway = args.contains(marshal.QuickAnyway)
+  withId(args.filter(w -> w != marshal.QuickAnyway), id -> rerunJob(id, anyway))
+
+private rerunJob(id: long, quickAnyway: bool) -> int = askDaemon(Request.Rerun(id, quickAnyway)) match
   Ok(Submitted(n, _, _)) ->
     println(n)
     0
