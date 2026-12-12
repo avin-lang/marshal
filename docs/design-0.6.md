@@ -454,24 +454,24 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `submit`, `run` | keep | the core |
 | `--critical` | **new** | the top level (merge trains, patch releases) |
 | `--urgent`, `--low` | keep, as levels | `--low` no longer ages into normal |
-| `--landing` | drop: refused (exit 2) with `--landing is gone: use --critical` | owner, 2026-12-12: no alias; the CLAUDE.md lines are updated with the release |
-| `--quick`, `--quick-anyway` | drop: accepted, ignored, warns | a short job fits by memory like any other; the lane admitted by guessed duration outside the budget |
+| `--landing` | drop: unknown option (section 9) | replaced by `--critical`; the CLAUDE.md lines are updated with the release |
+| `--quick`, `--quick-anyway` | drop: unknown option (section 9) | a short job fits by memory like any other; the lane admitted by guessed duration outside the budget |
 | `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
 | `--quiet-load` | drop: refused | waiting on load outside marshal blocks every job behind it, for a reason marshal cannot control |
 | `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
-| `--units`, `--units-exact` | drop: accepted, ignored, warns | CPU is a soft share by level, never admission |
+| `--units`, `--units-exact` | drop: unknown option (section 9) | CPU is a soft share by level, never admission |
 | `--mem` | change: the reservation exactly, for this job | still learned from; one meaning instead of a "ceiling" |
-| `--mem-exact` | drop: accepted, ignored | `--mem` is exact now |
+| `--mem-exact` | drop: unknown option (section 9) | `--mem` is exact now |
 | `--external` | keep | work outside the tree reserves exactly `--mem` |
 | `--dir`, `--label`, `--owner` | keep | owner and label stay description only |
 | `--deadline`, `--quiet-timeout` | keep | measured limits, not guesses |
 | `--after`, `--after-ok`, `--after-any` | keep | plain dependencies (Slurm `--dependency`) |
 | `--retries`, `--retry-delay` | drop: refused (exit 2) | retrying on failure is the caller's policy; marshal requeues only what it killed itself. Drops the waiting-to-retry state |
 | `run-type`, `train` | drop: print the replacement, exit 2 | see below |
-| `wait`, `events` | keep | `landing-done` becomes `critical-done` (old name accepted); filter `kind=` keeps its name (the new kind) and `level=` is added; new events `preempted`, `requeued`, `evicted`, `oom` |
+| `wait`, `events` | keep | `landing-done` becomes `critical-done`; filter `kind=` keeps its name (the new kind) and `level=` is added; new events `preempted`, `requeued`, `evicted`, `oom` |
 | `ls` | keep | `--lane` becomes `--level`; `--kind` filters by the new kind; columns lose UNITS and FROM; KIND shows the kind; gain LEVEL and a WHY for each queued job (`blocked (needs 20G, 12G free)`, `behind #12`, `pressure (warn)`, `nominated (preempting #31)`, `after #5`, `held`) |
 | `kill` (+ `--owner`, `--label`, `--all`) | keep | `--include-landing` becomes `--include-critical` |
-| `rerun` | keep; `--quick-anyway` ignored | |
+| `rerun` | keep | |
 | `clean` | keep | also removes the `runs/`, `steps/` and `typed/` directories 0.5 left behind |
 | `hold <id>`, `release <id>` | keep | cheap, keeps the job's place |
 | `hold`/`release` with filters, `groups` | drop | they existed to clear the way for urgent work; levels do that |
@@ -490,7 +490,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `remote token` / `rotate` | keep | |
 | `version`, `daemon` | keep | `version` also shows the platform and containment mode |
 | take-slot sharing | keep, adapted | take-slot runs are measured live (their pids are in `slot-units/`) and charged `max(measured, default_mem)`; marshal's jobs write their learned cores as units; waiters rank as normal by arrival; critical jobs take `land.lock` |
-| config `units`, `raise_after`, `drain_after`, `low_promote_after`, `load_wait`, `deadline_margin` | drop | warned in `daemon.log`, never fatal, so a 0.5 config still starts |
+| config `units`, `raise_after`, `drain_after`, `low_promote_after`, `load_wait`, `deadline_margin` | drop | an unknown key is a config error (section 9) |
 | config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind` |
 
 **Kinds kept and redefined; job types dropped.**
@@ -511,35 +511,30 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
   forced worktree removal, deletion only of what landed) move into the script unchanged, along with
   its tests.
 
-## 9. Migration from 0.5
+## 9. No migration: 0.6 starts fresh
 
-`marshal restart` on 0.5 hands `state.json` to the 0.6 program. 0.6 reads 0.5's format:
+**Decided by the owner 2026-12-12: 0.6 is a rewrite and is not backward compatible.** Nothing of
+0.5 is read or kept working:
 
-- **Level**: `spec.landing` becomes critical. A job in the urgent band (`urgent_at > 0` or
-  `spec.urgent`) becomes urgent. `spec.low` becomes low. Everything else, quick jobs included,
-  becomes normal. `spec.exclusive` stays exclusive.
-- **Queued and waiting jobs** keep their ids. `seq` follows 0.5's queue order. `held` stays held.
-  Group holds become plain holds. A job waiting to retry is queued now, and its remaining retries are
-  dropped with a line in its log.
-- **Running jobs** are adopted as non-borrowers with their pgid and recorded groups. On Linux they
-  are not in a cgroup, so they are measured and killed in process-group mode until they end. A
-  paused job gets SIGCONT at the handover.
-- **The owner reservation** is kept and read as is: from 0.6 on, other owners' jobs start under it as borrowers. Polite stays, applied to memory.
-- **`memory.json` v6** is renamed `memory.json.v6`, not read. Its keys are kind-prefixed and
-  normalised signatures that cannot be mapped to exact keys. v7 is rebuilt at once from
-  `events.jsonl`, whose ending events record `cmd`, `dir`, `peak_rss`, `run_ms` and `peak_cores`,
-  using 4.1's key. 0.5 already does this for older versions.
-- **`events.jsonl`** is append-only and read as is. In old events `landing: true` reads as critical,
-  `urgent` as urgent, `low` as low, else normal. Old kinds (`test`, `build`…) are coarse, so the
-  rebuild learns nothing from them: an old event is learned under its command key only. New events
-  are only added.
-  `rerun` of an old job maps its spec through the same rules.
-- **The CLI** names each removed flag once on stderr and goes on, or refuses with exit 2, exactly as
-  section 8 says. For example: `marshal: --units is ignored since 0.6: memory decides admission and
-  CPU is shared by level`, `marshal: --retries was removed in 0.6: retry in your script`, `marshal:
-  train was removed in 0.6: run share/marshal/train.zsh, which submits its gate as --critical`.
-- **The owner updates the machine CLAUDE.md lines** that teach `--kind`, `--units` and `--landing`.
-  0.6 accepts them, so nothing breaks first.
+- **State.** 0.6 does not read 0.5's `state.json`, queue, holds or running jobs. It is installed
+  and started when no job is running (the release waits for an idle moment, as 0.5's restart guard
+  already allows). Its own state file has a new name, so a 0.5 file is simply not there to it.
+- **Learning.** 0.6 does not read `memory.json` v6, and does not relearn from 0.5's `events.jsonl`.
+  It starts with an empty record and learns under owner + kind from its first runs. The 0.5 rebuild
+  in `learn.avin` (`rebuilt`, `openLearned`'s v6 handling) is deleted with item 7.
+- **Events.** 0.6 writes a new `events.jsonl` under a new name. The 0.5 log is left on disk,
+  unread.
+- **CLI.** A removed option or command (`--landing`, `--quick`, `--quick-anyway`, `--units`,
+  `--units-exact`, `--exclusive`'s lane, `--retries`, `--quiet-load`, `train`, `run-type`, the job
+  types) is an ordinary unknown option or command: exit 2 and a pointer to `marshal --help`. There
+  are no aliases, no accepted-and-ignored flags, and no removal messages. Where a 0.5 option kept
+  its name with a new meaning (`--kind`), only the new meaning exists.
+- **Config.** An unknown key in `config.json` is an error naming the key, as any bad config is.
+- **Code and tests.** The old daemon and every module only it used are deleted when the new daemon
+  lands, with their tests. Kept modules (logs, `grep`, `tail`, `top`'s rendering, the remote API,
+  take-slot) keep their tests, adapted to the new daemon. The new daemon and commands get new tests
+  written from this design. No old test is kept merely because it exists.
+- **The machine's CLAUDE.md files** are updated at the 0.6 release, with no transition period.
 
 ## 10. Open points for the owner
 
@@ -606,23 +601,25 @@ in parallel.
    - an overrun raises the next reservation, and a spike decays after 10 runs;
    - two worktrees share a command key, and the same kind from two owners is two keys;
    - a kind spread past 3× is flagged; a new subcategory starts from its parent's highest peak, then its own; a sibling's record is never used; a second `/` is refused;
-   - the rebuild from a 0.5 event log.
+   - (the rebuild from a 0.5 event log was built, then dropped by section 9; item 7 deletes it.)
 6. **Deadlines.** The formula of section 5, the after-timeout widening, and the kill sequence with
    sample and grace through the platform. Tests: each branch of the formula; SIGTERM then SIGKILL
    timing on a job that ignores TERM; `quiet` the same.
-7. **Daemon wiring and state.** Replace lanes, bands, backfill, drain, units, pause-by-id, retries
-   and priorities with the core. Keep the owner reservation, as 3.4 redefines it: the core takes the
-   standing reservation as an input, and another owner's job starts under it as a borrower. Add
-   preempt/requeue/evict/oom actions and events, the new `state.json`, and reading 0.5's
-   `state.json` (section 9). Tests: e2e on macOS and Linux for preemption, eviction under
-   `MARSHAL_TEST_PRESSURE`, restart across 0.5 state, I10 (kill the client, the job survives), and
-   a reservation (another owner's job runs as a borrower and is preempted by the reserving owner's
-   job; a job running before the window opened is never preempted).
-8. **CLI and protocol surface.** Every row of section 8, the removed-flag messages and aliases, the
-   `ls`/`status`/`history`/`stats` columns and WHY texts, config key warnings, and rewrites of
+7. **A new daemon.** Written from this design on the landed parts (`sched/core`, `learn`,
+   `deadlines`, `platform`), not adapted from 0.5's `daemon.avin`. It keeps the owner reservation
+   as 3.4 redefines it (the core takes it as an input). It has preempt/requeue/evict/oom actions and
+   events, its own state file and event log (section 9), and writes `learn_key` on ending events. It
+   deletes 0.5's daemon, lanes, bands, backfill, drain, units, retries, priorities and pause-by-id,
+   every module only they used, their tests, and the 0.5 rebuild in `learn.avin`. Kept modules'
+   tests are adapted. Tests: e2e for preemption, eviction under `MARSHAL_TEST_PRESSURE`, restart of
+   the new daemon across its own state, I10 (kill the client, the job survives), and a reservation
+   (another owner's job runs as a borrower and is preempted by the reserving owner's job; a job
+   running before the window opened is never preempted).
+8. **CLI and protocol surface.** Every row of section 8, removed options as unknown options
+   (section 9), the `ls`/`status`/`history`/`stats` columns and WHY texts, and rewrites of
    `protocol.md` and the README. Also `marshal kinds [--owner o]`, the "new kind" line on
    submission, and "How marshal learns" at the head of `marshal --help` (4.1). Tests: the usage
-   tests for every kept, changed, ignored and refused flag; `--json` shapes; the new-kind line with
+   tests for every option, and that each removed one is an unknown option; `--json` shapes; the new-kind line with
    the owner's known kinds; `--help` begins with the learning section.
 9. **Terminal over ssh.** Colour and width rules for non-TTY output, `top` key decoding (CSI, SS3,
    tilde forms, ESC timeout), resize, terminal restore on signals, and memory meters. Tests: decoder
