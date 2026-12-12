@@ -2,11 +2,11 @@
 # Builds the release tarball of marshal: scripts/release.sh <version> --out <dir>
 #
 # It refuses unless the working tree is clean and avin.hocon gives the package <version>. Then it
-# builds marshal -O2 with $AVIN (default: `avin` on PATH), stages `bin/marshal` and, as
-# `share/marshal`, the files of `stock/` that git tracks (an ignored build cache or any other
-# untracked file under `stock/` is never staged), checks that the staged executable's
+# builds marshal -O2 with $AVIN (default: `avin` on PATH), stages `bin/marshal` and,
+# under `share/marshal`, the files of `share/marshal/` that git tracks (an ignored build cache or any other
+# untracked file under `share/marshal/` is never staged), checks that the staged executable's
 # `marshal version` begins `marshal <version>` and that the staged files are exactly the tracked
-# stock files and `bin/marshal`, and writes <dir>/marshal-<version>-darwin-arm64.tar.gz, whose
+# shared files and `bin/marshal`, and writes <dir>/marshal-<version>-darwin-arm64.tar.gz, whose
 # file list is checked the same way.
 #
 # It makes no tag, no GitHub release and no formula change: it ends by printing the tarball's
@@ -79,12 +79,12 @@ step() {
     fi
 }
 
-# The files a release holds, one per line and sorted: bin/marshal, and each tracked file of stock/
+# The files a release holds, one per line and sorted: bin/marshal, and each tracked file of share/marshal/
 # under share/marshal.
 expected_files() {
     {
         echo "bin/marshal"
-        git -C "$repo" -c core.quotePath=false ls-files stock | sed 's|^stock/|share/marshal/|'
+        git -C "$repo" -c core.quotePath=false ls-files share/marshal
     } | LC_ALL=C sort
 }
 
@@ -93,10 +93,10 @@ expected_files() {
 same_files() {
     expected_files > "$work/expected"
     if ! diff "$work/expected" "$2"; then
-        echo "$1 does not hold exactly the tracked files of stock/ and bin/marshal"
+        echo "$1 does not hold exactly the tracked files of share/marshal/ and bin/marshal"
         return 1
     fi
-    echo "$1 holds $(wc -l < "$2" | tr -d ' ') files, the tracked files of stock/ and bin/marshal"
+    echo "$1 holds $(wc -l < "$2" | tr -d ' ') files, the tracked files of share/marshal/ and bin/marshal"
 }
 
 check_tree() {
@@ -140,12 +140,12 @@ build() {
     (cd "$repo" && "$avin" build . -O2 -o "$stage/$name/bin/marshal")
 }
 
-# stock/ as the commit holds it, which is the working tree's tracked files since the tree is clean.
-stage_stock() {
+# share/marshal/ as the commit holds it, which is the working tree's tracked files since the tree is clean.
+stage_share() {
     mkdir -p "$work/archive" "$stage/$name/share" || return 1
-    git -C "$repo" archive HEAD stock | tar -x -C "$work/archive" || return 1
-    mv "$work/archive/stock" "$stage/$name/share/marshal" || return 1
-    echo "staged stock/ at $(git -C "$repo" rev-parse HEAD) as share/marshal"
+    git -C "$repo" archive HEAD share/marshal | tar -x -C "$work/archive" || return 1
+    mv "$work/archive/share/marshal" "$stage/$name/share/marshal" || return 1
+    echo "staged share/marshal/ at $(git -C "$repo" rev-parse HEAD) as share/marshal"
 }
 
 # The staged executable is the version being released: a home of its own keeps it from asking the
@@ -176,7 +176,7 @@ package() {
 step 01-tree check_tree
 step 02-version check_version
 step 03-build build
-step 04-stage stage_stock
+step 04-stage stage_share
 step 05-executable check_executable
 step 06-files check_staged
 step 07-package package
