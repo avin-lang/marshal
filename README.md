@@ -1498,4 +1498,29 @@ start real daemons in temporary homes, each with a take-slot directory of its ow
 `take-slot.zsh` against it (`$TAKE_SLOT` names the script). `$AVIN` names the compiler, which also
 compiles marshal's own steps from `stock/` (`$MARSHAL_STOCK`). The restart tests point the daemon at
 another program with `$MARSHAL_RESTART_PROGRAM`, and stand in for a newer marshal with
-`$MARSHAL_TEST_VERSION`, the version the daemon then reports.
+`$MARSHAL_TEST_VERSION`, the version the daemon then reports. Before it builds, `scripts/test.sh`
+runs two shell tests against stand-ins for the compiler: `scripts/exit_trap_test.sh`, of its own
+clean-up, and `scripts/release_test.sh`, of the release script.
+
+## Releasing
+
+The version is `avin.hocon`'s. `Version` in `dev/avinlang/marshal/protocol.avin` repeats it, and a
+test (`tests/version.avin`) fails while the two differ. A release changes both, commits, and runs:
+
+```
+scripts/release.sh 0.5.0 --out ~/marshal-release
+```
+
+`scripts/release.sh <version> --out <dir>` refuses unless the working tree is clean and `avin.hocon`
+gives the package `<version>`. It builds marshal `-O2` with `$AVIN`, stages it as `bin/marshal` with
+`stock/` as `share/marshal`, taking only the files of `stock/` that git tracks (a step's build cache
+under `stock/` is never shipped), checks that the staged `marshal version` begins `marshal <version>`
+and that the staged files, and then the tarball's, are exactly the tracked stock files and
+`bin/marshal`, and writes `<dir>/marshal-<version>-darwin-arm64.tar.gz`. `<dir>` is outside the tree,
+or a directory git ignores.
+
+Each step prints one line, `step 03-build: exit 0`, with its output in `<dir>/logs/<step>.log`; a
+step that fails prints its last lines and ends the script with its exit code. The script makes no
+tag, no GitHub release and no formula change: it ends by printing the tarball's sha256 and the
+commands that come next (`gh release create`, the formula's `version` and `sha256` lines,
+`brew upgrade`, `marshal restart`) for a person to run.

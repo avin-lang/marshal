@@ -1,0 +1,53 @@
+module tests
+
+// The version has one source, `avin.hocon`: `marshal.Version`, what `marshal version` prints and a
+// daemon reports, is the same text as the manifest's `package` block gives, so a release that
+// changes one without the other fails here. The tests run from the package's directory, as
+// scripts/test.sh starts them.
+import avin.fs
+import dev.avinlang.marshal
+
+// The version a manifest's `package` block gives, or None when it has no such block or the block no
+// version. A `version` of a dependency, before or after the block, is not the package's.
+packageVersion(manifest: string) -> Option[string]
+  val start = manifest.indexOf("package")
+  if start < 0 then return None
+  val rest = manifest.slice(start, manifest.byteLength)
+  val end = rest.indexOf("}")
+  val block = if end < 0 then rest else rest.slice(0, end)
+  val parts = block.split("version = \"").toVector
+  if parts.length < 2 then return None
+  val closed = parts(1).split("\"").toVector
+  if closed.length < 2 then return None
+  Some(closed(0))
+
+@test("version: marshal.Version is the version avin.hocon gives the package")
+versionIsTheManifests()
+  val manifest = fs.readText("avin.hocon").ok.get
+  assertEq(packageVersion(manifest), Some(marshal.Version))
+
+@test("version: marshal.Version is three numbers, as a package's version is")
+versionIsThreeNumbers()
+  val parts = marshal.Version.split(".").toVector
+  assertEq(parts.length, 3)
+  assert(parts.forall(p -> p.nonEmpty && p.chars.forall(c -> '0' <= c <= '9')), marshal.Version)
+
+@test("version: the package's version is read from a block on one line or on several")
+packageVersionShapes()
+  assertEq(packageVersion("package { name = \"m\", version = \"1.2.3\", description = \"d\" }\n"), Some("1.2.3"))
+  assertEq(packageVersion("package {\n  name = \"m\"\n  version = \"0.10.0\"\n}\n"), Some("0.10.0"))
+
+@test("version: a dependency's version is never taken for the package's")
+packageVersionNotADependencys()
+  val after = "package { name = \"m\", version = \"1.2.3\" }\ndependencies {\n  tui { git = \"g\", version = \"9.9.9\" }\n}\n"
+  assertEq(packageVersion(after), Some("1.2.3"))
+  val before = "dependencies {\n  tui { git = \"g\", version = \"9.9.9\" }\n}\npackage { name = \"m\", version = \"1.2.3\" }\n"
+  assertEq(packageVersion(before), Some("1.2.3"))
+  val none = "package { name = \"m\" }\ndependencies {\n  tui { git = \"g\", version = \"9.9.9\" }\n}\n"
+  assertEq(packageVersion(none), None)
+
+@test("version: a manifest with no package block, or an unclosed version, gives none")
+packageVersionMissing()
+  assertEq(packageVersion(""), None)
+  assertEq(packageVersion("dependencies {\n}\n"), None)
+  assertEq(packageVersion("package { version = \"1.2"), None)
