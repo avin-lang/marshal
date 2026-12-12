@@ -5,9 +5,8 @@ module dev.avinlang.marshal.top
 // that reads the terminal and asks the daemon is the command line's (`cli/top.avin`).
 import avin.time
 import dev.avinlang.marshal
-import dev.avinlang.marshal.{Request, JobInfo, Overview, QueuedJob, Usage, Why}
-import dev.avinlang.marshal.{NoUnits, NoMemory, LaneBusy, Draining, ForTakeSlot, Behind, Starting, Held, QueueHeld}
-import dev.avinlang.marshal.{Exited, Signalled, TimedOut, Cancelled, Lost, DependencyFailed, Quiet}
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{Request, StatusView}
 
 import dev.avinlang.tui.{
   Blue, Bold, Char, Cluster, Color, Column, Confirm, Ctrl, Cyan, Down, End, Enter, Escape, Event, Fill, Fixed, Green,
@@ -45,7 +44,7 @@ data Action
   StartDaemon
 
 // One line of the table: the job, and for a queued one its place and why it waits.
-data Line(job: JobInfo, queued: Option[(int, Why)])
+data Line(job: JobInfo, queued: Option[(int, string)])
 
 // The table's lines for `o` under `f`: running jobs, then queued ones in queue order, then the jobs
 // that ended last, the latest first; with `owner`, only that owner's jobs.
@@ -62,12 +61,12 @@ lines(o: Overview, f: Filter, owner: Option[string] = None) -> Vector[Line]
   all.filter(l -> ownedBy(l.job, owner))
 
 // Whether `j` is `owner`'s, as `o` filters: every job with no owner chosen.
-ownedBy(j: JobInfo, owner: Option[string]) -> bool = owner.forall(o -> marshal.ownerText(j) == o)
+ownedBy(j: JobInfo, owner: Option[string]) -> bool = owner.forall(o -> ownerText(j) == o)
 
 // The owner `o` moves to from `current`, among the owners of `jobs` in order: the first after it,
 // none after the last (every job shows again), the first from none.
 nextOwner(current: Option[string], jobs: Vector[JobInfo]) -> Option[string]
-  val owners = jobs.map(j -> marshal.ownerText(j)).distinct.sorted
+  val owners = jobs.map(j -> ownerText(j)).distinct.sorted
   if owners.isEmpty then return None
   current match
     None -> Some(owners(0))
@@ -91,24 +90,14 @@ grouped(n: int) -> string
   if digits.charCount <= 3 then return digits
   grouped(n / 1000) + "," + digits.drop(digits.charCount - 3)
 
-// Whether a line is a job waiting for others or waiting to retry.
-waiting(l: Line) -> bool = l.job.outcome.isEmpty && (l.job.state == "waiting" || l.job.state == "retrying")
+// Whether a line is a job waiting for others.
+waiting(l: Line) -> bool = l.job.state == "waiting"
 
-// Why a queued job waits, in the words of its STATE cell.
-// The words are `ls`'s too, so they are kept in one place, but for a full quick lane, which `ls`
-// says in full and the 14-cell column, after the queue position, says as `quick full`, and for a low
-// disk, whose free space the header shows, and for polite mode, which the header names.
-whyText(w: Why) -> string
-whyText(Why.QuickFull) = "quick full"
-whyText(Why.DiskLow(_)) = "disk low"
-whyText(Why.MemoryPressure(_)) = "mem pressure"
-whyText(Why.PoliteBudget) = "polite"
-whyText(Why.RunsAlone) = "runs alone"
-whyText(Why.ForAlone(id)) = s"alone $id"
-whyText(Why.LowWaits) = "low"
-// the header names the owner the reservation is for
-whyText(Why.Reserved(_)) = "reserved"
-whyText(w) = marshal.whyText(w)
+// Why a queued job waits, in the words of its STATE cell: `ls`'s WHY without the detail in brackets,
+// which the job's details show (`blocked (needs 20G, 12G free)` is `blocked`).
+whyText(w: string) -> string
+  val cut = w.indexOf(" (")
+  if cut > 0 then w.take(cut) else w
 
 // A time as a clock: `0:07`, `18:12`, `1:02:03`; a negative time is shown as none.
 clock(ms: long) -> string
@@ -116,9 +105,8 @@ clock(ms < 0) = "0:00"
 clock(ms < 3600000) = f"${ms / 60000}%d:${ms / 1000 % 60}%02d"
 clock(ms) = f"${ms / 3600000}%d:${ms / 60000 % 60}%02d:${ms / 1000 % 60}%02d"
 
-// A running job's time left before its deadline, `since` milliseconds after the snapshot was taken;
-// a paused job's clock stands still.
-timeLeft(j: JobInfo, since: long) -> long = j.deadlineMs - j.elapsedMs - (if j.paused then 0 else since)
+// A running job's time left before its deadline, `since` milliseconds after the snapshot was taken.
+timeLeft(j: JobInfo, since: long) -> long = j.deadlineMs - j.elapsedMs - since
 
 // The style of a running job's time left out of `deadline`: red under a tenth of it or a minute,
 // yellow under a quarter or five minutes, plain otherwise.
@@ -132,56 +120,40 @@ leftStyle(left, deadline)
 stateOf(l: Line) -> (string, Style)
   val j = l.job
   l.queued match
-    Some(_) if marshal.settling(j) -> ("settling", Style.fg(Yellow).with(Bold))
-    Some((position, why)) -> (
-      s"#$position ${if why == Draining then marshal.briefWhy(why, j) else whyText(why)}",
-      Style.fg(Yellow)
+    Some((position, why)) -> (s"#$position ${whyText(why)}", Style.fg(Yellow))
+    None if waiting(l) -> (whyText(j.why), Style.fg(Yellow))
+    None if j.state == "stopping" -> ("stopping", Style.fg(Magenta).with(Bold))
+    None if j.state != "ended" -> (
+      if j.borrower then "borrowing" elif j.exclusive then "exclusive" else "running",
+      Style.fg(Green).with(Bold)
     )
     None -> j.outcome match
-      None if waiting(l) -> (marshal.stateColumn(j), Style.fg(Yellow))
-      None ->
-        if j.paused then ("paused", Style.fg(Yellow).with(Bold | Reverse))
-        else (
-          if j.landing then "landing" elif j.quick then "quick" elif j.exclusive then "exclusive" else "running",
-          Style.fg(Green).with(Bold)
-        )
-      Some(Exited(0)) -> ("exit 0", Style.fg(Green))
-      Some(Exited(code)) -> (s"exit $code", Style.fg(Red).with(Bold))
-      Some(Signalled(sig)) -> if j.killed then ("killed", Style.fg(Magenta).with(Bold)) else (
-        s"signal $sig",
-        Style.fg(Red).with(Bold)
-      )
-      Some(TimedOut) -> ("timeout", Style.fg(Red).with(Bold | Reverse))
-      Some(Quiet(_)) -> ("quiet", Style.fg(Red).with(Bold | Reverse))
-      Some(Cancelled) -> ("cancelled", Muted)
-      Some(Lost) -> ("lost", Style.fg(Magenta).with(Bold | Reverse))
-      Some(DependencyFailed(after)) -> (s"dep $after failed", Muted)
+      "exit" if j.code == 0 -> ("exit 0", Style.fg(Green))
+      "exit" -> (s"exit ${j.code}", Style.fg(Red).with(Bold))
+      "signal" -> (s"signal ${j.code}", Style.fg(Red).with(Bold))
+      "killed" -> ("killed", Style.fg(Magenta).with(Bold))
+      "timeout" | "quiet" | "evicted" | "oom" -> (j.outcome, Style.fg(Red).with(Bold | Reverse))
+      "lost" -> ("lost", Style.fg(Magenta).with(Bold | Reverse))
+      other -> (other, Muted)
 
 // A line's DEADLINE cell and its style: time left for a running job, the deadline it will have for a
 // queued one, nothing for one that ended.
 deadlineOf(l: Line, since: long) -> (string, Style)
   val j = l.job
-  if j.outcome.isDefined then return ("-", Muted)
-  if l.queued.isDefined || waiting(l) then return (clock(j.deadlineMs), Muted)
+  if j.state == "ended" then return ("-", Muted)
+  if l.queued.isDefined || waiting(l) then return (if j.deadlineMs > 0 then clock(j.deadlineMs) else "-", Muted)
   val left = timeLeft(j, since)
   (if left <= 0 then "over" else clock(left), leftStyle(left, j.deadlineMs))
 
-// The time a line has run, `since` milliseconds after the snapshot; a paused job's run time stands
-// still.
-elapsedOf(
-    l: Line,
-    since: long
-) -> long = if l.job.outcome.isDefined || l.job.paused then l.job.elapsedMs else l.job.elapsedMs + since
+// The time a line has run, `since` milliseconds after the snapshot.
+elapsedOf(l: Line, since: long) -> long = if l.job.state == "ended" then l.job.elapsedMs else l.job.elapsedMs + since
 
-// A line's ELAPSED cell: its run time; for a job that has not run, how long it has waited, counting
-// on between snapshots and marked `w` (`w12:03`, `waitedText`) so it is not read as run time; and
-// for a settling job how long it has waited for the load (not run time: it restarts from 0 when the
-// job runs). A job held now shows how long it has been held, marked `h` (`h5:00`, `heldText`),
-// counting on in its place: its wait does not count while it is held.
+// A line's ELAPSED cell: its run time; for a job not running, how long it has waited since it was
+// submitted, counting on between snapshots and marked `w` (`w12:03`) so it is not read as run time.
 elapsedText(l: Line, since: long) -> string
-  if marshal.settling(l.job) then return clock(l.job.settlingMs + since)
-  if marshal.notRunYet(l.job) && l.job.held then return marshal.heldText(clock(l.job.heldMs + since))
-  if marshal.notRunYet(l.job) then marshal.waitedText(clock(l.job.queuedMs + since)) else clock(elapsedOf(l, since))
+  val j = l.job
+  if j.state == "ended" || j.state == "running" || j.state == "stopping" then return clock(elapsedOf(l, since))
+  "w" + clock(time.now().epochMillis - j.submittedAt)
 
 // What asks for attention at once: the kill prompt and an overdue job's row. Both colours are given,
 // not the theme's, so it reads the same on a dark and a light terminal: bold white on a dark red,
@@ -200,11 +172,11 @@ val Muted: Style = Style.plain()
 // colours), where the theme's black on its cyan could be grey on cyan.
 val KeyStyle: Style = Style(Rgb(0, 0, 0), Rgb(0, 175, 175), 0)
 
-// The style of an overdue settling job's row: the whole row, so it stands out from every state.
+// The style of an overdue job's row: the whole row, so it stands out from every state.
 val OverdueStyle: Style = AlertStyle
 
-// Whether a line's row is drawn on `OverdueStyle`.
-overdue(l: Line) -> bool = marshal.settling(l.job) && l.job.loadOverdue
+// Whether a line's row is drawn on `OverdueStyle`: a job running past its deadline.
+overdue(l: Line) -> bool = l.job.state == "running" && l.job.deadlineMs > 0 && l.job.elapsedMs > l.job.deadlineMs
 
 // The most cells the LABEL column takes, the fewest (its heading), and the cells COMMAND keeps at
 // least: the LABEL column is narrowed, or left out, on a screen too narrow to leave COMMAND that.
@@ -215,9 +187,8 @@ val CommandMin: int = 20
 // The KIND column's width. A kind and its marks wider than it are cut in the kind's name, never the marks.
 val KindWidth: int = 8
 
-// The UNITS column's width: a job weighing fewer units than it gave shows both (`4→~1`) only where
-// they fit in it, and else what it weighs.
-val UnitsWidth: int = 5
+// The LEVEL column's width: `critical`.
+val LevelWidth: int = 8
 
 // The ID column's index and its fewest cells (its heading, and the ids up to 99999); a wider id widens it.
 val IdColumn: int = 0
@@ -225,45 +196,41 @@ val IdMin: int = 5
 
 val columns: Vector[Column] = [
   Column("ID", IdMin, 1),
+  Column("LEVEL", LevelWidth),
   Column("STATE", 14),
   Column("KIND", KindWidth),
-  Column("UNITS", UnitsWidth, 1),
   Column("CORES", 5, 1),
   Column("RESV", 6, 1),
-  Column("RSS", 5, 1),
+  Column("MEM", 5, 1),
   Column("PEAK", 5, 1),
   Column("STARTED", 11),
   Column("ELAPSED", 8, 1),
-  Column("ETA", 7, 1),
   Column("DEADLINE", 8, 1),
   Column("COMMAND", 0, keep = CommandMin)
 ]
 
-// The columns CORES, PEAK and ETA sit at, and the narrowest screens that show them. A narrower
-// screen leaves CORES out first, then PEAK, then ETA (all are still in `ls` and the JSON), so that
-// OWNER, LABEL and COMMAND keep their room: every fixed column takes 99 cells (with a 5-cell ID;
-// each cell an id needs beyond that comes out of OWNER, LABEL and COMMAND, the thresholds unmoved),
-// which leaves a 140-cell screen 20 for OWNER and LABEL beside COMMAND's 20.
+// The columns CORES, PEAK and LEVEL sit at, and the narrowest screens that show them. A narrower
+// screen leaves CORES out first, then PEAK, then LEVEL (all are still in `ls` and the JSON), so that
+// OWNER, LABEL and COMMAND keep their room.
+val LevelColumn: int = 1
 val CoresColumn: int = 4
 val PeakColumn: int = 7
 val StartedColumn: int = 8
-val EtaColumn: int = 10
 val CoresWidth: int = 140
 val PeakWidth: int = 130
-val EtaWidth: int = 90
+val LevelShownWidth: int = 90
 
-// Whether a screen `width` cells wide shows the CORES column, the PEAK column, and the ETA column.
-// Under 90 cells, without all three, the table is the one marshal drew before it had them.
+// Whether a screen `width` cells wide shows the CORES column, the PEAK column, and the LEVEL column.
 showsCores(width: int) -> bool = width >= CoresWidth
 showsPeak(width: int) -> bool = width >= PeakWidth
-showsEta(width: int) -> bool = width >= EtaWidth
+showsLevel(width: int) -> bool = width >= LevelShownWidth
 
 // Which of `columns` a screen `width` cells wide draws.
 private shownOn(width: int) -> Vector[bool] =
   (0 ..< columns.length).map(
     i -> (
       i != CoresColumn || showsCores(width)
-    ) && (i != PeakColumn || showsPeak(width)) && (i != EtaColumn || showsEta(width))
+    ) && (i != PeakColumn || showsPeak(width)) && (i != LevelColumn || showsLevel(width))
   ).toVector
 
 // `all`, one for each of `columns`, without those a screen `width` cells wide leaves out.
@@ -300,32 +267,42 @@ styled(p: (string, Style)) -> Span = Span(p.0, Some(p.1))
 cells(l: Line, since: long, zone: time.Zone, today: string, width: int) -> Vector[Span] =
   onScreen(allCells(l, since, zone, today, width), width)
 
-// A line's cells, one for each of `columns`. CORES is a running job's latest measurement (`ls`'s
-// USED, with its `!` for a job using far more than it weighs); ETA its expected time left, or a queued job's expected start (`etaOf`).
+// A line's cells, one for each of `columns`. CORES is a running job's latest measurement of the
+// cores it uses; RESV what it reserves, `~` before a learned or defaulted reservation; MEM what it
+// was measured using last.
 allCells(l: Line, since: long, zone: time.Zone, today: string, width: int) -> Vector[Span]
   val j = l.job
   [
     Span(j.id.toString()),
+    Span(j.level),
     styled(stateOf(l)),
-    Span(marshal.fittedKind(j, KindWidth)),
-    Span(marshal.unitsText(j, UnitsWidth)),
-    Span(if j.state == "running" then marshal.usedText(j) else "-"),
-    Span(marshal.reservedText(j)),
-    Span(measuredText(if j.state == "running" then j.rss else 0)),
-    Span(measuredText(j.peakRss)),
-    Span(if showsPeak(width) then marshal.startedColumn(j, zone) else marshal.startedShort(j, zone, today)),
+    Span(fittedKind(j.kind, KindWidth)),
+    Span(if j.state == "running" && j.cores >= 0 then marshal.formatCores(j.cores) else "-"),
+    Span((if j.resvFrom == "given" then "" else "~") + marshal.roundSize(j.resv)),
+    Span(measuredText(if j.state == "running" then j.measured else 0)),
+    Span(measuredText(j.peak)),
+    Span(if showsPeak(width) then startedColumn(j, zone) else startedShort(j, zone, today)),
     Span(elapsedText(l, since)),
-    styled(etaOf(l, since)),
     styled(deadlineOf(l, since)),
-    Span(j.cmd.mkString(" "))
+    Span(j.argv.mkString(" "))
   ]
 
-// A line's ETA cell and its style: a running job's expected time left (`~6m`; `+~4m` once it is past
-// its expected duration, `~6m?` where that is a guess), plain; a queued job's expected start
-// (`in ~3m`), dim; `-` where neither is known.
-etaOf(l: Line, since: long) -> (string, Style)
-  val text = marshal.etaColumn(l.job, if l.job.outcome.isDefined then 0 else since)
-  if text == "-" || l.job.state != "running" then (text, Muted) else (text, Style.plain())
+// A kind fitted to a column `width` cells wide: cut, ending in `…`, when it does not fit; `-` for none.
+fittedKind(kind: string, width: int) -> string
+  if kind.isEmpty then return "-"
+  if kind.charCount <= width then kind else kind.take(width - 1) + "…"
+
+// When a job started, as the STARTED column shows it: the local date and minute, `11-07 08:31`, in
+// `zone`; `-` for a job that has not started.
+startedColumn(j: JobInfo, zone: time.Zone) -> string =
+  if j.startedAt <= 0 then "-" else time.epochMillis(j.startedAt).atZone(zone).format("MM-DD hh:mm")
+
+// The same for a narrow screen: just `hh:mm` for a job that started on `today` (a `YYYY-MM-DD` in
+// `zone`), the full form for any other day.
+startedShort(j: JobInfo, zone: time.Zone, today: string) -> string
+  if j.startedAt <= 0 then return "-"
+  val at = time.epochMillis(j.startedAt).atZone(zone)
+  if at.format("YYYY-MM-DD") == today then at.format("hh:mm") else at.format("MM-DD hh:mm")
 
 // The LABEL column: as wide as the longest label drawn, measured in display cells, between its heading
 // and `LabelCap`, cut with an ellipsis; always drawn, empty for a job without a label, except where the
@@ -465,7 +442,7 @@ class App(val sock: string)
       Some(s) -> s
       None -> return 0
     val before = shown.length
-    val ended = shown.filter(l -> l.job.outcome.isDefined)
+    val ended = shown.filter(l -> l.job.state == "ended")
     var cursor = if older.nonEmpty then older.lastOption.map(j -> j.id) else ended.lastOption.map(l -> l.job.id)
     loop
       if olderLeft == Some(0) then break
@@ -556,11 +533,6 @@ class App(val sock: string)
   key(Char('o')) = cycleOwner()
   key(Char('k')) = askKill()
   key(Char('p')) = holdOrPause()
-  key(Char('u')) = place(_ -> marshal.Urgent, "is given a priority", "urgent")
-  key(Char('w')) = place(_ -> marshal.LowBand, "is given a priority", "low")
-  key(Char('n')) = place(j -> marshal.Level(j.priority), "is given a priority", "normal")
-  key(Char('+')) = place(_ -> marshal.OneUp, "is moved", "moved up")
-  key(Char('-')) = place(_ -> marshal.OneDown, "is moved", "moved down")
   key(Char('l')) = toggleLog()
   key(Enter) = toggleLog()
   key(Escape) = closeLog()
@@ -617,7 +589,7 @@ class App(val sock: string)
   // says so and nothing opens.
   private askKill() -> Action
     selected() match
-      Some(j) if j.outcome.isDefined -> message = s"job ${j.id} has already ended"
+      Some(j) if j.state == "ended" -> message = s"job ${j.id} has already ended"
       Some(j) -> openKill(j)
       None -> message = "no job selected"
     Stay
@@ -655,51 +627,24 @@ class App(val sock: string)
     dialog = None
     answered = None
 
-  // `p`: a running job is paused, or resumed if paused; a queued or waiting job is held, or released
-  // if held. Neither asks first: both are undone by the same key. The daemon's answer is the bottom
-  // line, so a job that started or ended meanwhile says so.
+  // `p`: a queued job is held, or released if held. It does not ask first: the same key undoes it.
+  // The daemon's answer is the bottom line, so a job that started or ended meanwhile says so.
   private holdOrPause() -> Action
     val j = selected() match
       Some(j) -> j
       None ->
         message = "no job selected"
         return Stay
-    if j.outcome.isDefined
+    if j.state == "ended"
       message = s"job ${j.id} has already ended"
       return Stay
-    if j.state == "running"
-      return (
-        if j.paused then Ask(
-          Request.ResumeJob(j.id),
-          s"resumed ${j.id}"
-        ) else Ask(Request.PauseJob(j.id), s"paused ${j.id}")
-      )
-    if j.held then Ask(Request.Release(j.id), s"released ${j.id}") else Ask(Request.Hold(j.id), s"held ${j.id}")
-
-  // `u`, `w`, `n`, `+`, `-`: the selected queued job is given the priority `to` makes for it, as
-  // `marshal priority` gives it (`n` its own number again, which takes it out of the urgent and the
-  // low band). None asks first: each is undone by another. A job that is not queued is left alone,
-  // the bottom line saying why as the daemon would (`what` is what only a queued job has done to
-  // it); otherwise the daemon's answer is the bottom line, `said` after the job's id when it agrees.
-  // The selection follows the job to its new place, from the first line too.
-  private place(to: (JobInfo) -> marshal.Priority, what: string, said: string) -> Action
-    val j = selected() match
-      Some(j) -> j
-      None ->
-        message = "no job selected"
-        return Stay
-    if j.outcome.isDefined
-      message = s"job ${j.id} has already ended"
+    if j.state == "running" || j.state == "stopping"
+      message = s"job ${j.id} is running: only a queued job is held"
       return Stay
-    if j.state != "queued"
-      val state = if j.state == "running" then "running" else "not queued yet"
-      message = s"job ${j.id} is $state: only a queued job $what"
-      return Stay
-    followsTop = false
-    Ask(Request.Prioritize(j.id, to(j)), s"${j.id} $said")
-
-  // Whether the keys that place a queued job apply: one is selected.
-  placeable() -> bool = selected().exists(j -> j.outcome.isEmpty && j.state == "queued")
+    if j.state == "held" then Ask(Request.Release(j.id), s"released ${j.id}") else Ask(
+      Request.Hold(j.id),
+      s"held ${j.id}"
+    )
 
   private toggleLog() -> Action
     if logOf.isDefined then return closeLog()
@@ -760,7 +705,7 @@ class App(val sock: string)
       drawing.drawSpans(
         g,
         area,
-        rows.zip(shown).map(p -> withLabelCell(p.0, marshal.ownerText(p.1.job), p.1.job.label))
+        rows.zip(shown).map(p -> withLabelCell(p.0, ownerText(p.1.job), p.1.job.label))
       )
       table.selected = drawing.selected
       table.offset = drawing.offset
@@ -819,18 +764,17 @@ class App(val sock: string)
   private drawLogHeader(g: Grid, box: Rect, j: JobInfo) -> int
     if box.h < 5 || box.w < 1 then return 0
     val width = maxInt(box.w - LogLabel.charCount, 1)
-    val lines = wrapChars(j.cmd.mkString(" "), width)
-    // the kind carries its marks (`test!`, `probe~`), as the KIND column does
-    val kind = marshal.laneKind(j)
+    val lines = wrapChars(j.argv.mkString(" "), width)
+    val kind = if j.kind.isEmpty then "-" else j.kind
     // the kind's line carries, after the kind, the job's whole state and its owner: the state is
-    // never cut by a column (the reason a queued job waits in full and the job's band and lane,
-    // `fullState`, as the snapshot last said, so it follows the job live), but it gives way to the
-    // owner, whole since the job list's OWNER column cuts it, and ends in an ellipsis
-    val owner = marshal.ownerText(j)
+    // never cut by a column (the reason a queued job waits in full and the job's level, `fullState`,
+    // as the snapshot last said, so it follows the job live), but it gives way to the owner, whole
+    // since the job list's OWNER column cuts it, and ends in an ellipsis
+    val owner = ownerText(j)
     val ownerPart = OwnerWord.charCount + textWidth(owner)
     val stateX = box.x + LogLabel.charCount + kind.charCount + LabelGap
     val stateWordEnd = stateX + StateWord.charCount
-    val state = marshal.fullState(j)
+    val state = fullState(j)
     val stateShown = fitted(state, maxInt(box.x + box.w - stateWordEnd - LabelGap - ownerPart, 1))
     val ownerX = stateWordEnd + textWidth(stateShown) + LabelGap
     val ownerEnd = ownerX + ownerPart
@@ -878,10 +822,8 @@ class App(val sock: string)
     val hint = if noDaemon then "s starts one; q quits; looking again every second" else "q quits; looking again every second"
     g.text(0, 3, hint, Muted)
 
-  // The keys the bottom line names at `now`: `footerKeys`, and after them `placeKeys` while the
-  // jobs are listed and the selected one is queued and highlighted.
-  keysAt(now: long) -> Vector[(string, string)] =
-    if overview.isDefined && placeable() && highlighted(now) then footerKeys ++ placeKeys else footerKeys
+  // The keys the bottom line names at `now`.
+  keysAt(now: long) -> Vector[(string, string)] = footerKeys
 
   // The bottom line: the keys, the scroll position at the right end where it fits whole beside
   // them, and the last message in the room between, cut to it.
@@ -913,15 +855,14 @@ class App(val sock: string)
 // The kill dialog's rows for `l`, `since` milliseconds after the snapshot: its label, when it has
 // one; its command, each long path cut to its last two parts (`shortPath`) so the end of a script's
 // path shows; and its state as the STATE column says it, with how long it has run for one that runs
-// (`running for 25:00`, `landing for 3:00`, `paused after 3:00`).
+// (`running for 25:00`, `borrowing for 3:00`).
 killDetails(l: Line, since: long) -> Vector[(string, string)]
   val j = l.job
   val (state, _) = stateOf(l)
-  val runs = l.queued.isEmpty && j.outcome.isEmpty && !waiting(l) && !marshal.notRunYet(j)
-  val ran = clock(elapsedOf(l, since))
-  val stateText = if !runs then state elif j.paused then s"paused after $ran" else s"$state for $ran"
+  val runs = j.state == "running" || j.state == "stopping"
+  val stateText = if runs then s"$state for ${clock(elapsedOf(l, since))}" else state
   val label: Vector[(string, string)] = if j.label.isEmpty then [] else [("label", j.label)]
-  label ++ [("command", j.cmd.map(shortPath).mkString(" ")), ("state", stateText)]
+  label ++ [("command", j.argv.map(shortPath).mkString(" ")), ("state", stateText)]
 
 // A path of more than two parts as `…/` and its last two (`…/train/train373.zsh`); any other word as
 // it is.
@@ -982,15 +923,6 @@ val footerKeys: Vector[(string, string)] = [
   ("q", "Quit ")
 ]
 
-// The keys that place a queued job, named on the bottom line after `footerKeys` while one is
-// selected.
-val placeKeys: Vector[(string, string)] = [
-  ("u", "Urgent "),
-  ("w", "Low "),
-  ("n", "Normal "),
-  ("+-", "Move ")
-]
-
 // What the help shows.
 val helpLines: Vector[string] = [
   "Up, Down, PgUp, PgDn, Home, End   select a job",
@@ -1002,25 +934,19 @@ val helpLines: Vector[string] = [
   "Enter  l        the selected job's log, following its end",
   "                (open: PgUp PgDn Home End scroll it, Esc closes)",
   "k               kill the selected job: a dialog asks, y kills, n or Esc doesn't",
-  "p               hold a queued job, or release a held one; pause a running",
-  "                job, or resume a paused one (no question: p again undoes it)",
-  "u  w  n  +  -   a queued job: urgent, low, normal; + - one place up or down",
+  "p               hold a queued job, or release a held one (p again undoes it)",
   "f  o            all, running, queued or finished jobs; o: one owner's, then all",
   "h  ?  q         this help; q: quit",
   "",
-  "A queued job's STATE is its place in the queue and why it waits:",
-  "no units, no memory, lane busy (another landing job), take-slot",
-  "(what take-slot.zsh holds or waits for), or behind the job at",
-  "the head of the queue, which it would delay; held (marshal hold),",
-  "or queue held (marshal pause); quick full (both quick slots",
-  "taken). A quick job runs as quick, its kind marked ^; a landing",
-  "job's is marked *; an exclusive job's #; an urgent job's ! (^!,",
-  "*! and #! together).",
-  "after 3,4 waits for jobs 3 and 4",
-  "to end; retry 2 waits to make its second attempt.",
-  "DEADLINE is the time left; yellow, then red, as it nears. ETA is the",
-  "time left (~6m, late +~4m, a guess ~6m?) or start (in ~3m); CORES in use;",
-  "OWNER who it is for; disk low: under disk_min, nothing starts."
+  "LEVEL is critical, urgent, normal or low; a level goes first come, first served.",
+  "A queued job's STATE is its place in the queue and why it waits, as `ls`'s",
+  "WHY says it: blocked (not enough memory free), behind the job ahead,",
+  "nominated (memory set aside for it), reserved (for another owner), held,",
+  "queue paused, after 3 (waits for job 3), pressure, disk low.",
+  "A running job borrowing started past a job ahead that did not fit; it is",
+  "stopped and requeued if that job needs its memory.",
+  "RESV is what a job reserves (~ learned or defaulted), MEM what it uses now,",
+  "PEAK the most it used; DEADLINE the time left, yellow then red as it nears."
 ]
 
 // What follows the name: nothing before the daemon has said its version; its version alone while
@@ -1029,19 +955,18 @@ val helpLines: Vector[string] = [
 versionSpans(daemon: Option[string]) -> Vector[Span]
   daemon match
     None -> []
-    Some(v) if v == marshal.Version -> [Span(s" $v")]
-    Some("?") -> [Span(s" ? (top ${marshal.Version})")]
+    Some(v) if v == protocol.Version -> [Span(s" $v")]
+    Some("?") -> [Span(s" ? (top ${protocol.Version})")]
     Some(v) -> [
       Span(s" $v ("),
-      Span(s"top ${marshal.Version}, restart top", Some(Style.fg(Yellow))),
+      Span(s"top ${protocol.Version}, restart top", Some(Style.fg(Yellow))),
       Span(")")
     ]
 
-// The header, four lines and a blank one, and the first row under it.
-//   marshal  up 1:02:03   3 running  2 queued   landing: job 7            filter: all
-//   units[||||||||||    5+4/12] take-slot, 1 waiting
-//   mem  [||||       12G/56G] rss 9.4G   machine 64G
-//   cpu  [|||||||  5.2+3.1/12] disk 120G free
+// The header, three lines and a blank one, and the first row under it.
+//   marshal 0.6.0   3 running  2 queued   reserved for rel (2:00:00 left)     filter: all
+//   mem  [||||       30G/56G] reserved 24G   measured 30G   nominated 20G for #7
+//   machine 18G available, pressure normal   disk 120G free
 drawHeader(
     g: Grid,
     o: Overview,
@@ -1050,46 +975,49 @@ drawHeader(
     owner: Option[string] = None,
     daemon: Option[string] = None
 ) -> int
-  val u = o.usage
-  val held = if u.queueHeld then [Span(" (held)", Some(Style.fg(Red).with(Bold)))] else []
+  val s = o.status
+  val paused = if s.paused then [Span(" (paused)", Some(Style.fg(Red).with(Bold)))] else []
   g.spans(
     0,
     0,
     [Span("marshal", Some(Style.plain().with(Bold)))] ++ versionSpans(daemon) ++ [
-      Span(s"  up ${clock(o.uptimeMs + since)}   "),
-      Span(s"${u.running} running", Some(Style.fg(Green))),
+      Span("   "),
+      Span(s"${o.running.length} running", Some(Style.fg(Green))),
       Span("  "),
-      Span(s"${u.queued} queued", Some(Style.fg(Yellow)))
-    ] ++ settlingSpans(u) ++ held ++ politeSpans(u) ++ reserveSpans(u) ++ [
-      Span("   landing: "),
-      styled(laneText(o))
-    ] ++ quickText(u)
+      Span(s"${o.queued.length} queued", Some(Style.fg(Yellow)))
+    ] ++ paused ++ reserveSpans(s)
   )
   val shown = s"filter: ${filterName(f)}" + owner.map(o -> s"  owner: $o").getOrElse("")
   if g.width > textWidth(shown) then g.text(g.width - textWidth(shown), 0, shown, Muted)
   val barWidth = meterWidth(g.width)
   val bracket = MeterAt + barWidth + 2
-  val outside = u.takeSlot.map(t -> t.units).getOrElse(0)
-  g.text(0, 1, "units")
-  unitBar(g, MeterAt, 1, barWidth, u.units, outside, u.polite.map(p -> p.units).getOrElse(u.unitBudget), unitsLabel(u))
-  val share = u.takeSlot match
-    Some(t) -> " take-slot" + (if t.waiting > 0 then s", ${t.waiting} waiting" else "")
-    None -> ""
-  val after = if share == "" then bracket else g.text(bracket, 1, share)
-  landingUnits(g, after, 1, o)
-  g.text(0, 2, "mem")
-  val bounded = u.memoryBudget != long.MaxValue && u.memoryBudget > 0
-  // while polite, the meter is drawn against the polite budget, the full one named after it
-  val memBudget = u.polite.map(p -> p.memory).getOrElse(u.memoryBudget)
-  val ofFull = if u.polite.isDefined then s" of ${marshal.formatSize(u.memoryBudget)}" else ""
-  val mem = if bounded then s"${marshal.formatSize(u.memory)}/${marshal.formatSize(memBudget)}$ofFull" else marshal.formatSize(u.memory)
-  memBar(g, MeterAt, 2, barWidth, u.memory, u.held, if bounded then memBudget else 0, mem)
-  g.text(bracket + 1, 2, memoryText(u))
-  g.text(0, 3, "cpu")
-  val cores = u.unitBudget * int(marshal.Centi) / marshal.QuartersPerUnit
-  cpuBar(g, MeterAt, 3, barWidth, u.jobCpu, u.cpu, cores, cpuText(u))
-  diskText(g, bracket + 1, 3, u)
-  5
+  g.text(0, 1, "mem")
+  val label = s"${marshal.roundSize(s.held)}/${marshal.roundSize(s.budget)}"
+  memBar(g, MeterAt, 1, barWidth, s.reserved, s.held, s.budget, label)
+  g.text(bracket + 1, 1, memoryText(s))
+  machineText(g, 0, 2, s)
+  4
+
+// What the header says after the memory meter: what the running jobs reserve, what they were last
+// measured using, and the memory set aside for nominated jobs, while any is.
+memoryText(s: StatusView) -> string
+  val nominated = s.nominations.map(n -> s"${marshal.roundSize(n.memory)} for #${n.id}").mkString(", ")
+  s"reserved ${marshal.roundSize(s.reserved)}   measured ${marshal.roundSize(s.measured)}" + (
+    if nominated.isEmpty then "" else s"   nominated $nominated"
+  )
+
+// The machine's line, from column `x` of row `y`: the memory available and its pressure, red at
+// critical and yellow at warn, then the free disk where it is measured, red when nothing starts.
+machineText(g: Grid, x: int, y: int, s: StatusView)
+  val available = if s.available < 0 then "unknown" else marshal.roundSize(s.available)
+  val style = if s.pressure == "critical" then Style.fg(Red).with(Bold) elif s.pressure == "warn" then Style.fg(
+    Yellow
+  ) else Style.plain()
+  var at = g.text(x, y, s"machine $available available, ")
+  at = g.text(at, y, s"pressure ${s.pressure}", style)
+  if s.diskFree >= 0
+    val text = s"   disk ${marshal.roundSize(s.diskFree)} free"
+    if at + textWidth(text) <= g.width then val _ = g.text(at, y, text)
 
 // The column each header meter's `[` is at, after its name (`units`, `mem`, `cpu`).
 private val MeterAt: int = 5
@@ -1105,107 +1033,17 @@ private val MeterMax: int = 120
 meterWidth(width: int) -> int =
   minInt(maxInt(minInt(maxInt(width / 3, 10), 40), width / 2 - MeterAt - 2), MeterMax)
 
-// What the units meter says inside its brackets: the units marshal's jobs use, take-slot's after a
-// `+` while it has any share, and the budget: `5+4/12`, `8.25/12`; while marshal is polite, the polite
-// budget, of the full one: `3.25+0/9 of 12`.
-unitsLabel(u: Usage) -> string
-  val budget = u.polite match
-    Some(p) -> s"${marshal.formatUnits(p.units)} of ${marshal.formatUnits(u.unitBudget)}"
-    None -> marshal.formatUnits(u.unitBudget)
-  val used = marshal.formatUnits(u.units)
-  u.takeSlot match
-    Some(t) -> s"$used+${marshal.formatUnits(t.units)}/$budget"
-    None -> s"$used/$budget"
-
-// What the processor meter says inside its brackets: the cores the jobs keep busy, then the rest of
-// the machine's, against the unit budget (a unit is about a core): `5.2+3.1/12`; `-/12` before the
-// first measurement.
-cpuText(u: Usage) -> string
-  val budget = marshal.formatUnits(u.unitBudget)
-  if u.cpu < 0 then return s"-/$budget"
-  val jobs = if u.jobCpu < 0 then long(0) else u.jobCpu
-  val other = if u.cpu > jobs then u.cpu - jobs else long(0)
-  s"${marshal.formatCores(jobs)}+${marshal.formatCores(other)}/$budget"
-
-// The free disk after the processor meter, from column `x` of row `y`: `disk 120G free`, yellow
-// under twice `disk_min`, red under it, with what that means beside it; nothing before it is
-// measured, and nothing where it does not fit. While the machine is short of memory (pressure.avin),
-// `mem pressure (warn): nothing starts` in red follows it, or stands alone before the disk is measured.
-diskText(g: Grid, x: int, y: int, u: Usage)
-  var at = x
-  if u.diskFree >= 0
-    val level = marshal.diskLevel(u.diskFree, u.diskMin)
-    val text = s"disk ${marshal.roundSize(u.diskFree)} free" + (
-      if level == 2 then s" < ${marshal.formatSize(u.diskMin)}: nothing starts" else ""
-    )
-    val style = if level == 2 then Style.fg(Red).with(Bold) elif level == 1 then Style.fg(Yellow) else Style.plain()
-    if at + textWidth(text) > g.width then return
-    g.text(at, y, text, style)
-    at += textWidth(text) + 2
-  if u.pressure.cause.isEmpty then return
-  val pressure = s"mem pressure (${u.pressure.cause}): nothing starts"
-  if at + textWidth(pressure) <= g.width then g.text(at, y, pressure, Style.fg(Red).with(Bold))
-
-// The processor meter, `width` cells between brackets from column `x` of row `y`, drawn in bars: the
-// cores the running jobs keep busy (`jobs`) in green and the rest of the machine's (`all` less them)
-// in yellow, as shares of `budget`, all in hundredths of a core, with `label` inside against `]`;
-// empty before the first measurement.
-cpuBar(g: Grid, x: int, y: int, width: int, jobs: long, all: long, budget: int, label: string = "")
-  val ours = if jobs < 0 then long(0) else jobs
-  val others = if all > ours then all - ours else long(0)
-  g.gauge(
-    x,
-    y,
-    width + 2,
-    [Segment(real(ours), Style.fg(Green)), Segment(real(others), Style.fg(Yellow))],
-    real(if budget > 0 then budget else 1),
-    bars = true,
-    label = label
-  )
-
-// What the header says after the memory meter: what the running jobs hold, as last measured, and the
-// memory the machine has, where it is known.
-memoryText(u: Usage) -> string =
-  s"rss ${marshal.roundSize(u.rss)}" + (
-    if u.machineMemory > 0 then s"   machine ${marshal.roundSize(u.machineMemory)}" else ""
-  )
-
-// The units of the landing job that runs, the part of the units line that is the landing lane's, after
-// the units line from column `x` of row `y`: `   landing 1`, in the landing job's colour. Nothing while
-// no landing job runs, and nothing where the whole of it does not fit on the screen.
-landingUnits(g: Grid, x: int, y: int, o: Overview)
-  for id in o.usage.landing.toList
-    for j in o.running.find(j -> j.id == id).toList
-      val text = s"landing ${marshal.formatUnits(j.units)}"
-      if x + 3 + textWidth(text) <= g.width then g.text(x + 3, y, text, Style.fg(Cyan))
-
-// The quick lane in the header, `   quick: 1/2`, while a quick job runs; nothing otherwise.
-quickText(u: Usage) -> Vector[Span]
-  if u.quick == 0 then return []
-  [Span("   quick: "), Span(s"${u.quick}/${marshal.QuickSlots}", Some(Style.fg(Cyan).with(Bold)))]
-
-// Polite mode in the header, `  polite ¾`, with `until 16:05` while the schedule sets it, while
-// marshal is polite; nothing otherwise.
-politeSpans(u: Usage) -> Vector[Span]
-  u.polite match
+// A reservation in the header, `   reserved for rel (2:00:00 left)`, while one stands; nothing otherwise.
+reserveSpans(s: StatusView) -> Vector[Span]
+  s.reservation match
     None -> []
-    Some(p) ->
-      val until = if p.until.isEmpty then "" else s" until ${p.until}"
-      [Span("  "), Span(s"polite ${marshal.fractionText(p.fraction)}$until", Some(Style.fg(Magenta).with(Bold)))]
-
-// A reservation in the header, `  reserved for rel0120 (2h left)`, while one stands; nothing otherwise.
-reserveSpans(u: Usage) -> Vector[Span]
-  u.reserve match
-    None -> []
-    Some(r) -> [Span("  "), Span(marshal.reserveText(r.owner, r.leftMs), Some(Style.fg(Cyan).with(Bold)))]
-
-// The settling jobs in the header, `  1 settling`, while one is; nothing otherwise.
-settlingSpans(u: Usage) -> Vector[Span]
-  if u.settling == 0 then return []
-  [Span("  "), Span(s"${u.settling} settling", Some(Style.fg(Yellow).with(Bold)))]
+    Some(r) -> [
+      Span("   "),
+      Span(s"reserved for ${r.owner} (${clock(r.leftMs)} left)", Some(Style.fg(Cyan).with(Bold)))
+    ]
 
 // Redraws row `y` of `g`, from column `x` for `w` cells, in `bg`'s colours, its text kept: what
-// marks an overdue settling job's row. The text takes `bg`'s foreground and boldness too, since a
+// marks an overdue job's row. The text takes `bg`'s foreground and boldness too, since a
 // cell's own colour may not read on the new background.
 tintRow(g: Grid, x: int, y: int, w: int, bg: Style)
   for col in maxInt(x, 0) ..< minInt(x + w, g.width)
@@ -1213,33 +1051,6 @@ tintRow(g: Grid, x: int, y: int, w: int, bg: Style)
     if cell.isContinuation() then continue
     val wide = col + 1 < g.width && g(col + 1, y).isContinuation()
     val _ = g.put(col, y, Cluster(cell.text, if wide then 2 else 1), bg)
-
-// Who holds the landing lane, as the header says it.
-laneText(o: Overview) -> (string, Style)
-  o.usage.landing match
-    Some(id) ->
-      val units = o.running.find(j -> j.id == id).map(
-        j -> if j.units == marshal.wholeUnits(1) then " (1 unit)" else s" (${marshal.formatUnits(j.units)} units)"
-      ).getOrElse("")
-      (s"job $id$units", Style.fg(Cyan).with(Bold))
-    None ->
-      if o.usage.takeSlot.exists(t -> t.landing) then ("take-slot", Style.fg(Magenta).with(Bold))
-      else ("free", Muted)
-
-// The unit budget as a bar `width` cells wide between brackets, drawn in bars: marshal's development
-// units in green, take-slot's after them in magenta, the rest blank, all in quarters, with `label`
-// inside against `]`. Each boundary is at the nearest cell, a half rounding up, and a share of more
-// than nothing takes a cell (tui's `gaugeBars`). A budget of 0 counts as 1.
-unitBar(g: Grid, x: int, y: int, width: int, ours: int, outside: int, budget: int, label: string = "")
-  g.gauge(
-    x,
-    y,
-    width + 2,
-    [Segment(real(ours), Style.fg(Green)), Segment(real(outside), Style.fg(Magenta))],
-    real(if budget > 0 then budget else 1),
-    bars = true,
-    label = label
-  )
 
 // The memory meter, `width` cells between brackets from column `x` of row `y`, drawn in bars: the
 // memory the running jobs reserve (`reserved`) in cyan, and what admission counts them holding beyond

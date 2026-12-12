@@ -1,0 +1,887 @@
+module dev.avinlang.marshal.daemon
+
+// The daemon: it listens on `<home>/sock`, keeps the queue, starts what the scheduler core says fits,
+// stops what it says to preempt or evict, ends jobs at their deadlines, learns from every ending, and
+// records each step in `<home>/events.v7.jsonl`.
+//
+// One thread, the daemon's own, owns every job and makes every decision; it reads one channel of
+// messages. Each client connection has a thread that turns a request line into a message and waits
+// on a channel of its own for the reply. Each running job has a thread that waits for its process by
+// pid, and each job being stopped a thread that signals it. A ticker sends `Tick` every `TickMs`: the
+// daemon then checks deadlines and quiet logs, and a thread measures the running jobs' trees and reads
+// the machine's memory (`Measured`). After every message the daemon runs one scheduler pass
+// (`sched.decide`), carries out what it answers, and saves its state.
+//
+// A client that goes away never touches its job: nothing the daemon does depends on a connection
+// staying open, so `marshal wait <id>` picks a job up again.
+//
+// The state file (`state.v7.json`) is written whole after every change. A restart replaces the
+// daemon's program in place (`process.exec`, `daemon --resume`), keeping its process and so its
+// running jobs, which stay its children; a daemon started afresh takes over the saved jobs too,
+// watching a running one by pid until it is gone (its exit status is then not known: `lost`).
+import avin.collections.mutable.{Map as MutableMap}
+import avin.fs
+import avin.io.ErrorKind
+import avin.io.IoError
+import avin.net.{UnixListener, UnixStream}
+import avin.process
+import avin.process.{Command, ExitStatus}
+import avin.signal
+import avin.threads
+import avin.threads.{Channel, spawn}
+import avin.time
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{Config, CpuSample, MemoryReading}
+import dev.avinlang.marshal.deadlines
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.platform.Native
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{JobView, NominationView, ReservationView, Reply, Request, Spec, StatusView}
+
+import dev.avinlang.marshal.protocol.{
+  Submit, Wait, Find, Ls, Overview, Kill, KillMany, Hold, Release, Pause, Resume, Reserve, Unreserve, Stop, Restart,
+  Hello
+}
+
+import dev.avinlang.marshal.protocol.{Submitted, Ended, Found, Listing, Status, Done, Killed, Failed, Hi}
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Evict}
+
+// What the daemon's thread reads.
+data Message
+  FromClient(request: Request, reply: Channel[Reply])
+  // job `id`'s process `pid` ended; an error for one that was not this process's child, watched
+  // until it was gone; `cpuMs` the processor time it and its reaped descendants used, -1 unknown
+  Exit(id: long, pid: long, status: Result[ExitStatus, IoError], cpuMs: long)
+  Tick
+  // what a measurement found at `atMs`: memory, processor samples and process groups by job id, the
+  // machine's memory, and the least free disk (-1 unknown)
+  Measured(
+      atMs: long,
+      sizes: Vector[(long, long)],
+      cpu: Vector[(long, Vector[CpuSample])],
+      groups: Vector[(long, Vector[long])],
+      reading: MemoryReading,
+      diskFree: long
+  )
+  // a connection has written a reply
+  Written
+  Terminate
+
+// How often the daemon looks at the time and measures, in milliseconds (the design's 2s).
+val TickMs: long = 2000
+
+// How many ended jobs the daemon keeps at hand, and saves.
+val KeptEnded: int = 200
+
+// How many ended jobs `ls` lists.
+val ListedEnded: int = 10
+
+// The longest reservation.
+val MaxReserveMs: long = 24 * 3600000
+
+// The process `$MARSHAL_TEST_WATCH_PID` names, if it does. A daemon the tests start stops itself, as
+// a TERM would, once that process is gone, so a test run that is killed leaves none behind.
+watchedOwner() -> Option[long] = process.env(
+  "MARSHAL_TEST_WATCH_PID"
+).flatMap(t -> t.toLongOption()).filter(n -> n >= 1)
+
+// The version this daemon reports: marshal's own, unless `$MARSHAL_TEST_VERSION` names another.
+reportedVersion() -> string = process.env("MARSHAL_TEST_VERSION").getOrElse(protocol.Version)
+
+private now() -> long = time.now().epochMillis
+
+private larger(a: long, b: long) -> long = if a > b then a else b
+
+class Daemon(val home: string, val config: Config, val events: Channel[Message])
+  val jobs: MutableMap[long, Job] = MutableMap[long, Job]()
+  val waiters: MutableMap[long, Buffer[Channel[Reply]]] = MutableMap[long, Buffer[Channel[Reply]]]()
+  var nextId: long = 1
+  var paused: bool = false
+  var reservation: Option[SavedReservation] = None
+  var evictAfter: long = 0
+  var nominations: Vector[NominationView] = []
+  var learned: learn.Learned = Map()
+  var reading: MemoryReading = marshal.Unread
+  var swaps: Vector[(long, long)] = []
+  var diskFree: long = -1
+  var measuring: bool = false
+  var dirty: bool = true
+  // set once the daemon is to end: after the reply it owes is written
+  var leaving: bool = false
+  var finished: bool = false
+  // the program a restart becomes, once its reply is written
+  var execAfter: Option[string] = None
+  // a `stop --wait` or `restart --wait` waiting for its moment, with the reply it owes
+  var stopWhenIdle: Option[Channel[Reply]] = None
+  var restartWhenClear: Option[(string, Channel[Reply])] = None
+
+  settings() -> learn.Settings = learn.Settings(config.defaultMem, config.budget)
+
+  // ---- the loop ----
+
+  serve()
+    loop
+      val m = events.receive() match
+        Some(x) -> x
+        None -> break
+      handle(m)
+      if finished then break
+      pass()
+      save()
+
+  handle(m: Message) = m match
+    FromClient(request, reply) -> answer(request, reply)
+    Exit(id, pid, status, cpuMs) -> exited(id, pid, status, cpuMs)
+    Tick -> tick()
+    Measured(at, sizes, cpu, groups, r, disk) -> measured(at, sizes, cpu, groups, r, disk)
+    Written ->
+      for program in execAfter.toList do become(program)
+      if leaving then leave()
+    Terminate ->
+      // a TERM, or the tests' watched process gone: nothing of marshal's is left running
+      for j in jobs.values.toVector
+        if alive(j.state)
+          marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
+          finish(j, learn.Killed, 0)
+      leave()
+
+  // ---- requests ----
+
+  answer(request: Request, reply: Channel[Reply]) -> unit = request match
+    Submit(spec) -> reply.send(submit(spec))
+    Wait(id) -> jobs.get(id) match
+      None -> reply.send(Failed(s"no job $id"))
+      Some(j) ->
+        if j.state == "ended" then reply.send(Ended(viewOf(j)))
+        else waiters.get(id) match
+          Some(b) -> b += reply
+          None ->
+            val b = Buffer[Channel[Reply]]()
+            b += reply
+            waiters(id) = b
+    Find(id) -> reply.send(jobs.get(id).map(j -> Found(viewOf(j))).getOrElse(Failed(s"no job $id")))
+    Ls -> reply.send(Listing(listed(), status()))
+    Overview -> reply.send(Status(status()))
+    Kill(id) -> jobs.get(id) match
+      None -> reply.send(Failed(s"no job $id"))
+      Some(j) ->
+        if j.state == "ended" then reply.send(Failed(s"job $id has already ended"))
+        else
+          kill(j)
+          reply.send(Killed([viewOf(j)]))
+    KillMany(owner, label, all, includeCritical) ->
+      if !all && owner.isEmpty && label.isEmpty then return reply.send(Failed("give --owner, --label or --all"))
+      val chosen = jobs.values.toVector.filter(
+        j -> j.state != "ended" && (includeCritical || j.level != "critical") && (
+          all || (owner.nonEmpty && j.owner == owner) || (label.nonEmpty && j.label.contains(label))
+        )
+      ).sortBy(j -> j.id)
+      for j in chosen do kill(j)
+      reply.send(Killed(chosen.map(viewOf)))
+    Hold(id) -> jobs.get(id) match
+      Some(j) if j.state == "queued" ->
+        j.state = "held"
+        record("held", j)
+        reply.send(Done(s"marshal: job $id is held"))
+      Some(j) if j.state == "held" -> reply.send(Done(s"marshal: job $id is held"))
+      Some(j) -> reply.send(Failed(s"job $id is ${j.state}: only a queued job is held"))
+      None -> reply.send(Failed(s"no job $id"))
+    Release(id) -> jobs.get(id) match
+      Some(j) if j.state == "held" ->
+        j.state = "queued"
+        j.eligibleSince = now()
+        record("released", j)
+        reply.send(Done(s"marshal: job $id is released"))
+      Some(j) -> reply.send(Failed(s"job $id is ${j.state}, not held"))
+      None -> reply.send(Failed(s"no job $id"))
+    Pause ->
+      paused = true
+      dirty = true
+      reply.send(Done("marshal: the queue is held: running jobs go on, nothing new starts"))
+    Resume ->
+      paused = false
+      dirty = true
+      reply.send(Done("marshal: the queue is released"))
+    Reserve(owner, forMs) ->
+      if owner.isEmpty then return reply.send(Failed("reserve needs --owner <name>"))
+      if forMs <= 0 || forMs > MaxReserveMs then return reply.send(Failed("reserve needs --for <t>, at most 24h"))
+      val t = now()
+      reservation = Some(SavedReservation(owner, t, t + forMs))
+      dirty = true
+      reply.send(
+        Done(
+          s"marshal: reserved for $owner for ${marshal.formatMillis(forMs)}: other owners' jobs start only as borrowers"
+        )
+      )
+    Unreserve ->
+      val was = reservation
+      reservation = None
+      dirty = true
+      reply.send(
+        Done(
+          was.map(r -> s"marshal: the reservation for ${r.owner} has ended").getOrElse("marshal: no reservation stood")
+        )
+      )
+    Stop(force, wait) ->
+      val running = jobs.values.filter(j -> alive(j.state)).toVector
+      if running.isEmpty || force
+        for j in running
+          marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
+          finish(j, learn.Killed, 0)
+        reply.send(Done("marshal: the daemon has stopped"))
+        leaving = true
+      elif wait
+        stopWhenIdle = Some(reply)
+        dirty = true
+      else
+        reply.send(
+          Failed(s"marshal: ${running.length} jobs are running; stop --wait waits for them, stop --force kills them")
+        )
+    Restart(program, force, wait) ->
+      val guarded = jobs.values.filter(j -> alive(j.state) && (j.level == "critical" || j.spec.exclusive)).toVector
+      if guarded.isEmpty || force
+        reply.send(Done("marshal: the daemon restarts, keeping its jobs"))
+        execAfter = Some(program)
+      elif wait
+        restartWhenClear = Some((program, reply))
+        dirty = true
+      else
+        reply.send(
+          Failed(
+            s"marshal: a critical or exclusive job is running (${guarded.map(j -> s"#${j.id}").mkString(", ")}); restart --wait waits for it, restart --force restarts anyway"
+          )
+        )
+    Hello -> reply.send(Hi(reportedVersion(), process.pid()))
+
+  // The jobs not ended, then the most recently ended.
+  listed() -> Vector[JobView]
+    val all = jobs.values.toVector
+    val open = all.filter(j -> j.state != "ended").sortBy(j -> j.id)
+    val ended = all.filter(j -> j.state == "ended").sortBy(j -> j.endedAt).takeRight(ListedEnded)
+    (open ++ ended).map(viewOf)
+
+  status() -> StatusView
+    val running = jobs.values.filter(j -> alive(j.state)).toVector
+    val queued = jobs.values.filter(j -> notStarted(j.state)).toVector
+    val t = now()
+    StatusView(
+      reportedVersion(),
+      process.pid(),
+      config.budget,
+      running.map(j -> larger(j.resv, j.measured)).sum,
+      running.map(j -> j.resv).sum,
+      running.map(j -> j.measured).sum,
+      nominations.map(n -> n.memory).sum,
+      pressureName(),
+      reading.available,
+      reading.swapUsed,
+      Native.containment(),
+      paused,
+      standing().map(r -> ReservationView(r.owner, r.until, r.until - t)),
+      nominations,
+      running.length,
+      queued.length,
+      diskFree
+    )
+
+  pressureName() -> string = schedReading().pressure match
+    sched.PressureNormal -> "normal"
+    sched.PressureWarn -> "warn"
+    sched.PressureCritical -> "critical"
+    sched.PressureUnknown -> "unknown"
+
+  // The reservation standing now: one past its end is gone.
+  standing() -> Option[SavedReservation] = reservation.filter(r -> r.until > now())
+
+  // ---- submission ----
+
+  submit(spec: Spec) -> Reply
+    if spec.argv.isEmpty then return Failed("give the command after --")
+    if !protocol.Levels.contains(spec.level) then return Failed(s"no level `${spec.level}`")
+    if !fs.isDir(spec.dir) then return Failed(s"${spec.dir} is not a directory")
+    for why in learn.kindRefusal(spec.kind).toList do return Failed(why)
+    if spec.owner.nonEmpty then for why in learn.ownerRefusal(spec.owner).toList do return Failed(why)
+    for why in marshal.externalRefusal(spec.external, spec.mem >= 0).toList do return Failed(why)
+    if spec.mem > config.budget
+      return Failed(
+        s"--mem ${marshal.roundSize(spec.mem)} is more than the memory budget, ${marshal.roundSize(config.budget)}"
+      )
+    for id in spec.after
+      if !jobs.contains(id) then return Failed(s"no job $id to wait for")
+    val label = if spec.label.nonEmpty then spec.label else marshal.derivedLabel(spec.argv)
+    val owner = marshal.ownerHere(spec.owner, spec.dir, label, marshal.projectsRoot(config.projects))
+    val key = if spec.external then "" else learn.learnKey(
+      owner,
+      spec.kind,
+      spec.argv,
+      if spec.place.nonEmpty then spec.place else spec.dir
+    ) match
+      Ok(k) -> k
+      Err(why) -> return Failed(why)
+    val resv = if spec.external
+      learn.Reservation(spec.mem, "external")
+    elif spec.mem >= 0
+      learn.Reservation(spec.mem, "given")
+    else learn.reservation(learned, key, settings())
+    val dl = deadlines.deadline(spec.deadlineMs, learn.durations(learned, key), config.defaultDeadlineMs)
+    val id = nextId
+    nextId += 1
+    val t = now()
+    val log = s"$home/jobs/$id.log"
+    val _ = fs.writeText(log, "") // a log that cannot be made fails the job as it starts
+    val j = Job(id, spec, log, t, spec.level, owner, label, key, resv.bytes, resv.from, dl.ms, dl.from)
+    j.state = if spec.after.isEmpty then "queued" else "waiting"
+    j.eligibleSince = t
+    jobs(id) = j
+    record("submitted", j)
+    Submitted(viewOf(j))
+
+  // ---- starting, stopping, ending ----
+
+  start(j: Job, borrower: bool)
+    val t = now()
+    val n = niceOf(j.level, j.spec.exclusive)
+    val argv = j.spec.argv
+    val program = if n == 0 then Command(argv(0), argv.drop(1)*) else Command(
+      "nice",
+      (["-n", n.toString()] ++ argv)*
+    )
+    // (a note a log cannot take is lost; the job itself is not affected)
+    if j.starts == 0
+      val _ = fs.writeText(j.log, marshal.logHeader(j.id, j.owner, j.spec.dir))
+    else
+      val _ = fs.appendText(j.log, s"marshal: job ${j.id} starts again, after it was ${lastStop(j)}\n")
+    var command = program.inDir(j.spec.dir)
+    if j.spec.env.nonEmpty then command = command.withEnvironment(j.spec.env)
+    command = command.withEnv("MARSHAL_JOB", j.id.toString()).withEnv("MARSHAL_HOME", home).appendTo(
+      j.log
+    ).errorsToOutput().inNewGroup
+    j.state = "running"
+    j.borrower = borrower
+    j.startedAt = t
+    j.starts += 1
+    j.measured = 0
+    j.peak = 0
+    j.cores = -1
+    j.known = []
+    j.stopWhy = ""
+    j.why = ""
+    j.meter = marshal.startMeter(t)
+    j.quiet = marshal.quietStart(fs.size(j.log).getOrElse(0), t)
+    nominations = nominations.filter(x -> x.id != j.id)
+    command.start() match
+      Ok(child) ->
+        j.pid = child.pid()
+        j.pgid = child.group().getOrElse(j.pid)
+        // waited for by pid from here on, so the daemon can hand it to its next image
+        val _ = child.detach()
+        record("started", j)
+        awaitExit(j.id, j.pid)
+      Err(e) ->
+        val _ = fs.appendText(j.log, s"marshal: could not start `${argv(0)}` in ${j.spec.dir}: ${e.message}\n")
+        record("started", j)
+        finish(j, learn.Exited, 127)
+
+  // Why a job that runs again stopped last.
+  lastStop(j: Job) -> string = if j.evictions > 0 && j.preemptions == 0 then "evicted" else "preempted"
+
+  // A thread that waits for job `id`'s process `pid`. A process that is not this one's child (taken
+  // over after a crash) is watched until it is gone.
+  awaitExit(id: long, pid: long)
+    val events = self.events
+    spawn(() ->
+      process.waitPidCpu(pid) match
+        Ok((status, cpu)) -> events.send(Exit(id, pid, Ok(status), cpu.total.toMillis))
+        Err(e) ->
+          while process.signal(pid, 0).isOk do threads.sleep(millis(1000))
+          events.send(Exit(id, pid, Err(e), -1)))
+
+  // Ends running job `j` for `why` (`preempted`, `evicted`, `killed`): SIGTERM to its whole tree, and
+  // SIGKILL to what is left after `graceMs`. Its process's end is what moves it on (`exited`).
+  stopJob(j: Job, why: string, graceMs: long)
+    if j.state != "running" then return
+    j.state = "stopping"
+    j.stopWhy = why
+    record("stopping", j, [("why", Json.str(why))])
+    val home = self.home
+    val id = j.id
+    val pgid = j.pgid
+    val known = j.known
+    spawn(() ->
+      marshal.signalGroups(home, id, pgid, known, signal.Terminate)
+      threads.sleep(millis(graceMs))
+      marshal.signalGroups(home, id, pgid, known, signal.Kill)
+      ())
+
+  // Ends running job `j` at its deadline or quiet timeout (`why`): a stack sample, SIGTERM, and
+  // SIGKILL after `kill_grace` (`deadlines.stopNow`).
+  stopForTime(j: Job, why: string)
+    if j.state != "running" then return
+    j.state = "stopping"
+    j.stopWhy = why
+    record("stopping", j, [("why", Json.str(why))])
+    val target = deadlines.Target(home, j.id, j.pgid, j.known)
+    val w = deadlines.Watched(j.startedAt, j.deadlineMs, j.spec.quietMs, j.quiet.since, deadlines.Sampling(why))
+    val file = s"$home/jobs/${j.id}.sample.txt"
+    val grace = config.killGraceMs
+    val t = now()
+    spawn(() ->
+      val _ = deadlines.carryOut(target, [deadlines.Sample], file, t)
+      val _ = deadlines.stopNow(target, w, file, grace)
+      ())
+
+  // Kills job `j`: a queued, held or waiting one is cancelled at once, a running one stopped.
+  kill(j: Job)
+    if notStarted(j.state) then return finish(j, learn.Killed, 0)
+    if j.state == "running" then stopJob(j, learn.Killed, config.preemptGraceMs)
+    elif j.state == "stopping" && j.stopWhy != learn.Killed
+      // already on its way out; a kill makes that its outcome unless it is requeued
+      j.stopWhy = if j.stopWhy == learn.Preempted || j.stopWhy == learn.Evicted then learn.Killed else j.stopWhy
+
+  exited(id: long, pid: long, status: Result[ExitStatus, IoError], cpuMs: long)
+    val j = jobs.get(id) match
+      Some(x) if x.pid == pid && alive(x.state) -> x
+      _ -> return
+    val ranMs = now() - j.startedAt
+    if cpuMs >= 0 then j.meter = j.meter
+    val (how, code) = status match
+      Err(_) -> ("lost", long(0))
+      Ok(ExitStatus.Exited(c)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Exited, long(c))
+      Ok(ExitStatus.Signalled(s)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Signalled, long(s))
+      Ok(ExitStatus.TimedOut) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Signalled, long(0))
+    teach(j, how, code, ranMs)
+    if how == learn.Preempted
+      j.preemptions += 1
+      requeue(j, "preempted")
+    elif how == learn.Evicted && j.evictions == 0
+      j.evictions += 1
+      // in its place, with a reservation that covers what it was measured using
+      val raised = j.peak * 5 / 4
+      if raised > j.resv
+        j.resv = if raised > config.budget then config.budget else raised
+        j.resvFrom = "evicted"
+      requeue(j, "evicted")
+    else
+      if how == learn.Evicted then j.evictions += 1
+      finish(j, how, code)
+
+  // What job `j`'s run teaches its key: nothing for an external job, or one lost or cancelled.
+  teach(j: Job, how: string, code: long, ranMs: long)
+    if j.learnKey.isEmpty || how == "lost" then return
+    val end = learn.Ending(how, code, ranMs, j.peak, j.meter.peak, j.deadlineMs)
+    learned = learn.recorded(learned, j.learnKey, end, settings())
+    learn.saveLearned(home + "/" + learn.LearnedFileName, learned) match
+      Ok(_) -> ()
+      Err(e) -> eprintln(s"marshal: cannot save what it learned: ${e.message}")
+
+  // Puts job `j`, which marshal stopped itself, back in the queue in its place (same seq), never to
+  // borrow again.
+  requeue(j: Job, why: string)
+    record(why, j, [("learn_key", Json.str(j.learnKey))])
+    j.state = "queued"
+    j.noBorrow = true
+    j.borrower = false
+    j.eligibleSince = now()
+    j.pid = 0
+    j.pgid = 0
+    j.stopWhy = ""
+    record("requeued", j)
+
+  // Ends job `j` with outcome `how` and `code`, answering whoever waits for it.
+  finish(j: Job, how: string, code: long)
+    val outcome = if notStarted(j.state) && how == learn.Killed then "killed" else how
+    j.state = "ended"
+    j.outcome = outcome
+    j.code = code
+    j.endedAt = now()
+    j.why = ""
+    nominations = nominations.filter(n -> n.id != j.id)
+    val name = if outcome == learn.Exited || outcome == learn.Signalled then "finished" else outcome
+    record(
+      name,
+      j,
+      [
+        ("learn_key", Json.str(j.learnKey)),
+        ("run_ms", Json.num(if j.startedAt > 0 then j.endedAt - j.startedAt else 0))
+      ]
+    )
+    val view = viewOf(j)
+    for b in waiters.remove(j.id).toList
+      for w in b do w.send(Ended(view))
+    prune()
+
+  // Keeps at most `KeptEnded` ended jobs.
+  prune()
+    val ended = jobs.values.filter(j -> j.state == "ended").toVector
+    if ended.length <= KeptEnded then return
+    for j in ended.sortBy(j -> j.endedAt).take(ended.length - KeptEnded) do jobs.remove(j.id)
+
+  // ---- time and measurement ----
+
+  tick()
+    val t = now()
+    for j in jobs.values.toVector
+      if j.state != "running" then continue
+      j.quiet = marshal.quietSeen(j.quiet, fs.size(j.log).getOrElse(0), t)
+      val w = deadlines.Watched(j.startedAt, j.deadlineMs, j.spec.quietMs, j.quiet.since)
+      val s = deadlines.step(w, t, config.killGraceMs)
+      for why in deadlines.reason(s.phase).toList do stopForTime(j, why)
+    if reservation.isDefined && standing().isEmpty
+      reservation = None
+      dirty = true
+    if !measuring then measure()
+
+  // A thread that measures every running job's tree and the machine, and reports back.
+  measure()
+    measuring = true
+    val snapshot = jobs.values.filter(j -> alive(j.state) && j.pgid > 0).map(j -> (j.id, j.pgid, j.known)).toVector
+    val dirs = ([home] ++ jobs.values.filter(j -> j.state != "ended").map(j -> j.spec.dir).toVector).distinct
+    val events = self.events
+    val home = self.home
+    spawn(() ->
+      val table = marshal.processTimes()
+      val at = time.now().epochMillis
+      val sizes = Buffer[(long, long)]()
+      val cpu = Buffer[(long, Vector[CpuSample])]()
+      val groups = Buffer[(long, Vector[long])]()
+      for (id, pgid, known) in snapshot
+        val tree = marshal.treeOf(home, id, pgid, table, known)
+        val pids = if tree.pids.isEmpty then tree.groups.flatMap(g -> marshal.groupMembers(g)) else tree.pids.toVector
+        sizes += (id, marshal.residentOf(pids, pid -> Native.footprint(pid)))
+        cpu += (id, marshal.jobCpu(tree, table, marshal.measuredByRusage()))
+        groups += (id, tree.groups)
+      val r = marshal.readMemory()
+      val disk = marshal.diskFree(dirs).getOrElse(-1)
+      events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk)))
+
+  measured(
+      at: long,
+      sizes: Vector[(long, long)],
+      cpu: Vector[(long, Vector[CpuSample])],
+      groups: Vector[(long, Vector[long])],
+      r: MemoryReading,
+      disk: long
+  )
+    measuring = false
+    val ncpu = Native.machine().cpus
+    for (id, bytes) in sizes
+      for j in jobs.get(id).filter(j -> alive(j.state)).toList
+        j.measured = bytes
+        if bytes > j.peak then j.peak = bytes
+    for (id, samples) in cpu
+      for j in jobs.get(id).filter(j -> alive(j.state)).toList
+        j.meter = j.meter.sampled(samples, at, ncpu)
+        j.cores = j.meter.peak
+    for (id, gs) in groups
+      for j in jobs.get(id).filter(j -> alive(j.state)).toList do j.known = (j.known ++ gs).distinct
+    reading = r
+    if r.swapUsed >= 0 then swaps = (swaps ++ [(at, r.swapUsed)]).filter(s -> s.0 >= at - marshal.SwapWindowMs)
+    diskFree = disk
+
+  // What the scheduler core is told of the machine. A reading that failed is `unknown`, which never
+  // holds the queue, and memory that could not be read never refuses a start.
+  schedReading() -> sched.Reading
+    val p = marshal.pressureAfter(reading, swaps, now())
+    val level = if p.cause == "critical"
+      sched.PressureCritical
+    elif p.cause.nonEmpty
+      sched.PressureWarn
+    elif reading.level < 0
+      sched.PressureUnknown
+    else sched.PressureNormal
+    val available = if reading.available < 0 then long.MaxValue / 4 else reading.available
+    sched.Reading(level, available, !marshal.diskLow(diskFree, config.diskMin))
+
+  // ---- the pass ----
+
+  // Moves waiting jobs whose `after` jobs have all ended: queued when they ended as required,
+  // cancelled otherwise; repeated, since a cancellation may settle another.
+  settleWaiting()
+    var changed = true
+    while changed
+      changed = false
+      for j in jobs.values.toVector
+        if j.state != "waiting" then continue
+        val says = afterSays(
+          j.spec.after,
+          j.spec.afterAny,
+          id -> jobs.get(id).map(d -> if d.state == "ended" then Some(succeeded(d)) else None).getOrElse(Some(true))
+        )
+        says match
+          Some(true) ->
+            j.state = "queued"
+            j.eligibleSince = now()
+            record("ready", j)
+            changed = true
+          Some(false) ->
+            finish(j, "cancelled", 0)
+            changed = true
+          None -> ()
+
+  holdsAll() -> bool = paused || stopWhenIdle.isDefined || restartWhenClear.isDefined
+
+  pass()
+    settleWaiting()
+    val t = now()
+    val cfg = sched.Config(config.budget, config.memFloor, config.killFloor)
+    val r = schedReading()
+    val res = standing()
+    val queued = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, holdsAll())).toVector
+    val running = jobs.values.filter(j -> alive(j.state)).map(j -> schedRunning(j)).toVector
+    val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
+    val actions = sched.decide(
+      queued,
+      running,
+      noms,
+      r,
+      cfg,
+      t,
+      evictAfter,
+      res.map(v -> sched.Reservation(v.owner, v.since))
+    )
+    val victims = MutableMap[long, Vector[long]]()
+    for a in actions
+      a match
+        Start(id, borrower) -> start(jobs(id), borrower)
+        Preempt(id, forJob) ->
+          victims(forJob) = victims.getOrElse(forJob, []) ++ [id]
+          stopJob(jobs(id), learn.Preempted, config.preemptGraceMs)
+        Nominate(id, memory) ->
+          nominations = nominations.filter(n -> n.id != id) ++ [NominationView(id, memory, victims.getOrElse(id, []))]
+          dirty = true
+        Evict(id) ->
+          evictAfter = t + config.evictIntervalMs
+          stopJob(jobs(id), learn.Evicted, config.preemptGraceMs)
+    explain(cfg, r, res)
+    checkMoments()
+
+  // Sets every queued job's WHY after a pass.
+  explain(cfg: sched.Config, r: sched.Reading, res: Option[SavedReservation])
+    val running = jobs.values.filter(j -> alive(j.state)).map(j -> schedRunning(j)).toVector
+    val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
+    val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector
+    var blocker: Option[long] = None
+    for sj in sched.passOrder(waiting, res.map(v -> sched.Reservation(v.owner, v.since)))
+      val j = jobs(sj.id)
+      val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
+      val why = whyOf(
+        sj,
+        j.state,
+        if j.state == "waiting" then firstAfter else None,
+        holdsAll(),
+        r,
+        running,
+        noms,
+        nominations.find(n -> n.id == sj.id),
+        cfg,
+        blocker,
+        res.map(v -> v.owner)
+      )
+      if why != j.why
+        j.why = why
+        dirty = true
+      if sched.eligible(sj) && blocker.isEmpty then blocker = Some(sj.id)
+
+  // A `stop --wait` once nothing runs, and a `restart --wait` once no critical or exclusive job runs.
+  checkMoments()
+    for reply in stopWhenIdle.toList
+      if !jobs.values.exists(j -> alive(j.state))
+        stopWhenIdle = None
+        reply.send(Done("marshal: the daemon has stopped"))
+        leaving = true
+    for (program, reply) in restartWhenClear.toList
+      if !jobs.values.exists(j -> alive(j.state) && (j.level == "critical" || j.spec.exclusive))
+        restartWhenClear = None
+        reply.send(Done("marshal: the daemon restarts, keeping its jobs"))
+        execAfter = Some(program)
+
+  // ---- records ----
+
+  // Adds event `name` of job `j` to the event log: the job as a listing shows it, after `ts` and
+  // `event`, and `extra` after it.
+  record(name: string, j: Job, extra: Vector[(string, Json)] = [])
+    dirty = true
+    val tree = json.toTree(viewOf(j))
+    val members = [("ts", Json.num(now())), ("event", Json.str(name))] ++ tree.asMembers.getOrElse([]) ++ extra
+    // a line the log cannot take is lost; the job is not affected
+    val _ = fs.appendText(home + "/" + EventsFileName, Json.Obj(members).render + "\n")
+
+  // Writes the state file when anything changed since it was last written.
+  save()
+    if !dirty then return
+    dirty = false
+    val state = SavedState(
+      reportedVersion(),
+      process.pid(),
+      nextId,
+      paused,
+      reservation,
+      evictAfter,
+      nominations,
+      jobs.values.toVector.sortBy(j -> j.id)
+    )
+    marshal.writeAtomic(home + "/" + StateFileName, json.encode(state) + "\n") match
+      Ok(_) -> ()
+      Err(e) -> eprintln(s"marshal: cannot save its state: ${e.message}")
+
+  // Takes over the state an earlier daemon saved. `resumed` says this process wrote it (a restart in
+  // place), so its running jobs are this process's children.
+  restore(resumed: bool)
+    val file = home + "/" + StateFileName
+    if !fs.exists(file) then return
+    val saved = fs.readText(file).mapErr(e -> e.message).flatMap(
+      t -> json.decode[SavedState](t).mapErr(e -> e.toString())
+    )
+    val s = saved match
+      Ok(x) -> x
+      Err(why) ->
+        eprintln(s"marshal: cannot take over $file: $why; it is set aside as $file.bad")
+        val _ = fs.rename(file, file + ".bad")
+        return
+    nextId = s.nextId
+    paused = s.paused
+    reservation = s.reservation
+    evictAfter = s.evictAfter
+    nominations = s.nominations
+    val t = now()
+    val mine = resumed && s.pid == process.pid()
+    for j in s.jobs
+      jobs(j.id) = j
+      if !alive(j.state) then continue
+      j.meter = marshal.resumedMeter(t, j.cores, 0)
+      j.quiet = marshal.quietStart(fs.size(j.log).getOrElse(0), t)
+      if !mine && !(j.pid > 0 && process.signal(j.pid, 0).isOk)
+        finish(j, "lost", 0)
+        continue
+      awaitExit(j.id, j.pid)
+      // a stop under way when the daemon went is carried through again
+      if j.state == "stopping"
+        val why = j.stopWhy
+        j.state = "running"
+        if why == learn.TimedOut || why == learn.QuietOut then stopForTime(j, why) else stopJob(
+          j,
+          why,
+          config.preemptGraceMs
+        )
+    dirty = true
+
+  // Ends the daemon, its state saved.
+  leave()
+    save()
+    val _ = fs.remove(home + "/sock")
+    finished = true
+
+  // Becomes `program` in place, keeping this process and its running jobs.
+  become(program: string)
+    execAfter = None
+    dirty = true
+    save()
+    val _ = fs.remove(home + "/sock") // the new image binds it again
+    val e = process.exec(program, ["daemon", "--resume"]).err.get
+    eprintln(s"marshal: cannot restart as $program: ${e.message}; this daemon goes on")
+
+// Serves one client: each request line is handed to the daemon's thread and its reply written back.
+// A client that goes away only ends this thread.
+connection(conn: UnixStream, events: Channel[Message])
+  loop
+    val line = conn.readLine() match
+      Ok(Some(l)) -> l
+      _ -> break
+    val request = protocol.requestOf(line)
+    val reply = request match
+      Ok(r) ->
+        val back = Channel[Reply]()
+        events.send(FromClient(r, back))
+        back.receive().getOrElse(Failed("the daemon has stopped"))
+      Err(e) -> Failed(s"not a request: $e")
+    val wrote = conn.writeText(protocol.replyLine(reply) + "\n")
+    if request.isOk then events.send(Written)
+    if wrote.isErr then break
+  val _ = conn.close()
+
+// Runs the daemon for marshal's home directory `home` until it is stopped; answers the exit status.
+// `resumed` says this process ran an earlier image of the daemon, which saved its state and became
+// this one.
+run(home: string, resumed: bool = false) -> int
+  fs.createDirAll(home + "/jobs") match
+    Err(e) ->
+      eprintln(s"marshal: cannot make $home/jobs: ${e.message}")
+      return 1
+    Ok(_) -> ()
+  // a restarted daemon already leads its session
+  if !resumed
+    process.newSession() match
+      Ok(_) -> ()
+      Err(e) -> eprintln(s"marshal: cannot lead a session of its own: ${e.message}")
+  if resumed then val _ = fs.remove(home + "/sock") // bindReplacing below takes it over either way
+  val listener = UnixListener.bindReplacing(home + "/sock") match
+    Ok(l) -> l
+    Err(IoError(ErrorKind.AlreadyExists, _, _)) ->
+      eprintln("marshal: another daemon is listening; this one exits")
+      return 0
+    Err(e) ->
+      eprintln(s"marshal: cannot listen at $home/sock: ${e.message}")
+      val _ = fs.removeDirAll(home + "/starting")
+      return 1
+  val _ = fs.removeDirAll(home + "/starting") // a lock that stays names this pid or a dead one, and is taken over
+  val configText = if fs.exists(home + "/config.json") then fs.readText(home + "/config.json").getOrElse("") else ""
+  val config = marshal.readConfig(configText, process.totalMemory().getOrElse(0)) match
+    Ok(c) -> c
+    Err(e) ->
+      eprintln(s"marshal: $e")
+      val _ = listener.close()
+      val _ = fs.remove(home + "/sock")
+      return 1
+  // before any job starts, so that every job inherits it
+  val nofile = marshal.raiseNofile(config.nofile).getOrElse(0)
+  fs.writeText(home + "/daemon.pid", process.pid().toString()) match
+    Ok(_) -> ()
+    Err(e) -> eprintln(s"marshal: cannot write $home/daemon.pid: ${e.message}")
+  val events = Channel[Message]()
+  val d = Daemon(home, config, events)
+  val (learned, why) = learn.openLearned(home + "/" + learn.LearnedFileName)
+  if why.nonEmpty then eprintln(s"marshal: ${learn.LearnedFileName} $why; it is set aside and learning starts again")
+  d.learned = learned
+  d.reading = marshal.readMemory()
+  d.diskFree = marshal.diskFree([home]).getOrElse(-1)
+  d.restore(resumed)
+  spawn(() ->
+    loop
+      listener.accept() match
+        Ok(conn) -> spawn(() -> connection(conn, events))
+        Err(e) ->
+          eprintln(s"marshal: accept failed: ${e.message}")
+          break
+    ())
+  signal.watch(signal.Terminate) match
+    Ok(term) -> spawn(() ->
+      term.wait()
+      events.send(Terminate))
+    Err(e) -> eprintln(s"marshal: cannot watch TERM: ${e.message}")
+  spawn(() ->
+    loop
+      threads.sleep(millis(TickMs))
+      events.send(Tick)
+    ())
+  for owner in watchedOwner().toList
+    spawn(() ->
+      loop
+        threads.sleep(millis(200))
+        if process.signal(owner, 0).isErr
+          events.send(Terminate)
+          break
+      ())
+  val running = d.jobs.values.filter(j -> alive(j.state)).toVector.length
+  val queued = d.jobs.values.filter(j -> notStarted(j.state)).toVector.length
+  val files = if nofile > 0 then s", open files $nofile" else ""
+  eprintln(
+    s"marshal: daemon ${process.pid()} ${if resumed then "restarted" else "listening"} at $home/sock; memory ${marshal.formatSize(config.budget)}$files; $running running and $queued queued jobs taken over"
+  )
+  d.pass()
+  d.save()
+  d.serve()
+  0

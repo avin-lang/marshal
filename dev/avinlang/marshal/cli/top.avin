@@ -10,10 +10,10 @@ import avin.net.UnixStream
 import avin.process
 import avin.time
 import avin.time.millis
-import dev.avinlang.marshal
-import dev.avinlang.marshal.Request
-import dev.avinlang.marshal.{Viewed, Failed, Done, Hi}
-import dev.avinlang.marshal.top.{App, Ask, KillJob, Quit, StartDaemon, Stay, logHistory}
+import dev.avinlang.marshal.daemon.EventsFileName
+import dev.avinlang.marshal.protocol.Request
+import dev.avinlang.marshal.protocol.{Listing, Failed, Done, Killed, Hi}
+import dev.avinlang.marshal.top.{App, Ask, KillJob, Quit, StartDaemon, Stay, logHistory, overviewOf}
 import dev.avinlang.tui
 import dev.avinlang.tui.Terminal
 
@@ -35,7 +35,7 @@ top(args: Vector[string]) -> int
 watch(term: Terminal) -> Result[unit, IoError]
   val sock = home() + "/sock"
   val app = App(sock)
-  app.history = Some(logHistory(home() + "/events.jsonl"))
+  app.history = Some(logHistory(home() + "/" + EventsFileName))
   for n in process.env("MARSHAL_TEST_TOP_IDLE_MS").flatMap(t -> t.toLongOption()).filter(n -> n >= 1).toList
     app.hideAfter = n
   var conn: Option[UnixStream] = None
@@ -57,7 +57,7 @@ watch(term: Terminal) -> Result[unit, IoError]
         Quit -> return Ok(())
         KillJob(id) ->
           app.message = conn.map(c -> ask(c, Request.Kill(id))) match
-            Some(Ok(Done)) -> s"job $id is being stopped"
+            Some(Ok(Killed(_))) -> s"job $id is being stopped"
             Some(Ok(Failed(why))) -> why
             Some(Ok(other)) -> s"unexpected reply $other"
             Some(Err(why)) -> why
@@ -65,9 +65,8 @@ watch(term: Terminal) -> Result[unit, IoError]
           due = time.monotonic()
         Ask(request, said) ->
           app.message = conn.map(c -> ask(c, request)) match
-            Some(Ok(Done)) -> said
-            // a daemon older than moves says so in words of its own
-            Some(Ok(Failed(why))) -> marshal.moveRefusal(why)
+            Some(Ok(Done(_))) -> said
+            Some(Ok(Failed(why))) -> why
             Some(Ok(other)) -> s"unexpected reply $other"
             Some(Err(why)) -> why
             None -> "no daemon"
@@ -93,15 +92,12 @@ look(app: App, conn: Option[UnixStream], sock: string) -> Option[UnixStream]
       Err(e) ->
         app.lost(s"no daemon at $sock (${e.message})", true)
         return None
-  ask(c, Request.Snapshot) match
-    Ok(Viewed(o)) ->
-      app.update(o)
+  ask(c, Request.Ls) match
+    Ok(Listing(jobs, st)) ->
+      app.update(overviewOf(jobs, st))
       Some(c)
     Ok(Failed(why)) ->
-      app.lost(
-        s"the daemon cannot give a snapshot ($why): it is older than this marshal; `marshal stop --wait` and run top again",
-        false
-      )
+      app.lost(s"the daemon cannot give a snapshot: $why", false)
       Some(c)
     Ok(other) ->
       app.lost(s"the daemon's reply is not a snapshot: $other", false)

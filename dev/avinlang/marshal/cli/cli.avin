@@ -1,0 +1,752 @@
+module dev.avinlang.marshal.cli
+
+// The command line: each command turns its arguments into one request of the daemon (starting one
+// when none listens), and prints the reply. Marshal's own failures (a bad command line, an unknown
+// option, no daemon) exit 2; `run` and `wait` exit with the job's status.
+import avin.fs
+import avin.io.ErrorKind
+import avin.io.IoError
+import avin.net.UnixStream
+import avin.process
+import avin.process.Command
+import avin.target
+import avin.threads
+import avin.time
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.platform.Native
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{JobView, Reply, Request, Spec, StatusView}
+import dev.avinlang.marshal.protocol.{Submitted, Ended, Found, Listing, Status, Done, Killed, Failed, Hi}
+
+// Every command, with a one-line description, as `marshal --help` lists them.
+val Commands: Vector[(string, string)] = [
+  ("submit [options] -- <command...>", "queue a job; prints its id"),
+  ("run [options] -- <command...>", "submit and wait: prints the result; exits with the job's status"),
+  ("wait <id>", "waits for the job, prints its result line, exits with its status (at once for one that has ended)"),
+  (
+    "ls [--json] [--running] [--queued] [--ended] [--owner <o>] [--level <l>] [--kind <k>]",
+    "jobs queued, running and recently ended; a queued job's WHY says why it waits"
+  ),
+  ("status [<id>] [--json]", "the memory budget in use, the machine's pressure and the queue; <id>: that job's state"),
+  (
+    "kill <id> | --owner <o> | --label <text> | --all [--include-critical]",
+    "ends the job's whole process tree (a queued job is cancelled), or every job selected; critical jobs only with --include-critical"
+  ),
+  ("hold <id>", "keeps a queued job from starting; it keeps its place"),
+  ("release <id>", "lets a held job start again, in its place"),
+  ("pause", "holds the whole queue: running jobs go on, nothing new starts"),
+  ("resume", "releases the queue"),
+  (
+    "reserve --owner <o> --for <t>",
+    "for a release: while it stands, other owners' jobs start only as borrowers, which the owner's jobs preempt; at most 24h"
+  ),
+  ("unreserve", "ends the reservation"),
+  ("tail <id> [-f] [-n <lines>]", "the job's log; -f follows it until the job ends"),
+  ("top", "a live view of the memory, the jobs and their logs; h lists its keys"),
+  ("stop [--wait | --force]", "stops the daemon; refused while jobs run unless it may wait for them or kill them"),
+  (
+    "restart [--wait | --force]",
+    "the daemon becomes the marshal installed now, keeping its jobs; refused while a critical or exclusive job runs unless it may wait or restart anyway"
+  ),
+  ("version", "marshal's version, platform and containment, and the running daemon's"),
+  ("daemon", "runs the daemon in the foreground")
+]
+
+// The options of `submit` and `run`.
+val Options: string = """
+Options of submit and run:
+  --critical        the top level: merge trains, patch releases
+  --urgent          ahead of every normal and low job
+  --low             behind every other job; first to be preempted or evicted; nice 19
+                    (the default level is normal; jobs of one level go first come, first served)
+  --owner <name>    the project or release the work is for, one word (default: the project its
+                    --dir is in under ~/dev); reserve and kill --owner act on it
+  --kind <k>        the type of work, the same kind for the same work every time; with the owner
+                    it is what marshal learns the job's memory and deadline from (one / level:
+                    gate/full). Without it, the job learns under its exact command and place
+  --label <text>    a note for people about this run: one line of at most 80 characters
+  --mem <size>      the memory it reserves, exactly, such as 20G (default: learned; 8G until then)
+  --exclusive       reserve the whole budget: start once nothing runs, and nothing beside it
+  --external        its work runs outside its own processes (docker run, a VM): it reserves exactly
+                    --mem, which it must give, and is never learned from
+  --deadline <t>    stop it after t: minutes, or 90s, 30m, 2h (default: learned from its runs, 2h
+                    until then)
+  --quiet-timeout <t>
+                    stop it once its log has had no new output for t
+  --dir <d>         the directory to run it in, relative to this one (default: this one)
+  --after <ids>     wait until jobs <ids> (such as 3,4) have succeeded; the same as --after-ok
+  --after-ok <ids>  wait until they have ended, and cancel it unless each of them succeeded
+  --after-any <ids> wait until they have ended, then run it however they ended
+  --                the command begins after this; nothing after it is an option\
+"""
+
+val Footer: string = "Marshal's files are in $MARSHAL_HOME, or ~/.marshal. `marshal <command> --help` describes one command."
+
+// A command's line in the usage: the command, padded, and its description.
+commandLine(c: (string, string)) -> string = s"  marshal ${c.0}\n      ${c.1}"
+
+val usage: string = "usage: marshal <command> [options]\n\n" + Commands.map(
+  commandLine
+).mkString("\n") + "\n" + Options + "\n\n" + Footer
+
+// The help of command `name`, None for no such command.
+commandHelp(name: string) -> Option[string]
+  val line = Commands.find(c -> c.0.split(" ")(0) == name)?
+  val extra = if name == "submit" || name == "run" then "\n" + Options else ""
+  Some("usage: marshal " + line.0 + "\n\n" + line.1 + extra)
+
+private isHelp(word: string) -> bool = word == "--help" || word == "-h"
+
+// Whether `args` given to `command` ask for its help: `--help` or `-h` before any `--`.
+asksHelp(command: string, args: Vector[string]) -> bool = args.takeWhile(a -> a != "--").exists(isHelp)
+
+// Marshal's own failures (a bad command line, no daemon) exit with this; a job's status is its own.
+val Trouble: int = 2
+
+home() -> string = process.env("MARSHAL_HOME").getOrElse(process.homeDir().getOrElse("/") + "/.marshal")
+
+main(args: Vector[string]) -> int
+  if args.isEmpty then return complain(usage)
+  val rest = args.drop(1)
+  if asksHelp(args(0), rest)
+    commandHelp(args(0)) match
+      Some(text) ->
+        println(text)
+        return 0
+      None -> ()
+  args(0) match
+    "submit" -> submit(rest, false)
+    "run" -> submit(rest, true)
+    "wait" -> withId(rest, id -> waitFor(id))
+    "ls" -> list(rest)
+    "status" -> status(rest)
+    "kill" -> kill(rest)
+    "hold" -> withId(rest, id -> simple(Request.Hold(id)))
+    "release" -> withId(rest, id -> simple(Request.Release(id)))
+    "pause" -> noArgs("pause", rest, () -> simple(Request.Pause))
+    "resume" -> noArgs("resume", rest, () -> simple(Request.Resume))
+    "reserve" -> reserve(rest)
+    "unreserve" -> noArgs("unreserve", rest, () -> simple(Request.Unreserve))
+    "tail" -> tail(rest)
+    "top" -> top(rest)
+    "stop" -> stop(rest)
+    "restart" -> restart(rest)
+    "version" -> noArgs("version", rest, () -> version())
+    "daemon" -> rest match
+      [] -> daemon.run(home())
+      ["--resume"] -> daemon.run(home(), true)
+      [word, _*] -> complain(unknownOption(word))
+    "--help" | "-h" | "help" ->
+      println(usage)
+      0
+    other -> complain(s"marshal: no command `$other`; see marshal --help")
+
+// What an unknown option is told.
+unknownOption(word: string) -> string =
+  if word.startsWith(
+    "-"
+  ) then s"marshal: unknown option `$word`; see marshal --help" else s"marshal: unexpected `$word`; see marshal --help"
+
+complain(message: string) -> int
+  eprintln(message)
+  Trouble
+
+noArgs(name: string, args: Vector[string], body: () -> int) -> int =
+  if args.isEmpty then body() else complain(unknownOption(args(0)))
+
+withId(args: Vector[string], body: (long) -> int) -> int = args match
+  [word] if !word.startsWith("-") -> word.toLongOption() match
+    Some(id) -> body(id)
+    None -> complain(s"marshal: `$word` is not a job id")
+  [word, _*] if word.startsWith("-") -> complain(unknownOption(word))
+  _ -> complain("marshal: give one job id")
+
+// ---- submission ----
+
+// The job `args` describe, run from directory `dir` with the environment `env`, or why they
+// describe none. The learning place is left to `submit`, which runs in the job's directory.
+parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> Result[Spec, string]
+  var level = ""
+  var owner = ""
+  var kind = ""
+  var label = ""
+  var mem: long = -1
+  var exclusive = false
+  var external = false
+  var deadlineMs: long = 0
+  var quietMs: long = 0
+  var runDir = dir
+  var after: Vector[long] = []
+  var afterMode = ""
+  var i = 0
+  val value = (name: string) ->
+    if i + 1 >= args.length then Err(s"$name needs a value") else Ok(args(i + 1))
+  while i < args.length
+    val word = args(i)
+    if word == "--" then break
+    if !word.startsWith("-") then return Err(s"put the command after --: marshal submit [options] -- $word …")
+    word match
+      "--critical" | "--urgent" | "--low" ->
+        val l = word.drop(2)
+        if level.nonEmpty && level != l then return Err(s"a job has one level: --$level or $word, not both")
+        level = l
+      "--exclusive" -> exclusive = true
+      "--external" -> external = true
+      "--owner" ->
+        owner = marshal.checkOwner(value(word)?)?
+        i += 1
+      "--kind" ->
+        kind = value(word)?
+        for why in learn.kindRefusal(kind).toList do return Err(why)
+        i += 1
+      "--label" ->
+        label = marshal.checkLabel(value(word)?)?
+        i += 1
+      "--mem" ->
+        val v = value(word)?
+        mem = marshal.parseSize(v).okOr(s"--mem is a size such as 20G or 512M, not `$v`")?
+        i += 1
+      "--deadline" ->
+        val v = value(word)?
+        deadlineMs = marshal.parseDeadline(v).okOr(s"--deadline is a time such as 90s, 30m or 2h, not `$v`")?
+        i += 1
+      "--quiet-timeout" ->
+        val v = value(word)?
+        quietMs = marshal.parseDeadline(v).okOr(s"--quiet-timeout is a time such as 90s, 30m or 2h, not `$v`")?
+        i += 1
+      "--dir" ->
+        val v = value(word)?
+        runDir = if v.startsWith("/") then v else dir + "/" + v
+        i += 1
+      "--after" | "--after-ok" | "--after-any" ->
+        val mode = if word == "--after-any" then "any" else "ok"
+        if afterMode.nonEmpty && afterMode != mode then return Err(
+          "a job waits with --after-ok or with --after-any, not both"
+        )
+        afterMode = mode
+        after = after ++ parseIds(value(word)?)?
+        i += 1
+      _ -> return Err(unknownOption(word).drop("marshal: ".charCount))
+    i += 1
+  val argv = args.drop(i + 1)
+  if i >= args.length || argv.isEmpty then return Err("give the command after --")
+  for why in marshal.externalRefusal(external, mem >= 0).toList do return Err(why)
+  Ok(
+    Spec(
+      argv,
+      fs.canonicalize(runDir).getOrElse(runDir),
+      env,
+      if level.isEmpty then "normal" else level,
+      owner,
+      kind,
+      label,
+      "",
+      mem,
+      exclusive,
+      external,
+      deadlineMs,
+      quietMs,
+      after,
+      afterMode == "any"
+    )
+  )
+
+// Job ids written `3,4`.
+parseIds(text: string) -> Result[Vector[long], string]
+  val words = text.split(",").map(w -> w.trim).filter(w -> w.nonEmpty).toVector
+  if words.isEmpty || !words.forall(w -> w.toLongOption().exists(n -> n >= 1)) then return Err(
+    s"job ids are written as 3 or 3,4, not `$text`"
+  )
+  Ok(words.map(w -> w.toLong()))
+
+submit(args: Vector[string], andWait: bool) -> int
+  val dir = process.currentDir().getOrElse(".")
+  var spec = parseSubmission(args, dir, process.environment()) match
+    Ok(s) -> s
+    Err(e) -> return complain(s"marshal: $e")
+  if !fs.isDir(spec.dir) then return complain(s"marshal: ${spec.dir} is not a directory")
+  if spec.kind.isEmpty && !spec.external then spec = withPlace(spec, learn.placeHere(spec.dir))
+  if !spec.external && marshal.looksExternal(spec.argv) then eprintln(marshal.ExternalWarning)
+  val job = askDaemon(Request.Submit(spec)) match
+    Ok(Submitted(j, note)) ->
+      if note.nonEmpty then eprintln(note)
+      j
+    Ok(Failed(e)) -> return complain(s"marshal: $e")
+    Ok(other) -> return complain(s"marshal: unexpected reply $other")
+    Err(e) -> return complain(e)
+  if !andWait
+    println(job.id.toString())
+    return 0
+  eprintln(s"marshal: job ${job.id}, log ${job.log}")
+  waitFor(job.id)
+
+// `spec` learning under `place`.
+withPlace(s: Spec, place: string) -> Spec =
+  Spec(
+    s.argv,
+    s.dir,
+    s.env,
+    s.level,
+    s.owner,
+    s.kind,
+    s.label,
+    place,
+    s.mem,
+    s.exclusive,
+    s.external,
+    s.deadlineMs,
+    s.quietMs,
+    s.after,
+    s.afterAny
+  )
+
+// Waits for job `id`, prints its result line and answers its exit status. A connection that drops
+// (a restart) is opened again; the job never depends on this command (it goes on if this one dies).
+waitFor(id: long) -> int = askDaemon(Request.Wait(id)) match
+  Ok(Ended(j)) ->
+    println(resultLine(j))
+    protocol.exitCode(j)
+  Ok(Failed(e)) -> complain(s"marshal: $e")
+  Ok(other) -> complain(s"marshal: unexpected reply $other")
+  Err(e) -> complain(e)
+
+// The line `wait` and `run` end with.
+resultLine(j: JobView) -> string
+  val ran = if j.startedAt > 0 && j.endedAt >= j.startedAt then s" after ${marshal.formatMillis(j.endedAt - j.startedAt)}" else ""
+  val how = j.outcome match
+    "exit" -> s"exited ${j.code}"
+    "signal" -> s"was killed by signal ${j.code}"
+    "timeout" -> s"timed out at its deadline, ${marshal.formatMillis(j.deadlineMs)}"
+    "quiet" -> s"was stopped: ${marshal.quietWords(j.quietMs)}"
+    "killed" -> "was killed"
+    "evicted" -> "was evicted under memory pressure"
+    "oom" -> "ran out of memory"
+    "lost" -> "was lost with its daemon"
+    "cancelled" -> "was cancelled: a job it waited for did not succeed"
+    other -> other
+  s"job ${j.id} $how$ran"
+
+// ---- listing ----
+
+list(args: Vector[string]) -> int
+  var asJson = false
+  var states: Vector[string] = []
+  var owner = ""
+  var level = ""
+  var kind = ""
+  var i = 0
+  while i < args.length
+    val word = args(i)
+    val next = if i + 1 < args.length then Some(args(i + 1)) else None
+    word match
+      "--json" -> asJson = true
+      "--running" | "--queued" | "--ended" -> states = states ++ [word.drop(2)]
+      "--owner" | "--level" | "--kind" ->
+        val v = next match
+          Some(x) -> x
+          None -> return complain(s"marshal: $word needs a value")
+        if word == "--owner" then owner = v elif word == "--level" then level = v else kind = v
+        if word == "--level" && !protocol.Levels.contains(v) then return complain(s"marshal: no level `$v`")
+        i += 1
+      _ -> return complain(unknownOption(word))
+    i += 1
+  val (jobs, st) = askDaemon(Request.Ls) match
+    Ok(Listing(js, s)) -> (js, s)
+    Ok(Failed(e)) -> return complain(s"marshal: $e")
+    Ok(other) -> return complain(s"marshal: unexpected reply $other")
+    Err(e) -> return complain(e)
+  val shown = jobs.filter(
+    j -> (states.isEmpty || states.contains(stateClass(j.state))) && (owner.isEmpty || j.owner == owner) && (
+      level.isEmpty || j.level == level
+    ) && (kind.isEmpty || j.kind == kind)
+  )
+  if asJson
+    println(Json.obj(("status", json.toTree(st)), ("jobs", Json.Arr(shown.map(j -> json.toTree(j))))).render)
+    return 0
+  for r in st.reservation.toList
+    println(s"reserved for ${r.owner}, ${marshal.formatMillis(r.leftMs)} left: other owners' jobs start as borrowers")
+  println(table(ListingColumns, shown.map(listingRow)))
+  0
+
+// `running`, `queued` or `ended`: the filter a state passes.
+stateClass(state: string) -> string = state match
+  "running" | "stopping" -> "running"
+  "ended" -> "ended"
+  _ -> "queued"
+
+val ListingColumns: Vector[string] = ["ID", "LEVEL", "STATE", "KIND", "OWNER", "RESV", "MEM", "ELAPSED", "LABEL", "WHY"]
+
+// A job's row in `ls`.
+listingRow(j: JobView) -> Vector[string]
+  val t = time.now().epochMillis
+  val elapsed = if j.startedAt <= 0 then "-" elif j.endedAt > 0 then marshal.formatMillis(j.endedAt - j.startedAt) else marshal.formatMillis(
+    t - j.startedAt
+  )
+  val state = if j.state == "ended" then j.outcome + (
+    if j.outcome == "exit" || j.outcome == "signal" then s" ${j.code}" else ""
+  ) else j.state
+  val why = if j.state == "running" && j.borrower then "borrowing" elif j.state == "stopping" then "stopping" else j.why
+  [
+    j.id.toString(),
+    j.level,
+    state,
+    if j.kind.isEmpty then "-" else j.kind,
+    if j.owner.isEmpty then "-" else j.owner,
+    marshal.roundSize(j.resv),
+    if j.measured > 0 then marshal.roundSize(j.measured) else "-",
+    elapsed,
+    j.label,
+    why
+  ]
+
+// `rows` under `header`, each column as wide as its widest cell; whole rows, never cut.
+table(header: Vector[string], rows: Vector[Vector[string]]) -> string
+  val all = [header] ++ rows
+  val widths = header.indices.map(c -> all.map(r -> r(c).charCount).max).toVector
+  all.map(
+    r -> r.indices.map(c -> if c == r.length - 1 then r(c) else r(c) + " ".repeat(widths(c) - r(c).charCount)).mkString(
+      "  "
+    ).trim
+  ).mkString("\n")
+
+// ---- status ----
+
+status(args: Vector[string]) -> int
+  val asJson = args.contains("--json")
+  val rest = args.filter(a -> a != "--json")
+  rest match
+    [] -> askDaemon(Request.Overview) match
+      Ok(Status(s)) ->
+        println(if asJson then json.encode(s) else statusText(s))
+        0
+      Ok(Failed(e)) -> complain(s"marshal: $e")
+      Ok(other) -> complain(s"marshal: unexpected reply $other")
+      Err(e) -> complain(e)
+    [word] if !word.startsWith("-") -> withId(rest, id -> askDaemon(Request.Find(id)) match
+      Ok(Found(j)) ->
+        println(if asJson then json.encode(j) else jobStatus(j))
+        0
+      Ok(Failed(e)) -> complain(s"marshal: $e")
+      Ok(other) -> complain(s"marshal: unexpected reply $other")
+      Err(e) -> complain(e))
+    [word, _*] -> complain(unknownOption(word))
+
+// `status`'s text: the daemon, the memory, the machine, the queue.
+statusText(s: StatusView) -> string
+  val size = (n: long) -> marshal.roundSize(if n > 0 then n else 0)
+  val available = if s.available < 0 then "unknown" else size(s.available)
+  val lines = Buffer[string]()
+  lines += s"marshal ${s.version}, daemon ${s.pid}, containment ${s.containment}"
+  lines += s"memory: budget ${size(s.budget)}; held ${size(s.held)} (reserved ${size(s.reserved)}, measured ${size(s.measured)}); nominated ${size(s.nominated)}"
+  lines += s"machine: ${available} available, pressure ${s.pressure}" + (
+    if s.diskFree >= 0 then s", disk ${size(s.diskFree)} free" else ""
+  )
+  val paused = if s.paused then ", the queue is paused" else ""
+  lines += s"jobs: ${s.running} running, ${s.queued} queued$paused"
+  for n in s.nominations
+    lines += s"nominated: ${size(n.memory)} for #${n.id}" + (
+      if n.victims.isEmpty then "" else s", preempting ${n.victims.map(v -> s"#$v").mkString(", ")}"
+    )
+  for r in s.reservation.toList do lines += s"reserved for ${r.owner}, ${marshal.formatMillis(r.leftMs)} left"
+  lines.mkString("\n")
+
+// One job's state, as `status <id>` prints it.
+jobStatus(j: JobView) -> string = j.state match
+  "ended" -> resultLine(j)
+  "running" -> s"job ${j.id} running${if j.borrower then " (borrowing)" else ""}"
+  "stopping" -> s"job ${j.id} stopping"
+  other -> s"job ${j.id} $other${if j.why.nonEmpty then s" (${j.why})" else ""}"
+
+// ---- kill, reserve ----
+
+kill(args: Vector[string]) -> int
+  if args.length == 1 && !args(0).startsWith("-") then return withId(args, id -> killed(Request.Kill(id)))
+  var owner = ""
+  var label = ""
+  var all = false
+  var critical = false
+  var i = 0
+  while i < args.length
+    val word = args(i)
+    word match
+      "--owner" | "--label" ->
+        if i + 1 >= args.length then return complain(s"marshal: $word needs a value")
+        if word == "--owner" then owner = args(i + 1) else label = args(i + 1)
+        i += 1
+      "--all" -> all = true
+      "--include-critical" -> critical = true
+      _ -> return complain(unknownOption(word))
+    i += 1
+  if !all && owner.isEmpty && label.isEmpty then return complain(
+    "marshal: kill takes a job id, --owner, --label or --all"
+  )
+  killed(Request.KillMany(owner, label, all, critical))
+
+killed(request: Request) -> int = askDaemon(request) match
+  Ok(Killed(jobs)) ->
+    if jobs.isEmpty then println("marshal: no job was selected")
+    for j in jobs do println(s"marshal: job ${j.id} ${if j.state == "ended" then "cancelled" else "is being stopped"}")
+    0
+  Ok(Failed(e)) -> complain(s"marshal: $e")
+  Ok(other) -> complain(s"marshal: unexpected reply $other")
+  Err(e) -> complain(e)
+
+reserve(args: Vector[string]) -> int
+  var owner = ""
+  var forMs: long = 0
+  var i = 0
+  while i < args.length
+    val word = args(i)
+    word match
+      "--owner" | "--for" ->
+        if i + 1 >= args.length then return complain(s"marshal: $word needs a value")
+        val v = args(i + 1)
+        if word == "--owner"
+          owner = marshal.checkOwner(v) match
+            Ok(o) -> o
+            Err(e) -> return complain(s"marshal: $e")
+        else
+          forMs = marshal.parseDeadline(v) match
+            Some(ms) -> ms
+            None -> return complain(s"marshal: --for is a time such as 3h, not `$v`")
+        i += 1
+      _ -> return complain(unknownOption(word))
+    i += 1
+  if owner.isEmpty || forMs <= 0 then return complain("marshal: reserve --owner <name> --for <t>")
+  simple(Request.Reserve(owner, forMs))
+
+// A request whose reply is printed: what it says when done, its refusal otherwise.
+simple(request: Request) -> int = askDaemon(request) match
+  Ok(Done(said)) ->
+    if said.nonEmpty then println(said)
+    0
+  Ok(Failed(e)) -> complain(if e.startsWith("marshal:") then e else s"marshal: $e")
+  Ok(other) -> complain(s"marshal: unexpected reply $other")
+  Err(e) -> complain(e)
+
+// ---- logs ----
+
+tail(args: Vector[string]) -> int
+  var follow = false
+  var n = 10
+  var id: long = 0
+  var i = 0
+  while i < args.length
+    val word = args(i)
+    word match
+      "-f" -> follow = true
+      "-n" ->
+        if i + 1 >= args.length then return complain("marshal: -n needs a number of lines")
+        n = args(i + 1).toIntOption().filter(x -> x >= 0) match
+          Some(x) -> x
+          None -> return complain(s"marshal: -n is a number of lines, not `${args(i + 1)}`")
+        i += 1
+      _ ->
+        if word.startsWith("-") then return complain(unknownOption(word))
+        id = word.toLongOption() match
+          Some(x) -> x
+          None -> return complain(s"marshal: `$word` is not a job id")
+    i += 1
+  if id <= 0 then return complain("marshal: give one job id")
+  val job = askDaemon(Request.Find(id)) match
+    Ok(Found(j)) -> j
+    Ok(Failed(e)) -> return complain(s"marshal: $e")
+    Ok(other) -> return complain(s"marshal: unexpected reply $other")
+    Err(e) -> return complain(e)
+  for line in fs.readTailLines(job.log, n).getOrElse([]) do println(line)
+  if !follow then return 0
+  var at = fs.size(job.log).getOrElse(0)
+  var over = job.state == "ended"
+  loop
+    val size = fs.size(job.log).getOrElse(at)
+    if size > at
+      for text in fs.readText(job.log).ok.toList
+        print(text.drop(int(at)))
+      at = size
+    if over then break
+    threads.sleep(millis(250))
+    over = askDaemon(Request.Find(id)) match
+      Ok(Found(j)) -> j.state == "ended"
+      _ -> true
+  0
+
+// ---- the daemon itself ----
+
+stop(args: Vector[string]) -> int
+  val (force, wait) = args match
+    [] -> (false, false)
+    ["--force"] -> (true, false)
+    ["--wait"] -> (false, true)
+    _ -> return complain(unknownOption(args.find(a -> a != "--force" && a != "--wait").getOrElse(args(0))))
+  val conn = connect(false) match
+    Ok(c) -> c
+    Err(_) ->
+      println("marshal: no daemon is running")
+      return 0
+  val reply = ask(conn, Request.Stop(force, wait))
+  val _ = conn.close()
+  reply match
+    Ok(Done(said)) ->
+      // gone once its socket is
+      val until = time.monotonic() + millis(10000)
+      while fs.exists(home() + "/sock") && time.monotonic() < until do threads.sleep(millis(50))
+      println(said)
+      0
+    Ok(Failed(e)) -> complain(e)
+    Ok(other) -> complain(s"marshal: unexpected reply $other")
+    Err(e) -> complain(e)
+
+restart(args: Vector[string]) -> int
+  val (force, wait) = args match
+    [] -> (false, false)
+    ["--force"] -> (true, false)
+    ["--wait"] -> (false, true)
+    _ -> return complain(unknownOption(args.find(a -> a != "--force" && a != "--wait").getOrElse(args(0))))
+  val program = process.executable() match
+    Some(x) -> x
+    None -> return complain("marshal: cannot tell where this program is, to restart the daemon as it")
+  val conn = connect(false) match
+    Ok(c) -> c
+    Err(e) -> return complain(e)
+  val reply = ask(conn, Request.Restart(program, force, wait))
+  val _ = conn.close()
+  reply match
+    Ok(Done(said)) ->
+      // the new image answers once it listens again
+      val until = time.monotonic() + millis(15000)
+      while time.monotonic() < until
+        threads.sleep(millis(100))
+        connect(false) match
+          Ok(c) ->
+            val hi = ask(c, Request.Hello)
+            val _ = c.close()
+            hi match
+              Ok(Hi(v, pid)) ->
+                println(s"$said: daemon $pid, version $v")
+                return 0
+              _ -> ()
+          Err(_) -> ()
+      complain("marshal: the daemon did not come back after its restart")
+    Ok(Failed(e)) -> complain(e)
+    Ok(other) -> complain(s"marshal: unexpected reply $other")
+    Err(e) -> complain(e)
+
+// This system's name, as `version` prints it.
+platformName() -> string =
+  (
+    if target.arch == target.Aarch64 then "aarch64" else "x86_64"
+  ) + "-" + (if target.os == process.MacOS then "macos" else "linux")
+
+version() -> int
+  println(s"marshal ${protocol.Version} (${platformName()}, ${Native.containment()})")
+  connect(false) match
+    Ok(conn) ->
+      ask(conn, Request.Hello) match
+        Ok(Hi(v, pid)) -> println(s"daemon $v, pid $pid")
+        _ -> ()
+      val _ = conn.close()
+    Err(_) -> println("no daemon is running")
+  0
+
+// ---- talking to the daemon ----
+
+// One request and its reply.
+ask(conn: UnixStream, request: Request) -> Result[Reply, string] = exchange(conn, request)? match
+  Some(reply) -> Ok(reply)
+  None -> Err("marshal: the daemon closed the connection without a reply")
+
+// One request and its reply, or None when the connection closed before a reply came.
+exchange(conn: UnixStream, request: Request) -> Result[Option[Reply], string]
+  if conn.writeText(protocol.requestLine(request) + "\n").isErr then return Ok(None)
+  conn.readLine() match
+    Ok(Some(line)) -> protocol.replyOf(line).map(r -> Some(r)).mapErr(
+      e -> s"marshal: the daemon's reply is not one: $e"
+    )
+    _ -> Ok(None)
+
+// How long a command goes on trying to reach a daemon whose connection closed: long enough for it
+// to restart.
+val Reconnecting: time.Duration = millis(30000)
+
+// One request of the daemon, starting one when none listens. A connection that closes before the
+// reply comes is opened again and the request asked again, for up to `Reconnecting`: a daemon writes
+// every reply it gives before it restarts, so a request left unanswered was not carried out, and a
+// `wait` goes on waiting across a restart.
+askDaemon(request: Request) -> Result[Reply, string]
+  var conn = connect(true)?
+  loop
+    exchange(conn, request)? match
+      Some(reply) ->
+        val _ = conn.close()
+        return Ok(reply)
+      None -> val _ = conn.close()
+    conn = reconnect(time.monotonic() + Reconnecting)?
+
+// A new connection to the daemon, looking with a growing pause until `limit`; a daemon is started
+// when none is starting.
+reconnect(limit: time.Duration) -> Result[UnixStream, string]
+  var pause: long = 25
+  loop
+    threads.sleep(millis(pause))
+    if pause < 1000 then pause *= 2
+    connect(true) match
+      Ok(c) -> return Ok(c)
+      Err(e) -> if time.monotonic() >= limit then return Err(
+        s"marshal: the daemon went away and did not come back within ${Reconnecting.toMillis / 1000}s: $e"
+      )
+
+// A connection to the daemon, starting one when none listens and `start` allows it.
+connect(start: bool) -> Result[UnixStream, string]
+  val dir = home()
+  val sock = dir + "/sock"
+  UnixStream.connect(sock) match
+    Ok(c) -> return Ok(c)
+    Err(e) -> if !start then return Err(s"marshal: no daemon at $sock: ${e.message}")
+  launch(dir)?
+  // the daemon is listening once its socket answers
+  val until = time.monotonic() + millis(10000)
+  while time.monotonic() < until
+    UnixStream.connect(sock) match
+      Ok(c) -> return Ok(c)
+      Err(_) -> threads.sleep(millis(50))
+  // a lock left with no pid, by a command that died between making it and writing one, goes
+  if fs.isDir(dir + "/starting") && !fs.exists(dir + "/starting/pid") then val _ = fs.removeDirAll(dir + "/starting")
+  val tail = fs.readTailLines(dir + "/daemon.log", 5).getOrElse([]).mkString("\n")
+  Err(s"marshal: the daemon did not start; the end of $dir/daemon.log:\n$tail")
+
+// Starts a daemon in the background, detached from this session (`daemon` leads a session of its
+// own), unless another command is starting one already: the directory `starting`, made by one
+// command alone, says which, and holds that command's pid so a command that died starting one does
+// not block the next. The daemon removes it once it listens.
+launch(dir: string) -> Result[unit, string]
+  fs.createDirAll(dir).mapErr(e -> s"marshal: cannot make $dir: ${e.message}")?
+  val lock = dir + "/starting"
+  fs.createDir(lock) match
+    Ok(_) -> marshal.writeAtomic(lock + "/pid", process.pid().toString()).mapErr(
+      e -> s"marshal: cannot start a daemon: ${e.message}"
+    )?
+    Err(IoError(ErrorKind.AlreadyExists, _, _)) ->
+      // no pid yet: the command that made it is about to write one
+      val owner = fs.readText(lock + "/pid").ok.flatMap(t -> t.trim.toLongOption())
+      val alive = owner.forall(p -> process.signal(p, 0).isOk)
+      if alive then return Ok(())
+      val _ = fs.removeDirAll(lock) // the createDir below reports a lock that stays
+      fs.createDir(lock) match
+        Ok(_) -> marshal.writeAtomic(lock + "/pid", process.pid().toString()).mapErr(
+          e -> s"marshal: cannot start a daemon: ${e.message}"
+        )?
+        Err(IoError(ErrorKind.AlreadyExists, _, _)) -> return Ok(())
+        Err(e) -> return Err(s"marshal: cannot start a daemon: ${e.message}")
+    Err(e) -> return Err(s"marshal: cannot start a daemon: ${e.message}")
+  val exe = process.executable() match
+    Some(x) -> x
+    None -> return Err("marshal: cannot tell where this program is, to start the daemon")
+  Command("sh", "-c", "\"$0\" daemon </dev/null >>\"$1\" 2>&1 &", exe, dir + "/daemon.log").run().mapErr(
+    e -> s"marshal: cannot start the daemon: ${e.message}"
+  )?
+  Ok(())

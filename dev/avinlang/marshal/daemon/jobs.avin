@@ -1,0 +1,222 @@
+module dev.avinlang.marshal.daemon
+
+// The daemon's jobs and the state it keeps across a restart, and the pure rules the daemon applies
+// to them: how a level maps to the scheduler and to a nice level, what a job looks like to a client,
+// and why a queued job has not started.
+import avin.time
+import dev.avinlang.json.{JsonDecoder, JsonEncoder}
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{CpuMeter, QuietClock, Resident}
+import dev.avinlang.marshal.protocol.{JobView, NominationView, Spec}
+import dev.avinlang.marshal.sched
+
+// The state file's and the event log's names in marshal's home. They are new to 0.6, so a file an
+// earlier marshal left is never read.
+val StateFileName: string = "state.v7.json"
+val EventsFileName: string = "events.v7.jsonl"
+
+// One job, as the daemon holds it and saves it. Its constructor's fields are what is saved; the
+// fields in its body are measurements a restart starts afresh.
+//
+// `state` is `queued`, `held`, `waiting` (on its `after` jobs), `running`, `stopping` or `ended`.
+// Times are wall-clock milliseconds, 0 for not yet; `eligibleSince` is when it last became eligible.
+// `stopWhy` says why a stopping job is being ended: `preempted`, `evicted`, `killed`, `timeout` or
+// `quiet` (`learn`'s names). `known` holds every process group its tree was found in.
+class Job(
+    val id: long,
+    val spec: Spec,
+    val log: string,
+    val submittedAt: long,
+    var level: string,
+    var owner: string,
+    var label: string,
+    var learnKey: string,
+    var resv: long,
+    var resvFrom: string,
+    var deadlineMs: long,
+    var deadlineFrom: string,
+    var state: string = "queued",
+    var eligibleSince: long = 0,
+    var noBorrow: bool = false,
+    var borrower: bool = false,
+    var pid: long = 0,
+    var pgid: long = 0,
+    var known: Vector[long] = [],
+    var startedAt: long = 0,
+    var endedAt: long = 0,
+    var measured: long = 0,
+    var peak: long = 0,
+    var cores: long = -1,
+    var stopWhy: string = "",
+    var outcome: string = "",
+    var code: long = 0,
+    var preemptions: int = 0,
+    var evictions: int = 0,
+    var starts: int = 0,
+    var why: string = ""
+) derives JsonEncoder, JsonDecoder
+  // processor use since it last started, for display
+  var meter: CpuMeter = marshal.startMeter(0)
+  // how long its log has been silent, for `--quiet-timeout`
+  var quiet: QuietClock = marshal.quietStart(0, 0)
+
+// An owner reservation: for whom, opened at `since`, standing until `until` (wall clock).
+data SavedReservation(owner: string, since: long, until: long) derives JsonEncoder, JsonDecoder
+
+// What the daemon saves after every change, and reads when it starts: the pid of the process that
+// wrote it, the next job's id, whether the queue is paused, the reservation standing, the instant
+// before which no eviction is made, the room nominated for waiting jobs, and the jobs, the recently
+// ended among them.
+data SavedState(
+    version: string,
+    pid: long,
+    nextId: long,
+    paused: bool,
+    reservation: Option[SavedReservation],
+    evictAfter: long,
+    nominations: Vector[NominationView],
+    jobs: Vector[Job]
+) derives JsonEncoder, JsonDecoder
+
+// The scheduler's level for a level's name; anything unknown is normal (submission refuses it first).
+levelOf(name: string) -> sched.Level = name match
+  "critical" -> sched.Critical
+  "urgent" -> sched.Urgent
+  "low" -> sched.Low
+  _ -> sched.Normal
+
+// The nice level a job runs at: critical, urgent and exclusive work at 0, normal at 15, low at 19.
+niceOf(level: string, exclusive: bool) -> int
+  if exclusive then return 0
+  level match
+    "critical" | "urgent" -> 0
+    "low" -> 19
+    _ -> 15
+
+// Whether a job in `state` is waiting to start, held or not.
+notStarted(state: string) -> bool = state == "queued" || state == "held" || state == "waiting"
+
+// Whether a job in `state` has processes the daemon answers for.
+alive(state: string) -> bool = state == "running" || state == "stopping"
+
+// The scheduler's view of a job not running; `held` holds it whatever its own state (a paused queue).
+schedJob(j: Job, held: bool) -> sched.Job =
+  sched.Job(
+    j.id,
+    j.id,
+    levelOf(j.level),
+    j.resv,
+    j.eligibleSince,
+    j.spec.exclusive,
+    j.noBorrow,
+    held || j.state == "held",
+    j.state != "waiting",
+    j.owner
+  )
+
+// The scheduler's view of a running job.
+schedRunning(j: Job) -> sched.Running =
+  sched.Running(schedJob(j, false), j.startedAt, j.measured, j.borrower, j.state == "stopping")
+
+// A job as a client sees it.
+viewOf(j: Job) -> JobView =
+  JobView(
+    j.id,
+    j.id,
+    j.level,
+    j.state,
+    j.owner,
+    j.spec.kind,
+    j.label,
+    j.spec.argv,
+    j.spec.dir,
+    j.log,
+    j.resv,
+    j.resvFrom,
+    j.measured,
+    j.peak,
+    j.borrower,
+    j.noBorrow,
+    j.spec.exclusive,
+    j.spec.external,
+    j.deadlineMs,
+    j.deadlineFrom,
+    j.spec.quietMs,
+    j.submittedAt,
+    j.startedAt,
+    j.endedAt,
+    j.outcome,
+    j.code,
+    j.why,
+    j.pid,
+    j.pgid,
+    j.preemptions,
+    j.evictions,
+    j.spec.after,
+    j.spec.afterAny,
+    j.learnKey,
+    if j.startedAt <= 0 then 0 elif j.endedAt > 0 then j.endedAt - j.startedAt else time.now().epochMillis - j.startedAt,
+    j.cores
+  )
+
+// Whether an ended job succeeded: it exited 0.
+succeeded(j: Job) -> bool = j.outcome == "exit" && j.code == 0
+
+// What a waiting job's `after` jobs say: Some(true) once each has ended as it requires, Some(false)
+// once one has ended otherwise (it is then cancelled), None while one has not ended. `ended` answers
+// a job's outcome, success or not, None while it has not ended or is unknown.
+afterSays(after: Vector[long], afterAny: bool, ended: (long) -> Option[bool]) -> Option[bool]
+  var all = true
+  for id in after
+    ended(id) match
+      None -> all = false
+      Some(ok) -> if !ok && !afterAny then return Some(false)
+  if all then Some(true) else None
+
+// What the room a job is charged in a size a person reads.
+private sizeText(bytes: long) -> string = marshal.roundSize(if bytes > 0 then bytes else 0)
+
+// Why queued job `j` has not started, after a pass that did not start it: `ls`'s WHY. `held` and
+// `paused` are the job's hold and the queue's; `firstAfter` the first of its `after` jobs not ended;
+// `nomination` the room held for it, with the jobs it preempted; `blocker` the first eligible job
+// ahead of it that did not start; `reservedFor` the owner of the reservation standing, if any.
+whyOf(
+    j: sched.Job,
+    state: string,
+    firstAfter: Option[long],
+    paused: bool,
+    reading: sched.Reading,
+    running: Vector[sched.Running],
+    noms: Vector[sched.Nomination],
+    nomination: Option[NominationView],
+    cfg: sched.Config,
+    blocker: Option[long],
+    reservedFor: Option[string]
+) -> string
+  if state == "held" then return "held"
+  for id in firstAfter.toList do return s"after #$id"
+  if paused then return "queue paused"
+  if reading.pressure == sched.PressureWarn then return "pressure (warn)"
+  if reading.pressure == sched.PressureCritical then return "pressure (critical)"
+  if !reading.diskOk then return "disk low"
+  for n in nomination.toList
+    return if n.victims.isEmpty then "nominated" else s"nominated (preempting ${n.victims.map(v -> s"#$v").mkString(", ")})"
+  for r in running.filter(r -> r.job.exclusive).headOption.toList do return s"exclusive #${r.job.id} running"
+  if j.exclusive && running.nonEmpty then return s"exclusive: ${running.length} running"
+  val borrows = blocker.isDefined || reservedFor.exists(o -> o != j.owner)
+  if j.noBorrow && borrows
+    for o in reservedFor.toList
+      if o != j.owner then return s"reserved for $o"
+    for b in blocker.toList do return s"behind #$b"
+  val held = running.map(r -> sched.held(r)).sum
+  val others = noms.filter(n -> n.id != j.id).map(n -> n.memory).sum
+  val free = cfg.budget - held - others
+  if sched.charge(
+    j,
+    cfg
+  ) > free then return s"blocked (needs ${sizeText(sched.charge(j, cfg))}, ${sizeText(free)} free)"
+  val untouched = running.map(r -> if r.job.resv > r.measured then r.job.resv - r.measured else 0).sum
+  val machine = reading.available - untouched - others
+  if machine < j.resv + cfg.memFloor then return s"blocked (machine: ${sizeText(machine)} free)"
+  for b in blocker.toList do return s"behind #$b"
+  "starting"

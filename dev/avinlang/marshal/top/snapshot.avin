@@ -1,0 +1,45 @@
+module dev.avinlang.marshal.top
+
+// What `marshal top` draws from: the daemon's listing (`Ls`), sorted into the table's parts.
+import dev.avinlang.marshal.protocol.{JobView, StatusView}
+
+type JobInfo = JobView
+
+// A queued job: its place among the queued jobs (from 1) and why it waits (`ls`'s WHY).
+data QueuedJob(job: JobInfo, position: int, why: string)
+
+// The jobs running, queued (in the order they would start), waiting for others, and recently ended
+// (the latest first), with the daemon's status.
+data Overview(
+    running: Vector[JobInfo],
+    queued: Vector[QueuedJob],
+    waiting: Vector[JobInfo],
+    recent: Vector[JobInfo],
+    status: StatusView
+)
+
+private val levelRank: Map[string, int] = {"critical": 0, "urgent": 1, "normal": 2, "low": 3}
+
+// The overview of a listing.
+overviewOf(jobs: Vector[JobInfo], status: StatusView) -> Overview
+  val rank = (j: JobInfo) -> levelRank.getOrElse(j.level, 2)
+  val queued = jobs.filter(j -> j.state == "queued" || j.state == "held").sortWith(
+    (a, b) -> if rank(a) != rank(b) then rank(a) - rank(b) elif a.seq < b.seq then -1 elif a.seq > b.seq then 1 else 0
+  )
+  Overview(
+    jobs.filter(j -> j.state == "running" || j.state == "stopping"),
+    queued.zipWithIndex.map(p -> QueuedJob(p.0, p.1 + 1, p.0.why)),
+    jobs.filter(j -> j.state == "waiting"),
+    jobs.filter(j -> j.state == "ended").sortBy(j -> -j.endedAt),
+    status
+  )
+
+// A job's whole state, as the log pane's header says it: its level, its state, and why it waits or
+// how it ended.
+fullState(j: JobInfo) -> string = j.state match
+  "ended" -> s"${j.level}, ${j.outcome}" + (if j.outcome == "exit" || j.outcome == "signal" then s" ${j.code}" else "")
+  "running" -> s"${j.level}, running" + (if j.borrower then ", borrowing" else "")
+  other -> s"${j.level}, $other" + (if j.why.nonEmpty then s": ${j.why}" else "")
+
+// A job's owner as the OWNER column shows it.
+ownerText(j: JobInfo) -> string = if j.owner.isEmpty then "-" else j.owner
