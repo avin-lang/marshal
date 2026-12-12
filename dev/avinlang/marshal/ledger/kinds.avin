@@ -1,0 +1,121 @@
+module dev.avinlang.marshal.ledger
+
+// What marshal tells a submitter of the kinds it has learned (design 4.1): `marshal kinds`, the
+// "new kind" line printed when a job names a kind its owner has never used, and the spread flag on a
+// kind whose recent peaks spread so widely that it is probably two kinds of work.
+import dev.avinlang.marshal
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.learn.{KeySummary, Learned, Settings}
+
+// A typical duration for a narrow column: `40s`, `6m`, `1h25m`.
+shortDuration(ms: long) -> string
+  val s = (ms + 500) / 1000
+  if s < 60 then return s"${s}s"
+  val m = (s + 30) / 60
+  if m < 60 then return s"${m}m"
+  val rest = m % 60
+  s"${m / 60}h" + (if rest == 0 then "" else (if rest < 10 then s"0${rest}m" else s"${rest}m"))
+
+private val Gibi: long = 1024 * 1024 * 1024
+
+// A size for these lines: whole gibibytes as such (`8G`), anything else rounded (`26G`, `1.5G`).
+sizeText(bytes: long) -> string = if bytes > 0 && bytes % Gibi == 0 then marshal.formatSize(bytes) else marshal.roundSize(
+  bytes
+)
+
+// A kind's name in a listing: its key without the owner where the listing is one owner's.
+private nameOf(key: string, owner: string) -> string = if owner.nonEmpty && key.startsWith(owner + "/") then key.drop(
+  owner.charCount + 1
+) else key
+
+// The spread flag of summary `k`, named as `name`, or None when its peaks do not spread widely: a
+// kind is offered a subcategory (`split it (gate/…)?`); a subcategory, which cannot be split again, is
+// told its reservation follows its high end.
+spreadFlag(k: KeySummary, name: string) -> Option[string]
+  val s = k.spread?
+  val range = s"${sizeText(s.low)}–${sizeText(s.high)}"
+  val top = name.split("/").last
+  if learn.parentKey(k.key).isDefined
+    Some(s"kind $name varies $range: its reservation follows the high end")
+  else Some(s"kind $name varies $range: split it ($top/…)?")
+
+// One kind's row: its name, reservation, typical duration, counted runs and spread.
+private row(k: KeySummary, name: string) -> Vector[string] =
+  [
+    name,
+    sizeText(k.reservation),
+    if k.typicalMs > 0 then "~" + shortDuration(k.typicalMs) else "-",
+    k.runs.toString(),
+    k.spread.map(s -> s"${sizeText(s.low)}–${sizeText(s.high)}").getOrElse("-")
+  ]
+
+// `marshal kinds`: each kind `owner` has learned ("" for every owner's), with its reservation,
+// typical duration, run count and spread, its subcategories indented under it, then the spread flags.
+kindsText(learned: Learned, owner: string, s: Settings) -> string
+  val owners = if owner.nonEmpty then [owner] else learned.keys.toVector.flatMap(
+    k -> learn.ownerOfKey(k).toList
+  ).distinct.sorted
+  val rows = Buffer[Vector[string]]()
+  val flags = Buffer[string]()
+  for o in owners
+    for k in learn.kindsOf(learned, o, s)
+      val name = nameOf(k.key, owner)
+      rows += row(k, name)
+      for f in spreadFlag(k, name).toList do flags += f
+      for sub in k.subcategories
+        val ks = learn.summary(learned, sub, s)
+        val subName = nameOf(sub, owner)
+        rows += row(ks, "  " + subName)
+        for f in spreadFlag(ks, subName).toList do flags += f
+  if rows.isEmpty
+    return if owner.nonEmpty then s"marshal: owner $owner has learned no kind yet" else "marshal: no kind is learned yet"
+  (
+    [table(["KIND", "RESV", "TYPICAL", "RUNS", "SPREAD"], rows.toVector)] ++ flags.toVector
+  ).mkString("\n")
+
+// The line a submission of `kind` under `owner` prints on standard error when the owner has never
+// used it, reserving `resv` until it is learned: `new kind "ip3-group" for owner sysl (reserving 8G
+// until learned); known: compiler-gate 21G ~6m, train 17G ~25m`. A subcategory says it starts from
+// its parent.
+newKindLine(owner: string, kind: string, resv: long, from: string, known: Vector[KeySummary]) -> string
+  val start = if from == learn.FromParent then s"reserving ${sizeText(resv)}, its parent's high end, until learned" else s"reserving ${sizeText(
+    resv
+  )} until learned"
+  val names = known.map(
+    k -> s"${nameOf(k.key, owner)} ${sizeText(k.reservation)}" + (
+      if k.typicalMs > 0 then s" ~${shortDuration(k.typicalMs)}" else ""
+    )
+  )
+  val tail = if names.isEmpty then "no kind known yet" else "known: " + names.mkString(", ")
+  s"marshal: new kind \"$kind\" for owner $owner ($start); $tail"
+
+// What a submission of `kind` under `owner`, with learning key `key`, is told on standard error, ""
+// for nothing: the new-kind line when `seen` says the owner has never used the kind, and the spread
+// flag of the kind, or of its parent for a subcategory, where its peaks spread widely.
+submissionNote(
+    learned: Learned,
+    owner: string,
+    kind: string,
+    key: string,
+    seen: bool,
+    resv: long,
+    from: string,
+    s: Settings
+) -> string
+  if kind.isEmpty || learn.isCommandKey(key) then return ""
+  val lines = Buffer[string]()
+  if !seen then lines += newKindLine(owner, kind, resv, from, learn.kindsOf(learned, owner, s))
+  val flagged = if learned.contains(key) then Some(key) else learn.parentKey(key)
+  for k in flagged.toList
+    for f in spreadFlag(learn.summary(learned, k, s), nameOf(k, owner)).toList do lines += "marshal: " + f
+  lines.mkString("\n")
+
+// `rows` under `header`, each column as wide as its widest cell, the last never padded.
+table(header: Vector[string], rows: Vector[Vector[string]]) -> string
+  val all = [header] ++ rows
+  val widths = header.indices.map(c -> all.map(r -> r(c).charCount).max).toVector
+  all.map(
+    r -> r.indices.map(c -> if c == r.length - 1 then r(c) else r(c) + " ".repeat(widths(c) - r(c).charCount)).mkString(
+      "  "
+    ).stripTrailing
+  ).mkString("\n")

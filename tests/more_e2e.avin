@@ -1,0 +1,255 @@
+module tests
+
+// The commands restored for 0.6, end to end through the executable under test: history, stats,
+// grep, events, wait --until, amend, rerun, clean, polite and kinds; the new-kind line; the removed
+// options and commands; and that every command `--help` lists answers as one.
+import avin.fs
+import avin.process.{Command, ExitStatus}
+import avin.threads
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.protocol.JobView
+
+val MoreConfig: string = "{\"memory\": \"10G\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\"}"
+
+// Job `id` of `home`, as `status <id> --json` gives it.
+jobOf(home: string, id: long) -> JobView
+  val r = m(home, "status", id.toString(), "--json")
+  assert(r.code == 0, r.out)
+  json.decode[JobView](r.out.trim).ok.get
+
+// Runs a job to its end through `run`, answering its id.
+ranJob(home: string, args: string*) -> long
+  val id = submitted(home, args*)
+  val _ = m(home, "wait", id.toString())
+  id
+
+@test("e2e history and stats: ended jobs newest first, filtered; stats per owner/kind with share ok")
+historyAndStatsE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val ok = ranJob(home, "--owner", "ho", "--kind", "hk", "--mem", "1G", "--", "true")
+  val bad = ranJob(home, "--owner", "ho", "--kind", "hk", "--mem", "1G", "--label", "fails", "--", "sh", "-c", "exit 3")
+  val urgent = ranJob(home, "--urgent", "--mem", "1G", "--", "true")
+  val h = m(home, "history")
+  assertEq(h.code, 0)
+  val rows = h.out.trim.lines.toVector
+  assert(rows(0).startsWith("ID"), h.out)
+  assert(rows(1).startsWith(urgent.toString()), h.out)
+  assert(rows(2).startsWith(bad.toString()) && rows(2).contains("failed") && rows(2).contains("fails"), h.out)
+  assert(rows(3).startsWith(ok.toString()) && rows(3).contains(" ok "), h.out)
+  val failed = m(home, "history", "--failed").out.trim.lines.toVector
+  assertEq(failed.length, 2)
+  assert(failed(1).startsWith(bad.toString()), failed.mkString("\n"))
+  assertEq(m(home, "history", "--level", "urgent").out.trim.lines.toVector.length, 2)
+  assertEq(m(home, "history", "--kind", "hk", "--json").out.contains("\"kind\":\"hk\""), true)
+  val s = m(home, "stats", "--kind", "hk")
+  assertEq(s.code, 0)
+  val line = s.out.trim.lines.toVector.find(l -> l.contains("ho/hk")).get
+  assert(line.startsWith("2 ") && line.contains("50%"), s.out)
+  assert(m(home, "stats").out.contains("true"), "a job without a kind is listed by its command")
+  assertEq(m(home, "history", "--lane", "dev").code, 2)
+
+@test("e2e grep: matching lines, exit 1 for none, 2 for a job with no log")
+grepE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val id = ranJob(home, "--mem", "1G", "--", "sh", "-c", "echo alpha; echo ERR one; echo beta")
+  val r = m(home, "grep", id.toString(), "ERR")
+  assertEq((r.code, r.out.trim), (0, "ERR one"))
+  assertEq(m(home, "grep", "-c", id.toString(), "^(alpha|beta)$").out.trim, "2")
+  assertEq(m(home, "grep", id.toString(), "zzz").code, 1)
+  assertEq(m(home, "grep", "999", "x").code, 2)
+
+@test("e2e events: the logged events a filter passes, kind= and level= among them")
+eventsE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val a = ranJob(home, "--kind", "ek", "--mem", "1G", "--", "true")
+  val b = ranJob(home, "--low", "--mem", "1G", "--", "true")
+  val ended = m(home, "events", "ended:kind=ek")
+  assertEq(ended.code, 0)
+  val lines = ended.out.trim.lines.toVector
+  assertEq(lines.length, 1)
+  assertEq(json.parse(lines(0)).ok.get("id").asLong, Some(a))
+  val low = m(home, "events", "any:level=low").out.trim.lines.toVector
+  assert(low.length >= 3, low.mkString("\n"))
+  assert(low.forall(l -> json.parse(l).ok.get("id").asLong == Some(b)), low.mkString("\n"))
+  assertEq(m(home, "events", "--since", b.toString(), "submitted").out.trim.lines.toVector.length, 1)
+  assertEq(m(home, "events", "landing-done").code, 2)
+
+@test("e2e wait --until: an event logged after it asks, job=, idle, and the timeout")
+waitUntilE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val idle = m(home, "wait", "--until", "idle")
+  assertEq(idle.code, 0)
+  assert(idle.out.contains("\"event\":\"idle\""), idle.out)
+  val waiter = homed(Command(bin(), "wait", "--until", "ended:level=urgent", "--timeout", "30s"), home).toFile(
+    home + "/waiter.out"
+  ).errorsToOutput().start().ok.get
+  threads.sleep(millis(1000))
+  val _ = ranJob(home, "--mem", "1G", "--", "true")
+  val u = ranJob(home, "--urgent", "--mem", "1G", "--", "true")
+  assertEq(waiter.waitFor().ok, Some(ExitStatus.Exited(0)))
+  val said = fs.readText(home + "/waiter.out").ok.get
+  assertEq(json.parse(said.trim).ok.get("id").asLong, Some(u))
+  val sleeper = submitted(home, "--mem", "1G", "--", "sleep", "1")
+  val j = m(home, "wait", "--until", s"job=$sleeper,$u", "--timeout", "30s")
+  assertEq(j.code, 0)
+  assertEq(json.parse(j.out.trim).ok.get("id").asLong, Some(sleeper))
+  val t = m(home, "wait", "--until", "ended:kind=never", "--timeout", "1s")
+  assertEq(t.code, 124)
+
+@test("e2e amend: a queued job's level, memory, label and deadline in place; a running job's deadline and level only")
+amendE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "pause").code, 0)
+  val q = submitted(home, "--mem", "1G", "--", "sleep", "300")
+  val r = m(home, "amend", q.toString(), "--level", "urgent", "--mem", "2G", "--label", "renamed", "--deadline", "5m")
+  assertEq(r.code, 0)
+  assert(r.out.contains("level normal → urgent") && r.out.contains("label"), r.out)
+  val v = jobOf(home, q)
+  assertEq((v.level, v.resv, v.label, v.deadlineMs, v.state), ("urgent", 2 * G, "renamed", long(300000), "queued"))
+  assertEq(m(home, "amend", q.toString(), "--after", "999").code, 2)
+  assertEq(m(home, "amend", q.toString(), "--after", q.toString()).code, 2)
+  assertEq(m(home, "amend", q.toString(), "--units", "2").code, 2)
+  assert(eventsOf(home, q).contains("amended"), eventsOf(home, q).mkString(","))
+  assertEq(m(home, "resume").code, 0)
+  assert(within(20000, () -> jobOf(home, q).state == "running"), "it runs")
+  // a deadline of 1s is behind it once it has run longer
+  threads.sleep(millis(1500))
+  assertEq(m(home, "amend", q.toString(), "--mem", "3G").code, 2)
+  assertEq(m(home, "amend", q.toString(), "--deadline", "1s").code, 2)
+  assertEq(m(home, "amend", q.toString(), "--deadline", "+10m", "--level", "low").code, 0)
+  val w = jobOf(home, q)
+  assertEq((w.deadlineMs, w.level), (long(900000), "low"))
+  assertEq(m(home, "kill", q.toString()).code, 0)
+
+@test("e2e rerun: an ended job is submitted again with its label and given memory; one not ended is refused")
+rerunE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val first = ranJob(home, "--mem", "1G", "--label", "again", "--kind", "rk", "--", "true")
+  val r = m(home, "rerun", first.toString())
+  assertEq(r.code, 0)
+  val second = idIn(r.out)
+  assert(second > first, r.out)
+  val v = jobOf(home, second)
+  assertEq((v.label, v.resv, v.resvFrom, v.kind), ("again", G, "given", "rk"))
+  val running = submitted(home, "--mem", "1G", "--", "sleep", "300")
+  assertEq(m(home, "rerun", running.toString()).code, 2)
+  assertEq(m(home, "kill", running.toString()).code, 0)
+
+@test("e2e clean: removes ended jobs' logs and 0.5's directories, never a running job's log; --dry-run removes nothing")
+cleanE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val done = ranJob(home, "--mem", "1G", "--", "true")
+  val running = submitted(home, "--mem", "1G", "--", "sleep", "300")
+  fs.createDirAll(home + "/runs/x").ok.get
+  fs.createDirAll(home + "/typed").ok.get
+  val dry = m(home, "clean", "--dry-run")
+  assertEq(dry.code, 0)
+  assert(dry.out.contains(s"jobs/$done.log") && dry.out.contains("/runs"), dry.out)
+  assert(fs.exists(s"$home/jobs/$done.log") && fs.isDir(home + "/runs"), "a dry run removes nothing")
+  val r = m(home, "clean")
+  assertEq(r.code, 0)
+  assert(!fs.exists(s"$home/jobs/$done.log"), r.out)
+  assert(fs.exists(s"$home/jobs/$running.log"), "a running job's log stays")
+  assert(!fs.isDir(home + "/runs") && !fs.isDir(home + "/typed"), r.out)
+  assertEq(m(home, "kill", running.toString()).code, 0)
+
+@test("e2e polite: admits against the fraction of the memory budget, says why a bigger job waits, and off frees it")
+politeE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val p = m(home, "polite", "1/2")
+  assertEq(p.code, 0)
+  assertEq(p.out.trim, "marshal: polite ½: 5G of 10G memory")
+  assert(m(home, "status").out.contains("polite ½"), "status shows it")
+  val big = submitted(home, "--mem", "6G", "--", "sleep", "300")
+  assert(within(10000, () -> jobOf(home, big).why.startsWith("polite: blocked")), jobOf(home, big).why)
+  assertEq(m(home, "polite", "off").out.trim, "marshal: polite off: 10G memory")
+  assert(within(10000, () -> jobOf(home, big).state == "running"), "it starts once polite is off")
+  assertEq(m(home, "polite", "2").code, 2)
+  assertEq(m(home, "kill", big.toString()).code, 0)
+
+// Gives `home` what sysl has learned (ledger.avin's `lgLearned`) before its daemon starts.
+learnedHome() -> string
+  // a budget above every reservation learned, so none is capped
+  val home = newHome("{\"memory\": \"64G\"}")
+  fs.writeText(home + "/" + learn.LearnedFileName, learn.encodeLearned(lgLearned())).ok.get
+  home
+
+@test("e2e kinds: the owner's kinds with reservation, typical duration, runs and spread, a subcategory and the flag")
+kindsE2e()
+  val home = learnedHome()
+  defer cleanUp(home)
+  val r = m(home, "kinds", "--owner", "sysl")
+  assertEq(r.code, 0)
+  val lines = r.out.trim.lines.toVector
+  assert(lines(0).startsWith("KIND"), r.out)
+  assert(lines.exists(l -> l.startsWith("  gate/full")), r.out)
+  assertEq(lines.last, "kind gate varies 1G–21G: split it (gate/…)?")
+  assert(m(home, "kinds").out.contains("fettle/train"), "every owner's without --owner")
+
+@test("e2e new kind: a kind the owner never used prints the line naming its known kinds; a second job does not")
+newKindE2e()
+  val home = learnedHome()
+  defer cleanUp(home)
+  val r = m(home, "submit", "--owner", "sysl", "--kind", "ip3-group", "--", "sleep", "300")
+  assertEq(r.code, 0)
+  assert(
+    r.out.contains(
+      "marshal: new kind \"ip3-group\" for owner sysl (reserving 8G until learned); known: compiler-gate 25G ~6m, gate 26G ~1m"
+    ),
+    r.out
+  )
+  val again = m(home, "submit", "--owner", "sysl", "--kind", "ip3-group", "--", "sleep", "300")
+  assert(!again.out.contains("new kind"), again.out)
+  val spread = m(home, "submit", "--owner", "sysl", "--kind", "gate", "--", "sleep", "300")
+  assert(spread.out.contains("marshal: kind gate varies 1G–21G: split it (gate/…)?"), spread.out)
+  assertEq(m(home, "kill", "--owner", "sysl").code, 0)
+
+@test(
+  "e2e removed: --landing, --quick, --units and --retries are unknown options, train and run-type no commands, exit 2"
+)
+removedE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  for args in [
+    ["run", "--landing", "--", "true"],
+    ["run", "--quick", "--", "true"],
+    ["submit", "--units", "2", "--", "true"],
+    ["submit", "--retries", "2", "--", "true"],
+    ["ls", "--lane", "dev"],
+    ["kill", "--include-landing", "--all"]
+  ]
+    val r = m(home, args*)
+    assertEq(r.code, 2)
+    assert(r.out.contains("unknown option"), r.out)
+  for name in ["train", "run-type", "priority", "groups"]
+    val r = m(home, name, "x")
+    assertEq(r.code, 2)
+    assert(r.out.contains(s"no command `$name`"), r.out)
+
+@test("e2e help: every command marshal --help lists answers its own help, and none is an unknown command")
+everyListedCommandExistsE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val help = m(home, "--help")
+  assertEq(help.code, 0)
+  assert(help.out.startsWith("How marshal learns"), help.out.take(60))
+  val names = help.out.lines.toVector.filter(l -> l.startsWith("  marshal ")).map(l -> l.drop(10).split(" ")(0))
+  assert(names.length >= 20, names.mkString(","))
+  for name in names
+    val own = m(home, name, "--help")
+    assertEq(own.code, 0)
+    assert(own.out.startsWith(s"usage: marshal $name"), own.out)
+    assertEq(m(home, "help", name).out, own.out)
+    if name != "help"
+      val bogus = m(home, name, "--zz-bogus")
+      assert(!bogus.out.contains("no command"), s"$name: ${bogus.out}")

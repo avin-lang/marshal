@@ -47,6 +47,9 @@ import dev.avinlang.marshal.protocol.{
 }
 
 import dev.avinlang.marshal.protocol.{Submitted, Ended, Found, Listing, Status, Done, Killed, Failed, Hi}
+import dev.avinlang.marshal.protocol.{Amend, Rerun, Polite, Kinds}
+import dev.avinlang.marshal.ledger
+import dev.avinlang.marshal.remote
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Evict}
 import dev.avinlang.marshal.takeslot
@@ -122,6 +125,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // a `stop --wait` or `restart --wait` waiting for its moment, with the reply it owes
   var stopWhenIdle: Option[Channel[Reply]] = None
   var restartWhenClear: Option[(string, Channel[Reply])] = None
+  // polite mode as the user last set it by hand (amend.avin)
+  var polite: Option[marshal.PoliteSetting] = None
+  // the remote API while it serves (remote/server.avin)
+  var remoteRun: Option[remote.RemoteRun] = None
   // ---- take-slot.zsh's share (takeslot.avin) ----
   // its directory, where it is shared
   val slots: Option[takeslot.Dir] = takeslot.dirOf(process.env("MARSHAL_TAKE_SLOT_DIR"), config.takeSlot).map(
@@ -279,6 +286,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           )
         )
     Hello -> reply.send(Hi(reportedVersion(), process.pid()))
+    Amend(id, level, mem, deadlineMs, add, label, after, afterAny) -> reply.send(
+      amendJob(self, id, level, mem, deadlineMs, add, label, after, afterAny)
+    )
+    Rerun(id) -> reply.send(rerunJob(self, id))
+    Polite(fraction) -> reply.send(setPolite(self, fraction))
+    Kinds(owner) -> reply.send(Done(ledger.kindsText(learned, owner, settings())))
 
   // The jobs not ended, then the most recently ended.
   listed() -> Vector[JobView]
@@ -309,6 +322,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       running.length,
       queued.length,
       diskFree,
+      politeNow(self).map(marshal.politeText).getOrElse(""),
+      budgetNow(self),
       takeSlotView()
     )
 
@@ -365,6 +380,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       learn.Reservation(spec.mem, "given")
     else learn.reservation(learned, key, settings())
     val dl = deadlines.deadline(spec.deadlineMs, learn.durations(learned, key), config.defaultDeadlineMs)
+    val note = submissionNote(self, owner, spec.kind, key, resv)
     val id = nextId
     nextId += 1
     val t = now()
@@ -375,7 +391,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.eligibleSince = t
     jobs(id) = j
     record("submitted", j)
-    Submitted(viewOf(j))
+    Submitted(viewOf(j), note)
 
   // ---- starting, stopping, ending ----
 
@@ -688,7 +704,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     settleWaiting()
     lookAtTakeSlot()
     val t = now()
-    val cfg = sched.Config(config.budget, config.memFloor, config.killFloor)
+    val cfg = sched.Config(budgetNow(self), config.memFloor, config.killFloor)
     val r = schedReading()
     val res = standing()
     val queued = jobs.values.filter(j -> notStarted(j.state)).map(
@@ -827,18 +843,22 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         continue
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
-      val why = whyOf(
-        sj,
-        j.state,
-        if j.state == "waiting" then firstAfter else None,
-        holdsAll(),
-        r,
-        running,
-        noms,
-        nominations.find(n -> n.id == sj.id),
+      val why = politeWhy(
+        self,
         cfg,
-        blocker,
-        res.map(v -> v.owner)
+        whyOf(
+          sj,
+          j.state,
+          if j.state == "waiting" then firstAfter else None,
+          holdsAll(),
+          r,
+          running,
+          noms,
+          nominations.find(n -> n.id == sj.id),
+          cfg,
+          blocker,
+          res.map(v -> v.owner)
+        )
       )
       if why != j.why
         j.why = why
@@ -881,7 +901,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       reservation,
       evictAfter,
       nominations,
-      jobs.values.toVector.sortBy(j -> j.id)
+      jobs.values.toVector.sortBy(j -> j.id),
+      polite
     )
     marshal.writeAtomic(home + "/" + StateFileName, json.encode(state) + "\n") match
       Ok(_) -> ()
@@ -906,6 +927,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     reservation = s.reservation
     evictAfter = s.evictAfter
     nominations = s.nominations
+    polite = s.polite
     val t = now()
     val mine = resumed && s.pid == process.pid()
     for j in s.jobs
@@ -941,8 +963,29 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     dirty = true
     save()
     val _ = fs.remove(home + "/sock") // the new image binds it again
+    stopRemote() // the new image binds its port again
     val e = process.exec(program, ["daemon", "--resume"]).err.get
     eprintln(s"marshal: cannot restart as $program: ${e.message}; this daemon goes on")
+    startRemote()
+
+  // ---- the remote API ----
+
+  // Starts the remote API where config.json turns it on. It asks this daemon as a client does, by
+  // `FromClient`, its reply channel holding one reply so the daemon never waits on it.
+  startRemote()
+    if !config.remote.enabled then return ()
+    val channel = events
+    remoteRun = remote.start(home, config.remote, request -> asked(channel, request), reportedVersion())
+
+  stopRemote()
+    for r in remoteRun.toList do remote.stop(r)
+    remoteRun = None
+
+// The daemon's reply to `request`, asked as a client asks it; None where the daemon has stopped.
+asked(events: Channel[Message], request: Request) -> Option[Reply]
+  val back = Channel[Reply](1)
+  events.send(FromClient(request, back))
+  back.receive()
 
 // Serves one client: each request line is handed to the daemon's thread and its reply written back.
 // A client that goes away only ends this thread.
@@ -1011,6 +1054,7 @@ run(home: string, resumed: bool = false) -> int
   d.restore(resumed)
   // an earlier image of this daemon (a restart in place) may have left its ticket
   for s in d.slots.toList do s.forgetTickets()
+  d.startRemote()
   spawn(() ->
     loop
       listener.accept() match
@@ -1046,4 +1090,5 @@ run(home: string, resumed: bool = false) -> int
   d.pass()
   d.save()
   d.serve()
+  d.stopRemote()
   0

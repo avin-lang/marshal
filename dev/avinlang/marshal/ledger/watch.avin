@@ -1,0 +1,153 @@
+module dev.avinlang.marshal.ledger
+
+// The conditions `wait --until` blocks on and the filters `events` shows, and how an event of the
+// log is tested against one. The command line reads the event log itself, a complete line at a
+// time, so a reader never slows the daemon.
+import dev.avinlang.json.Json
+
+// The event names a condition may name. An ending (a job's last event) is also named by how it
+// ended: `finished` (exited or killed by a signal), `killed`, `timeout`, `quiet`, `evicted`, `oom`,
+// `lost` or `cancelled`. `preempted` and `evicted` are also written when marshal stops a job it then
+// requeues, followed by `requeued`.
+val EventNames: Vector[string] = [
+  "submitted", "started", "ready", "held", "released", "amended", "stopping", "preempted", "evicted", "requeued",
+  "finished", "killed", "timeout", "quiet", "oom", "lost", "cancelled"
+]
+
+// The outcomes `outcome=` takes.
+val Outcomes: Vector[string] = [
+  "ok", "failed", "signal", "killed", "timeout", "quiet", "evicted", "oom", "lost", "cancelled"
+]
+
+// Which events a condition lets through. Every field narrows: `names` the event names allowed (any
+// when empty), `endings` only a job's ending, `notOk` an ending that is not `ok`, `critical` a
+// critical job's; `kind`, `level` and `outcome` as written; `label` text the job's label contains.
+data Filter(
+    names: Vector[string] = [],
+    endings: bool = false,
+    notOk: bool = false,
+    critical: bool = false,
+    kind: Option[string] = None,
+    level: Option[string] = None,
+    outcome: Option[string] = None,
+    label: Option[string] = None
+)
+
+// What a wait waits for: nothing running or queued; every one of some jobs ended; or an event the
+// filter lets through.
+data Condition
+  IsIdle
+  JobsEnded(ids: Vector[long])
+  Matching(filter: Filter)
+
+val Grammar: string = """
+Conditions of wait --until, and filters of events:
+  idle                 nothing running, queued or waiting (wait only; at once if already so)
+  job=<id>[,<id>...]   every one of those jobs has ended (wait only; at once if all have)
+  ended                a job ended, however
+  failed               a job ended any way but exiting 0
+  critical-done        a critical job ended
+  <event>              an event by its name: submitted, started, ready, held, released, amended,
+                       stopping, preempted, evicted, requeued, finished, killed, timeout, quiet, oom,
+                       lost, cancelled
+  any                  any event (events only)
+Narrow any of these but idle and job= with filters after a colon, separated by commas: kind=<k>,
+level=<critical|urgent|normal|low>, outcome=<ok|failed|signal|killed|timeout|quiet|evicted|oom|lost|cancelled>
+(endings only), and label=<text> (the job's label contains text; last, and it takes the rest, commas
+too). --since <t> looks back over the events already logged: t is a job id (that job's events and
+every later one), a time ago such as 90s, 10m, 2h or 1d, or @<milliseconds since 1970>. Without it,
+events prints every logged event and wait --until waits for one logged after it asks.\
+"""
+
+// The condition `text` writes, or why it writes none. `forWait` allows `idle` and `job=`; `events`
+// allows `any` instead.
+parseCondition(text: string, forWait: bool) -> Result[Condition, string]
+  val t = text.trim
+  if t == "idle"
+    return if forWait then Ok(IsIdle) else Err("idle is a condition of wait --until, not a filter of events")
+  if t.startsWith("job=")
+    if !forWait then return Err("job= is a condition of wait --until, not a filter of events")
+    val words = t.drop(4).split(",").map(w -> w.trim).toVector
+    if words.isEmpty || !words.forall(w -> w.toLongOption().exists(n -> n >= 1)) then return Err(
+      s"job= takes job ids such as job=3,4, not `${t.drop(4)}`"
+    )
+    return Ok(JobsEnded(words.map(w -> w.toLong())))
+  val colon = t.indexOf(":")
+  val (head, rest) = if colon >= 0 then (t.take(colon), t.drop(colon + 1)) else (t, "")
+  var f = head match
+    "ended" -> Filter([], true)
+    "failed" -> Filter([], true, true)
+    "critical-done" -> Filter([], true, false, true)
+    "any" -> if forWait then return Err(
+      "any is a filter of events; wait --until waits for something named"
+    ) else Filter()
+    name if EventNames.contains(name) -> Filter([name])
+    _ -> return Err(s"`$head` is not a condition; see marshal help events")
+  var r = rest
+  while r.nonEmpty
+    if r.startsWith("label=")
+      f = Filter(f.names, f.endings, f.notOk, f.critical, f.kind, f.level, f.outcome, Some(r.drop(6)))
+      break
+    val comma = r.indexOf(",")
+    val (part, next) = if comma >= 0 then (r.take(comma), r.drop(comma + 1)) else (r, "")
+    r = next
+    val eq = part.indexOf("=")
+    if eq < 0 then return Err(s"`$part` is not a filter: give kind=, level=, outcome= or label=")
+    val (key, value) = (part.take(eq).trim, part.drop(eq + 1).trim)
+    if value.isEmpty then return Err(s"$key= needs a value")
+    key match
+      "kind" -> f = Filter(f.names, f.endings, f.notOk, f.critical, Some(value), f.level, f.outcome, f.label)
+      "level" ->
+        if !["critical", "urgent", "normal", "low"].contains(value) then return Err(s"no level `$value`")
+        f = Filter(f.names, f.endings, f.notOk, f.critical, f.kind, Some(value), f.outcome, f.label)
+      "outcome" ->
+        if !Outcomes.contains(value) then return Err(s"no outcome `$value`: give one of ${Outcomes.mkString(", ")}")
+        if !(f.endings || f.names.isEmpty) then return Err("outcome= narrows ended, failed, critical-done and any")
+        f = Filter(f.names, true, f.notOk, f.critical, f.kind, f.level, Some(value), f.label)
+      _ -> return Err(s"`$key` is not a filter: give kind=, level=, outcome= or label=")
+  Ok(Matching(f))
+
+// Whether event `ev` (one line of the log, parsed) passes filter `f`.
+eventMatches(f: Filter, ev: Json) -> bool
+  val name = str(ev, "event")
+  val ending = str(ev, "state") == "ended"
+  if f.names.nonEmpty && !f.names.contains(name) then return false
+  if f.endings && !ending then return false
+  val how = howWord(str(ev, "outcome"), ev.get("code").flatMap(v -> v.asLong).getOrElse(0))
+  if f.notOk && how == "ok" then return false
+  if f.critical && str(ev, "level") != "critical" then return false
+  if f.kind.exists(k -> str(ev, "kind") != k) then return false
+  if f.level.exists(l -> str(ev, "level") != l) then return false
+  if f.outcome.exists(o -> how != o) then return false
+  if f.label.exists(l -> !str(ev, "label").contains(l)) then return false
+  true
+
+// Where `--since` starts looking back: at the first event of a job, or at a wall clock instant.
+data Since
+  FromJob(id: long)
+  FromTime(ms: long)
+
+// The start `--since` writes, given the time `nowMs`: a job id, a time ago (`90s`, `10m`, `2h`,
+// `1d`), or `@<milliseconds since 1970>`.
+parseEventSince(text: string, nowMs: long) -> Result[Since, string]
+  val bad = s"--since takes a job id, a time ago such as 10m or 1d, or @<milliseconds>, not `$text`"
+  if text.startsWith("@") then return text.drop(1).toLongOption().filter(n -> n >= 0).map(n -> FromTime(n)).okOr(bad)
+  if text.nonEmpty && text.chars.forall(c -> '0' <= c <= '9') then return text.toLongOption().filter(
+    n -> n >= 1
+  ).map(n -> FromJob(n)).okOr(bad)
+  val scale: long = if text.isEmpty then 0 else text.last match
+    's' -> 1000
+    'm' -> 60000
+    'h' -> 3600000
+    'd' -> 86400000
+    _ -> 0
+  if scale == 0 then return Err(bad)
+  text.dropRight(1).toLongOption().filter(n -> n >= 1 && n <= nowMs / scale).map(n -> FromTime(nowMs - n * scale)).okOr(
+    bad
+  )
+
+// Whether event `ev` is at or after `since`; `reached` says the job of a `FromJob` was already seen
+// earlier in the log, and the answer says so for the next event.
+pastSince(since: Since, ev: Json, reached: bool) -> bool = since match
+  FromTime(ms) -> ev.get("ts").flatMap(v -> v.asLong).getOrElse(0) >= ms
+  FromJob(id) -> reached || ev.get("id").flatMap(v -> v.asLong) == Some(id)

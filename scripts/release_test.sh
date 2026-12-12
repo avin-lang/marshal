@@ -1,8 +1,8 @@
 #!/bin/sh
 # Tests scripts/release.sh: a copy of it runs in a private git repository holding this tree's
-# avin.hocon, .gitignore and tracked stock files, with a stub in place of the compiler
+# avin.hocon, .gitignore and tracked share/marshal files, with a stub in place of the compiler
 # (release_stub.sh), so nothing is built and no daemon, tag, release or formula is involved.
-# A file under stock/ that git does not track is never in the tarball: an ignored one (a build
+# A file under share/marshal/ that git does not track is never in the tarball: an ignored one (a build
 # cache, which leaves the tree clean) is left out, and one git would report makes the script refuse.
 # The script also refuses a version that is not avin.hocon's, an executable that says another
 # version, a build that fails, a staging directory with a file too many, and an --out inside the
@@ -33,7 +33,7 @@ tree() {
     cp "$here/release.sh" "$tree/scripts/release.sh"
     cp "$here/release_stub.sh" "$work/$1/stub.sh"
     chmod +x "$work/$1/stub.sh"
-    (cd "$root" && git ls-files -z stock | xargs -0 tar -cf -) | tar -xf - -C "$tree"
+    (cd "$root" && git ls-files -z share/marshal | xargs -0 tar -cf -) | tar -xf - -C "$tree"
     g -C "$tree" init -q
     g -C "$tree" add -A
     g -C "$tree" commit -q -m tree
@@ -56,28 +56,28 @@ refused() {
     [ -z "$(ls "$out"/*.tar.gz 2>/dev/null)" ] || fail "$1: a tarball was written"
 }
 
-# What the tarball of the tree NAME must list: bin/marshal and its tracked stock files.
+# What the tarball of the tree NAME must list: bin/marshal and its tracked share/marshal files.
 wanted() {
     {
         echo "marshal-$2/bin/marshal"
-        g -C "$work/$1/tree" ls-files stock | sed "s|^stock/|marshal-$2/share/marshal/|"
+        g -C "$work/$1/tree" ls-files share/marshal | sed "s|^share/marshal/|marshal-$2/share/marshal/|"
     } | LC_ALL=C sort
 }
 
-# An ignored build cache under stock/, beside a step's source and at the top, is left out.
+# An ignored build cache under share/marshal/, in a subdirectory and at the top, is left out.
 tree ignored
-mkdir -p "$tree/stock/steps/git/.avin/build" "$tree/stock/.avin"
-printf 'a build cache\n' > "$tree/stock/steps/git/.avin/build/main.o"
-printf 'a build cache\n' > "$tree/stock/.avin/index"
+mkdir -p "$tree/share/marshal/sub/.avin/build" "$tree/share/marshal/.avin"
+printf 'a build cache\n' > "$tree/share/marshal/sub/.avin/build/main.o"
+printf 'a build cache\n' > "$tree/share/marshal/.avin/index"
 release ignored "$version"
 [ "$got" = 0 ] || fail "ignored: exit status $got, wanted 0"
 tarball="$out/marshal-$version-darwin-arm64.tar.gz"
 if [ -f "$tarball" ]; then
     tar -tzf "$tarball" | grep -v '/$' | LC_ALL=C sort > "$work/ignored/listed"
     wanted ignored "$version" > "$work/ignored/wanted"
-    diff "$work/ignored/wanted" "$work/ignored/listed" || fail "ignored: the tarball's files are not the tracked stock files and bin/marshal"
-    grep -q '/\.avin/' "$work/ignored/listed" && fail "ignored: an untracked file under stock/ is in the tarball"
-    grep -q "share/marshal/steps/git/main.avin" "$work/ignored/listed" || fail "ignored: a tracked stock file is missing"
+    diff "$work/ignored/wanted" "$work/ignored/listed" || fail "ignored: the tarball's files are not the tracked share/marshal files and bin/marshal"
+    grep -q '/\.avin/' "$work/ignored/listed" && fail "ignored: an untracked file under share/marshal/ is in the tarball"
+    grep -q "share/marshal/train.zsh" "$work/ignored/listed" || fail "ignored: a tracked share file is missing"
     sha=$(shasum -a 256 "$tarball" | sed 's/ .*//')
     said ignored "^sha256: $sha\$"
     said ignored "sha256 \"$sha\""
@@ -97,15 +97,15 @@ said ignored "marshal restart"
 
 # An untracked file git reports makes the tree unclean: refused before anything is built.
 tree untracked
-printf 'not committed\n' > "$tree/stock/steps/extra.avin"
+printf 'not committed\n' > "$tree/share/marshal/extra.zsh"
 release untracked "$version"
 refused untracked 01-tree
-said untracked "stock/steps/extra.avin"
+said untracked "share/marshal/extra.zsh"
 grep -q "^step 03-build" "$work/untracked/said" && fail "untracked: it built an unclean tree"
 
-# So does a tracked stock file that was changed.
+# So does a tracked share file that was changed.
 tree changed
-printf '\n' >> "$tree/stock/types/train.job"
+printf '\n' >> "$tree/share/marshal/train.zsh"
 release changed "$version"
 refused changed 01-tree
 
@@ -141,7 +141,7 @@ release build "$version" fail
 refused build 03-build
 said build "stub: the build failed"
 
-# A file in the staging directory that is neither bin/marshal nor a tracked stock file.
+# A file in the staging directory that is neither bin/marshal nor a tracked share file.
 tree extra
 release extra "$version" extra
 refused extra 06-files

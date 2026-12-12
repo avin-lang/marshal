@@ -1,0 +1,215 @@
+module tests
+
+// Polite mode's pure parts: the polite memory budget, the fraction's parsing and its words, the
+// schedule's windows and how a setting by hand overrides them, and config.json's validation.
+import avin.time
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{PoliteNow, PoliteSetting, PoliteWindow}
+
+val pG: long = 1024 * 1024 * 1024
+
+// The wall clock at `hh:mm` on 2026-11-`day` in UTC: the 16th is a Monday.
+pAt(day: int, h: int, mi: int) -> long =
+  time.Zoned(time.dateTime(2026, 11, day, h, mi), time.minutes(0), time.utc).toInstant.epochMillis
+
+// A working week's window: Monday to Friday, 08:00 to 16:05, at three quarters.
+val pWeek: PoliteWindow = PoliteWindow([1, 2, 3, 4, 5], 8 * 60, 16 * 60 + 5, 0.75, "16:05")
+
+@test("the polite budget is the fraction of the full memory budget, rounded down to a mebibyte; unlimited stays so")
+politeBudgetMemory()
+  assertEq(marshal.politeBudget(56 * pG, 0.75), 42 * pG)
+  assertEq(marshal.politeBudget(long.MaxValue, 0.5), long.MaxValue)
+  assertEq(marshal.politeBudget(10, 0.5), long(10))
+
+@test("a fraction is a decimal or a ratio above 0 and at most 1; anything else is refused, saying so")
+politeFractions()
+  for (text, f) in [
+    ("0.75", 0.75),
+    ("3/4", 0.75),
+    (".5", 0.5),
+    ("1", 1.0),
+    ("1.0", 1.0),
+    (" 0.25 ", 0.25),
+    ("2/3", 2.0 / 3.0)
+  ]
+    assertEq(marshal.parseFraction(text), Ok(f))
+  for text in [
+    "0",
+    "0.0",
+    "0/4",
+    "1.5",
+    "5/4",
+    "-0.5",
+    "abc",
+    "",
+    "3/0",
+    "1/2/3",
+    "1e-1",
+    "nan",
+    "inf",
+    "3/",
+    "/4",
+    "0.7.5"
+  ]
+    val r = marshal.parseFraction(text)
+    assert(r.isErr, text)
+    assert(r.err.get.contains("is not a fraction"), r.err.get)
+  assert(marshal.checkFraction(0.0).isErr)
+  assert(marshal.checkFraction(1.0000001).isErr)
+  assertEq(marshal.checkFraction(1.0), Ok(1.0))
+  val zero = 0.0
+  assert(marshal.checkFraction(zero / zero).isErr)
+  assert(marshal.checkFraction(real.PositiveInfinity).isErr)
+
+@test("a fraction is shown as a vulgar fraction where it is a half, third or quarter, else as its number")
+politeFractionText()
+  assertEq(marshal.fractionText(0.75), "¾")
+  assertEq(marshal.fractionText(0.5), "½")
+  assertEq(marshal.fractionText(2.0 / 3.0), "⅔")
+  assertEq(marshal.fractionText(1.0 / 3.0), "⅓")
+  assertEq(marshal.fractionText(0.25), "¼")
+  assertEq(marshal.fractionText(0.6), "0.6")
+  assertEq(marshal.fractionText(0.667), "0.667")
+  assertEq(marshal.fractionText(1.0), "1")
+  assertEq(marshal.politeText(PoliteNow(0.75, "")), "polite ¾")
+  assertEq(marshal.politeText(PoliteNow(0.75, "16:05")), "polite ¾ (schedule until 16:05)")
+
+@test("marshal polite prints the state it leaves: the polite memory budget of the full one, or the whole budget")
+politeLines()
+  assertEq(marshal.politeLine(Some(PoliteNow(0.75, "")), 56 * pG), "polite ¾: 42G of 56G memory")
+  assertEq(marshal.politeLine(None, 56 * pG), "polite off: 56G memory")
+  assertEq(marshal.politeLine(Some(PoliteNow(0.5, "")), long.MaxValue), "polite ½: unlimited of unlimited memory")
+
+@test("a window is in force from its start to just before its end, on its days only")
+politeWindowBounds()
+  val sched = [pWeek]
+  // Monday
+  assert(marshal.activeWindow(sched, pAt(16, 8, 0), time.utc).isDefined)
+  assert(marshal.activeWindow(sched, pAt(16, 16, 4), time.utc).isDefined)
+  assert(marshal.activeWindow(sched, pAt(16, 16, 5), time.utc).isEmpty)
+  assert(marshal.activeWindow(sched, pAt(16, 7, 59), time.utc).isEmpty)
+  // Friday the 20th, Saturday the 21st, Sunday the 15th
+  assert(marshal.activeWindow(sched, pAt(20, 12, 0), time.utc).isDefined)
+  assert(marshal.activeWindow(sched, pAt(21, 12, 0), time.utc).isEmpty)
+  assert(marshal.activeWindow(sched, pAt(15, 12, 0), time.utc).isEmpty)
+  // each day's occurrence has a key of its own
+  assert(
+    marshal.activeWindow(
+      sched,
+      pAt(16, 9, 0),
+      time.utc
+    ).get.0 != marshal.activeWindow(sched, pAt(17, 9, 0), time.utc).get.0
+  )
+  assertEq(
+    marshal.activeWindow(sched, pAt(16, 9, 0), time.utc).get.0,
+    marshal.activeWindow(sched, pAt(16, 15, 0), time.utc).get.0
+  )
+  // the schedule reads the zone it is given: 07:30 UTC is 08:30 an hour east
+  assert(marshal.activeWindow(sched, pAt(16, 7, 30), time.fixedZone(time.minutes(60))).isDefined)
+  assert(marshal.activeWindow([], pAt(16, 9, 0), time.utc).isEmpty)
+
+@test("an overnight window belongs to the day it begins on and runs into the next")
+politeOvernight()
+  val night = [PoliteWindow([1], 22 * 60, 6 * 60, 0.5, "06:00")]
+  assert(marshal.activeWindow(night, pAt(16, 23, 0), time.utc).isDefined)
+  assert(marshal.activeWindow(night, pAt(17, 5, 59), time.utc).isDefined)
+  assertEq(
+    marshal.activeWindow(night, pAt(16, 23, 0), time.utc).get.0,
+    marshal.activeWindow(night, pAt(17, 5, 0), time.utc).get.0
+  )
+  assert(marshal.activeWindow(night, pAt(17, 6, 0), time.utc).isEmpty)
+  // Sunday night is not Monday's, and Tuesday night is not either
+  assert(marshal.activeWindow(night, pAt(16, 5, 0), time.utc).isEmpty)
+  assert(marshal.activeWindow(night, pAt(17, 23, 0), time.utc).isEmpty)
+  // a window to 24:00 ends at midnight
+  val evening = [PoliteWindow([1], 18 * 60, 1440, 0.5, "24:00")]
+  assert(marshal.activeWindow(evening, pAt(16, 23, 59), time.utc).isDefined)
+  assert(marshal.activeWindow(evening, pAt(17, 0, 0), time.utc).isEmpty)
+  // where windows overlap, the first listed holds
+  val two = [PoliteWindow([1], 8 * 60, 12 * 60, 0.5, "12:00"), pWeek]
+  assertEq(marshal.politeAt(two, None, pAt(16, 9, 0), time.utc), Some(PoliteNow(0.5, "12:00")))
+  assertEq(marshal.politeAt(two, None, pAt(16, 13, 0), time.utc), Some(PoliteNow(0.75, "16:05")))
+
+@test("inside a window marshal is polite at its fraction, and outside every window it is not")
+politeScheduled()
+  val sched = [pWeek]
+  assertEq(marshal.politeAt(sched, None, pAt(16, 9, 0), time.utc), Some(PoliteNow(0.75, "16:05")))
+  assertEq(marshal.politeAt(sched, None, pAt(16, 17, 0), time.utc), None)
+  assertEq(marshal.politeAt([], None, pAt(16, 9, 0), time.utc), None)
+
+@test("a polite off inside a window holds until the window ends, and the next window is polite again")
+politeOffInsideWindow()
+  val sched = [pWeek]
+  val off = marshal.settingAt(sched, 0.0, pAt(16, 10, 0), time.utc)
+  assertEq(marshal.politeAt(sched, Some(off), pAt(16, 11, 0), time.utc), None)
+  assertEq(marshal.politeAt(sched, Some(off), pAt(16, 16, 4), time.utc), None)
+  assertEq(marshal.politeAt(sched, Some(off), pAt(16, 17, 0), time.utc), None)
+  assertEq(marshal.politeAt(sched, Some(off), pAt(17, 9, 0), time.utc), Some(PoliteNow(0.75, "16:05")))
+
+@test("a fraction set inside a window overrides the schedule's until the window ends, and marshal is then not polite")
+politeFractionInsideWindow()
+  val sched = [pWeek]
+  val half = marshal.settingAt(sched, 0.5, pAt(16, 10, 0), time.utc)
+  assertEq(marshal.politeAt(sched, Some(half), pAt(16, 11, 0), time.utc), Some(PoliteNow(0.5, "")))
+  assertEq(marshal.politeAt(sched, Some(half), pAt(16, 17, 0), time.utc), None)
+  assertEq(marshal.politeAt(sched, Some(half), pAt(17, 9, 0), time.utc), Some(PoliteNow(0.75, "16:05")))
+
+@test("a setting made outside every window holds outside them, and each window that begins after it overrides it")
+politeOutsideWindows()
+  val sched = [pWeek]
+  // Saturday
+  val half = marshal.settingAt(sched, 0.5, pAt(21, 12, 0), time.utc)
+  assertEq(half, PoliteSetting(0.5, ""))
+  assertEq(marshal.politeAt(sched, Some(half), pAt(21, 13, 0), time.utc), Some(PoliteNow(0.5, "")))
+  assertEq(marshal.politeAt(sched, Some(half), pAt(23, 9, 0), time.utc), Some(PoliteNow(0.75, "16:05")))
+  assertEq(marshal.politeAt(sched, Some(half), pAt(23, 17, 0), time.utc), Some(PoliteNow(0.5, "")))
+  val off = marshal.settingAt(sched, 0.0, pAt(21, 12, 0), time.utc)
+  assertEq(marshal.politeAt(sched, Some(off), pAt(21, 13, 0), time.utc), None)
+  assertEq(marshal.politeAt(sched, Some(off), pAt(23, 9, 0), time.utc), Some(PoliteNow(0.75, "16:05")))
+  // with no schedule a setting simply holds
+  assertEq(marshal.politeAt([], Some(PoliteSetting(0.75, "")), pAt(16, 9, 0), time.utc), Some(PoliteNow(0.75, "")))
+  assertEq(marshal.politeAt([], Some(PoliteSetting(0.0, "")), pAt(16, 9, 0), time.utc), None)
+
+@test("days are names and ranges of them, a range may wrap past Sunday, and anything else is refused")
+politeDays()
+  assertEq(marshal.parseDays("mon-fri"), Some([1, 2, 3, 4, 5]))
+  assertEq(marshal.parseDays("sat,sun"), Some([6, 7]))
+  assertEq(marshal.parseDays("mon-wed,fri"), Some([1, 2, 3, 5]))
+  assertEq(marshal.parseDays("fri-mon"), Some([1, 5, 6, 7]))
+  assertEq(marshal.parseDays("Mon, Tue"), Some([1, 2]))
+  assertEq(marshal.parseDays("wed"), Some([3]))
+  assertEq(marshal.parseDays("mon-mon"), Some([1]))
+  for bad in ["", "monday", "mon-", "mon-fri-sat", "xyz", "mon,,tue"]
+    assertEq(marshal.parseDays(bad), None)
+  assertEq(marshal.parseClock("08:00", false), Some(480))
+  assertEq(marshal.parseClock("23:59", false), Some(1439))
+  assertEq(marshal.parseClock("24:00", true), Some(1440))
+  for bad in ["24:00", "8:00", "08:60", "25:00", "0800", "08:0", "aa:bb", ""]
+    assertEq(marshal.parseClock(bad, false), None)
+
+@test("config.json's polite_schedule reads into windows, and a bad one is refused in config.json's words")
+politeConfig()
+  val c = marshal.readConfig(
+    "{\"polite_schedule\": [{\"days\": \"mon-fri\", \"from\": \"08:00\", \"until\": \"16:05\", \"fraction\": 0.75}, {\"from\": \"22:00\", \"until\": \"06:00\"}]}",
+    0
+  ).ok.get
+  assertEq(c.politeSchedule, [pWeek, PoliteWindow([1, 2, 3, 4, 5, 6, 7], 22 * 60, 6 * 60, 0.75, "06:00")])
+  assertEq(marshal.readConfig("{}", 0).ok.get.politeSchedule, Vector[PoliteWindow]())
+  val refused = (text: string, why: string) ->
+    val r = marshal.readConfig("{\"polite_schedule\": " + text + "}", 0)
+    assert(r.isErr, text)
+    assert(r.err.get.contains(why), r.err.get)
+  refused("{}", "is an array of windows")
+  refused("[3]", "window 1 is an object")
+  refused("[{\"from\": \"08:00\", \"until\": \"16:00\", \"at\": 1}]", "window 1: no setting `at`")
+  refused("[{\"days\": \"mon-xyz\", \"from\": \"08:00\", \"until\": \"16:00\"}]", "window 1: `days` is days")
+  refused("[{\"from\": \"8:00\", \"until\": \"16:00\"}]", "window 1: `from` is a local time")
+  refused("[{\"until\": \"16:00\"}]", "window 1: `from` is a local time")
+  refused("[{\"from\": \"08:00\", \"until\": \"25:00\"}]", "window 1: `until` is a local time")
+  refused("[{\"from\": \"08:00\"}]", "window 1: `until` is a local time")
+  refused("[{\"from\": \"08:00\", \"until\": \"08:00\"}]", "the same time")
+  refused("[{\"from\": \"08:00\", \"until\": \"16:00\", \"fraction\": 0}]", "`fraction` is a number above 0")
+  refused("[{\"from\": \"08:00\", \"until\": \"16:00\", \"fraction\": 1.5}]", "`fraction` is a number above 0")
+  refused("[{\"from\": \"08:00\", \"until\": \"16:00\"}, {\"from\": \"x\", \"until\": \"16:00\"}]", "window 2")

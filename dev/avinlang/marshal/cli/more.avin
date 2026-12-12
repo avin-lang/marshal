@@ -1,0 +1,560 @@
+module dev.avinlang.marshal.cli
+
+// The commands that read marshal's records or change a job after it was submitted: `kinds`,
+// `history`, `stats`, `grep`, `events`, `wait --until`, `amend`, `rerun`, `clean` and `polite`.
+// `history`, `stats`, `grep`, `events`, `wait --until` and `clean` read the files in marshal's home
+// themselves (the event log, the job logs, the saved state), so they need no daemon.
+import avin.fs
+import avin.fs.File
+import avin.io.ErrorKind
+import avin.io.IoError
+import avin.threads
+import avin.time
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{GrepSpec, grepMatcher, grepLines}
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.ledger
+import dev.avinlang.marshal.ledger.{Condition, IsIdle, JobsEnded, Matching, Query, Since}
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{JobView, Request}
+import dev.avinlang.marshal.protocol.{Submitted, Found, Status, Done, Failed}
+
+// The options of `grep`.
+val GrepOptions: string = """
+Options of grep (the log is read directly, as tail reads it: a running job and an ended one are
+searched alike, and no daemon is needed; the log is read a line at a time, never held whole):
+  -i          upper and lower case are the same
+  -F          the pattern is literal text, not a regular expression
+  -v          print the lines that do not match
+  -n          put each line's number before it: N: for a match, N- for a line of context
+  -c          print only the number of matching lines
+  -m <n>      stop after n matching lines (the context after the last is still printed)
+  -A <n>      also print n lines after each match
+  -B <n>      also print n lines before each match
+  -C <n>      -A n and -B n; -A and -B win over -C; groups that do not touch are parted by --
+  --last <n>  search only the last n lines of the log (line numbers stay the log's own)
+  --          the id and pattern follow; a pattern that begins with - goes after it
+
+Exits 0 when a line matched, 1 when none did, 2 on an error: an unknown job, no log, a pattern
+that is not a regular expression, a bad option, or a line on which the pattern backtracks past the
+regular expression step budget (the search stops there; the message names the line).\
+"""
+
+// The options of `history` and `stats`.
+val Queries: string = """
+Options of history and stats (both read the event log, events.v7.jsonl; no daemon is needed):
+  --owner <o>     only jobs of this owner
+  --kind <k>      only jobs of this kind, exactly (gate and gate/full are two kinds here)
+  --level <l>     only jobs of this level: critical, urgent, normal or low
+  --label <text>  only jobs whose label contains text
+  --since <t>     only jobs that ended in the last t (90m, 2h, 3d, 1w) or since a local date
+                  (2026-11-07, 2026-11-07T14:30; Z or +02:00 makes it that instant)
+  --json          one JSON object
+  --failed        history only: jobs that did not exit 0
+  --limit <n>     history only: at most n jobs (20)
+history's OUTCOME is ok, failed (another exit), signal, killed, timeout, quiet, evicted, oom,
+cancelled or lost; EXIT is the status wait exits with. stats has one row per learning key.\
+"""
+
+// What `amend` changes.
+val AmendText: string = """
+  --level <l>       critical, urgent, normal or low; a running job's level changes whom it is
+                    preempted and evicted before
+  --mem <size>      the reservation, exactly (a job that has not started)
+  --deadline <t>    a new deadline, from the job's start; +t adds t to the one it has. A running
+                    job's new deadline must still be ahead of it
+  --label <text>    a new label
+  --after <ids>     the jobs it waits for instead (not started and not held; `none` for none);
+                    --after-ok and --after-any as on submit
+Each value is checked as submit checks it, and a refusal changes nothing. Each amend is logged as
+an `amended` event naming each change.\
+"""
+
+// What `polite` does.
+val PoliteText: string = """
+Polite mode admits jobs against only a fraction of the memory budget, a decimal or a ratio (0.5,
+3/4); running jobs go on, and a job bigger than the polite budget waits (ls: polite: blocked …).
+config.json's polite_schedule makes marshal polite by the clock, in local time:
+  "polite_schedule": [{"days": "mon-fri", "from": "08:00", "until": "16:05", "fraction": 0.75}]
+A setting made by hand inside a window holds until the window ends. status shows the mode.\
+"""
+
+// The event log's path.
+eventsFile() -> string = home() + "/" + daemon.EventsFileName
+
+// ---- kinds ----
+
+kinds(args: Vector[string]) -> int
+  val owner = args match
+    [] -> ""
+    ["--owner", o] -> marshal.checkOwner(o) match
+      Ok(x) -> x
+      Err(e) -> return complain(s"marshal: $e")
+    ["--owner"] -> return complain("marshal: --owner needs a value")
+    [word, _*] -> return complain(unknownOption(word))
+  simple(Request.Kinds(owner))
+
+// ---- history and stats ----
+
+// The query `history` or `stats` (`command`) asks for, with `history`'s limit and whether JSON is
+// wanted, or why the arguments ask for none. `nowMs` and `zone` read `--since`.
+parseQuery(command: string, args: Vector[string], nowMs: long, zone: time.Zone) -> Result[(Query, int, bool), string]
+  var q = Query()
+  var limit = 20
+  var asJson = false
+  var i = 0
+  while i < args.length
+    val word = args(i)
+    val needsValue = ["--owner", "--kind", "--level", "--label", "--since", "--limit"].contains(word)
+    if needsValue && i + 1 >= args.length then return Err(s"$word needs a value")
+    val value = if needsValue then args(i + 1) else ""
+    word match
+      "--json" -> asJson = true
+      "--owner" -> q = Query(value, q.kind, q.level, q.label, q.since, q.failed)
+      "--kind" -> q = Query(q.owner, value, q.level, q.label, q.since, q.failed)
+      "--level" ->
+        if !protocol.Levels.contains(value) then return Err(s"no level `$value`")
+        q = Query(q.owner, q.kind, value, q.label, q.since, q.failed)
+      "--label" -> q = Query(q.owner, q.kind, q.level, value, q.since, q.failed)
+      "--since" ->
+        val t = ledger.parseSince(value, nowMs, zone).okOr(
+          s"--since is a time ago such as 90m, 2h or 3d, or a date such as 2026-11-07 or 2026-11-07T14:30, not `$value`"
+        )?
+        q = Query(q.owner, q.kind, q.level, q.label, Some(t), q.failed)
+      "--failed" if command == "history" -> q = Query(q.owner, q.kind, q.level, q.label, q.since, true)
+      "--limit" if command == "history" ->
+        limit = value.toIntOption().filter(n -> n >= 1).okOr(s"--limit is a number of jobs, not `$value`")?
+      _ -> return Err(unknownOption(word).drop("marshal: ".charCount))
+    if needsValue then i += 1
+    i += 1
+  Ok((q, limit, asJson))
+
+// `history` and `stats`: read the event log and print.
+accounts(command: string, args: Vector[string]) -> int
+  val zone = time.localZone()
+  val (q, limit, asJson) = parseQuery(command, args, time.now().epochMillis, zone) match
+    Ok(x) -> x
+    Err(e) -> return complain(s"marshal: $e")
+  val l = ledger.readLedger(eventsFile())
+  val ends = l.ends.toVector
+  if command == "history"
+    val jobs = ledger.selectEnded(ends, q, limit)
+    println(if asJson then ledger.historyJson(jobs, l.unreadable).render else ledger.historyListing(jobs, zone))
+  else
+    val rows = ledger.keyStats(ends, q)
+    println(if asJson then ledger.statsJson(rows, l.unreadable).render else ledger.statsListing(rows))
+  if l.unreadable > 0 && !asJson then eprintln(
+    s"marshal: ${l.unreadable} lines of the event log are not events; skipped"
+  )
+  0
+
+// ---- grep ----
+
+// `grep [options] <id> <pattern>`: the lines of a job's log that match, read straight from the log
+// as `tail` does, so a running job and an ended one are searched alike and no daemon is needed.
+// Exits as grep does: 0 when a line matched, 1 when none did, 2 when the search could not be made.
+grep(args: Vector[string]) -> int
+  var ignoreCase = false
+  var invert = false
+  var numbers = false
+  var countOnly = false
+  var fixed = false
+  var maxMatches: Option[long] = None
+  var before: Option[int] = None
+  var after: Option[int] = None
+  var context: Option[int] = None
+  var last: Option[long] = None
+  val words = Buffer[string]()
+  var i = 0
+  var optionsOver = false
+  while i < args.length
+    val word = args(i)
+    if optionsOver || !word.startsWith("-") || word == "-"
+      words.addOne(word)
+    else
+      word match
+        "--" -> optionsOver = true
+        "-i" -> ignoreCase = true
+        "-v" -> invert = true
+        "-n" -> numbers = true
+        "-c" -> countOnly = true
+        "-F" -> fixed = true
+        "-m" | "--last" ->
+          i += 1
+          if i >= args.length then return complain(s"marshal: grep: $word needs a number")
+          args(i).toLongOption() match
+            Some(n) if n >= 0 -> if word == "-m" then maxMatches = Some(n) else last = Some(n)
+            _ -> return complain(s"marshal: grep: `${args(i)}` is not a number for $word")
+        "-A" | "-B" | "-C" ->
+          i += 1
+          if i >= args.length then return complain(s"marshal: grep: $word needs a number of lines")
+          args(i).toIntOption() match
+            Some(n) if n >= 0 ->
+              if word == "-A" then after = Some(n) elif word == "-B" then before = Some(n) else context = Some(n)
+            _ -> return complain(s"marshal: grep: `${args(i)}` is not a number of lines for $word")
+        _ -> return complain(s"marshal: grep: unknown option `$word`; use -- before a pattern that begins with -")
+    i += 1
+  if words.length != 2 then return complain("marshal: grep takes a job id and a pattern")
+  val job = words(0).toLongOption() match
+    Some(n) -> n
+    None -> return complain(s"marshal: `${words(0)}` is not a job id")
+  val hit = grepMatcher(words(1), fixed, ignoreCase) match
+    Ok(h) -> h
+    Err(e) -> return complain(s"marshal: grep: `${words(1)}` is not a pattern: $e")
+  val spec = GrepSpec(
+    invert,
+    numbers,
+    countOnly,
+    maxMatches,
+    before.getOrElse(context.getOrElse(0)),
+    after.getOrElse(context.getOrElse(0))
+  )
+  val log = s"${home()}/jobs/$job.log"
+  val f = fs.open(log) match
+    Ok(f) -> f
+    Err(IoError(ErrorKind.NotFound, _, _)) -> return complain(s"marshal: job $job has no log")
+    Err(e) -> return complain(s"marshal: $log: ${e.message}")
+  // `--last N` skips all but the last N lines: one pass to count them, then the search.
+  var skip: long = 0
+  for keep in last.toList
+    var total: long = 0
+    loop
+      f.readLine() match
+        Ok(Some(_)) -> total += 1
+        Ok(None) -> break
+        Err(e) -> return complain(s"marshal: $log: ${e.message}")
+    skip = if total > keep then total - keep else 0
+    f.seek(0) match
+      Ok(_) -> ()
+      Err(e) -> return complain(s"marshal: $log: ${e.message}")
+  var n: long = 0
+  while n < skip
+    val _ = f.readLine() // a line that cannot be read is skipped as the others are
+    n += 1
+  val result = grepLines(
+    () -> f.readLine().mapErr(e -> s"marshal: $log: ${e.message}"),
+    skip + 1,
+    hit,
+    spec,
+    l -> println(l)
+  )
+  val _ = f.close()
+  result match
+    Ok(count) ->
+      if countOnly then println(count)
+      if count > 0 then 0 else 1
+    Err(e) -> complain(e)
+
+// ---- events and wait --until ----
+
+// How often a follower looks for new lines, in milliseconds.
+val FollowMs: long = 200
+
+// Follows the event log, handing each complete line to `take`, which answers an exit status to stop
+// with. It starts at the log's start, or with `fromEnd` at its end as it is now. Without `follow` it
+// stops at the end with None. `check` is asked on each pass and may stop it too; past `limitMs` (0
+// for no limit) it stops with None.
+followEvents(
+    fromEnd: bool,
+    follow: bool,
+    limitMs: long,
+    take: (string) -> Option[int],
+    check: () -> Option[int]
+) -> Option[int]
+  val file = eventsFile()
+  val until = time.monotonic() + millis(limitMs)
+  var handle: Option[File] = None
+  var first = true
+  loop
+    if handle.isEmpty
+      handle = fs.open(file).ok
+      // a log made after the start is read from its beginning
+      if first && fromEnd then for h in handle.toList do val _ = h.seekToEnd()
+    first = false
+    for h in handle.toList
+      loop
+        h.readCompleteLine() match
+          Ok(Some(line)) -> for code in take(line).toList do return Some(code)
+          _ -> break
+    if !follow then return None
+    for code in check().toList do return Some(code)
+    if limitMs > 0 && time.monotonic() >= until then return None
+    threads.sleep(millis(FollowMs))
+
+// The parts of `events` and `wait --until` options: the condition, `--follow`, `--since`, and
+// `--timeout` in ms (0 for none), or why the arguments are not those.
+data Watching(condition: Condition, follow: bool, since: Option[Since], timeoutMs: long)
+
+parseWatching(args: Vector[string], forWait: bool, nowMs: long) -> Result[Watching, string]
+  var condition: Option[Condition] = None
+  var follow = false
+  var since: Option[Since] = None
+  var timeoutMs: long = 0
+  var i = 0
+  while i < args.length
+    val word = args(i)
+    val needsValue = word == "--since" || word == "--until" || (forWait && word == "--timeout")
+    if needsValue && i + 1 >= args.length then return Err(s"$word needs a value")
+    word match
+      "--follow" | "-f" if !forWait -> follow = true
+      "--since" -> since = Some(ledger.parseEventSince(args(i + 1), nowMs)?)
+      "--timeout" if forWait ->
+        timeoutMs = marshal.parseDeadline(args(i + 1)).okOr(
+          s"--timeout is a time such as 90s, 30m or 2h, not `${args(i + 1)}`"
+        )?
+      "--until" if forWait -> condition = Some(ledger.parseCondition(args(i + 1), true)?)
+      w if !forWait && !w.startsWith("-") && condition.isEmpty -> condition = Some(ledger.parseCondition(w, false)?)
+      _ -> return Err(unknownOption(word).drop("marshal: ".charCount))
+    if needsValue then i += 1
+    i += 1
+  val c = condition match
+    Some(x) -> x
+    None -> if forWait then return Err("wait --until needs a condition") else Matching(ledger.Filter())
+  Ok(Watching(c, follow, since, timeoutMs))
+
+// `events [--follow] [--since <t>] [<filter>]`: the logged events the filter passes, one JSON line
+// each; `--follow` goes on printing each as it is logged, until killed.
+events(args: Vector[string]) -> int
+  val w = parseWatching(args, false, time.now().epochMillis) match
+    Ok(x) -> x
+    Err(e) -> return complain(s"marshal: $e")
+  val filter = w.condition match
+    Matching(f) -> f
+    _ -> return complain("marshal: events takes a filter")
+  val sel = Selector(filter, w.since)
+  val _ = followEvents(false, w.follow, 0, line -> sel.print(line, false), () -> None)
+  0
+
+// Which events of the log a reader takes: those at or after `since` that pass `filter`.
+class Selector(val filter: ledger.Filter, val since: Option[Since])
+  var reached: bool = false
+
+  // Whether event `line` is taken.
+  takes(line: string) -> bool
+    val ev = json.parse(line) match
+      Ok(e) -> e
+      Err(_) -> return false
+    val past = since.forall(s -> ledger.pastSince(s, ev, reached))
+    reached = past
+    past && ledger.eventMatches(filter, ev)
+
+  // Prints event `line` when it is taken; answers 0 to stop there where `once`.
+  print(line: string, once: bool) -> Option[int]
+    if !takes(line) then return None
+    println(line)
+    if once then Some(0) else None
+
+// The daemon's running and queued counts, None when it cannot be asked.
+private counts() -> Option[(int, int)] = askDaemon(Request.Overview) match
+  Ok(Status(s)) -> Some((s.running, s.queued))
+  _ -> None
+
+private idleLine() -> string = Json.obj(
+  ("ts", Json.num(time.now().epochMillis)),
+  ("event", Json.str("idle")),
+  ("running", Json.num(0)),
+  ("queued", Json.num(0))
+).render
+
+// After event `line`: when it is an ending and nothing runs or waits now, prints the idle line and
+// answers 0.
+private idleAfter(line: string) -> Option[int]
+  if !line.contains("\"state\":\"ended\"") then return None
+  if !counts().exists(c -> c.0 + c.1 == 0) then return None
+  println(idleLine())
+  Some(0)
+
+// When event `line` is the ending of one of the jobs `left`: takes it from `left`, and once none is
+// left prints the line and answers 0.
+private endingOfLeft(line: string, left: Buffer[long]) -> Option[int]
+  if !line.contains("\"state\":\"ended\"") then return None
+  val id = json.parse(line).ok.flatMap(e -> e.get("id")).flatMap(v -> v.asLong).getOrElse(0)
+  val at = left.indexOf(id)
+  if at < 0 then return None
+  val _ = left.remove(at)
+  if left.nonEmpty then return None
+  println(line)
+  Some(0)
+
+// Asks the daemon for jobs `ids`, putting those not ended in `left`. When all have ended, prints the
+// one that ended last as `status --json` does and answers 0; a job it does not know answers 2.
+private askEnded(ids: Vector[long], left: Buffer[long]) -> Option[int]
+  var last: Option[JobView] = None
+  for id in ids
+    askDaemon(Request.Find(id)) match
+      Ok(Found(j)) ->
+        if j.state != "ended" then left += id
+        elif last.forall(l -> j.endedAt >= l.endedAt) then last = Some(j)
+      Ok(Failed(e)) -> return Some(complain(s"marshal: $e"))
+      Ok(other) -> return Some(complain(s"marshal: unexpected reply $other"))
+      Err(e) -> return Some(complain(e))
+  if left.nonEmpty then return None
+  for j in last.toList do println(json.encode(j))
+  Some(0)
+
+// `wait --until <condition> [--timeout <t>] [--since <t>]`: waits for the condition, prints the event
+// that met it as one JSON line and exits 0; 124 when the timeout comes first.
+waitUntil(args: Vector[string]) -> int
+  val w = parseWatching(args, true, time.now().epochMillis) match
+    Ok(x) -> x
+    Err(e) -> return complain(s"marshal: $e")
+  val timedOut = () ->
+    println(s"marshal: the condition was not met within ${marshal.formatMillis(w.timeoutMs)}")
+    124
+  w.condition match
+    IsIdle ->
+      val busy = counts() match
+        Some((r, q)) -> r + q > 0
+        None -> return complain("marshal: the daemon cannot be reached")
+      if !busy
+        println(idleLine())
+        return 0
+      val idle = IdleWatch()
+      followEvents(true, true, w.timeoutMs, line -> idleAfter(line), () -> idle.check()).getOrElse(timedOut())
+    JobsEnded(ids) ->
+      val watch = JobsWatch(ids)
+      followEvents(true, true, w.timeoutMs, line -> watch.take(line), () -> watch.check()).getOrElse(timedOut())
+    Matching(filter) ->
+      val sel = Selector(filter, w.since)
+      followEvents(w.since.isEmpty, true, w.timeoutMs, line -> sel.print(line, true), () -> None).getOrElse(timedOut())
+
+// Asks the daemon now and then whether it is idle, in case an ending's line was missed.
+class IdleWatch()
+  var lastAsk: time.Duration = time.monotonic()
+
+  check() -> Option[int]
+    if time.monotonic() - lastAsk < millis(2000) then return None
+    lastAsk = time.monotonic()
+    idleAfter("\"state\":\"ended\"")
+
+// Waits for jobs `ids` to end. The follower takes the log's end first and the jobs are asked on its
+// first pass, so no ending falls between the two.
+class JobsWatch(val ids: Vector[long])
+  val left: Buffer[long] = Buffer[long]()
+  var asked: bool = false
+
+  take(line: string) -> Option[int] = if asked then endingOfLeft(line, left) else None
+
+  check() -> Option[int]
+    if asked then return None
+    asked = true
+    askEnded(ids, left)
+
+// ---- amend and rerun ----
+
+// The `Amend` request `args` (after the id) ask for job `id`, or why they ask for none.
+parseAmend(id: long, args: Vector[string]) -> Result[Request, string]
+  var level = ""
+  var mem: long = -1
+  var deadlineMs: long = 0
+  var add = false
+  var label: Option[string] = None
+  var after: Option[Vector[long]] = None
+  var afterMode = ""
+  var i = 0
+  while i < args.length
+    val word = args(i)
+    if i + 1 >= args.length then return Err(
+      if word.startsWith("-") then s"$word needs a value" else unknownOption(word).drop("marshal: ".charCount)
+    )
+    val v = args(i + 1)
+    word match
+      "--level" ->
+        if !protocol.Levels.contains(v) then return Err(s"no level `$v`: give critical, urgent, normal or low")
+        level = v
+      "--mem" -> mem = marshal.parseSize(v).okOr(s"--mem is a size such as 20G or 512M, not `$v`")?
+      "--deadline" ->
+        add = v.startsWith("+")
+        val t = if add then v.drop(1) else v
+        deadlineMs = marshal.parseDeadline(t).okOr(s"--deadline is a time such as 90s, 30m, 2h or +30m, not `$v`")?
+      "--label" -> label = Some(marshal.checkLabel(v)?)
+      "--after" | "--after-ok" | "--after-any" ->
+        val mode = if word == "--after-any" then "any" else "ok"
+        if afterMode.nonEmpty && afterMode != mode then return Err(
+          "a job waits with --after-ok or with --after-any, not both"
+        )
+        afterMode = mode
+        after = Some(after.getOrElse([]) ++ (if v == "none" then [] else parseIds(v)?))
+      _ -> return Err(unknownOption(word).drop("marshal: ".charCount))
+    i += 2
+  if level.isEmpty && mem < 0 && deadlineMs == 0 && label.isEmpty && after.isEmpty then return Err(
+    "amend takes --level, --mem, --deadline, --label or --after"
+  )
+  Ok(Request.Amend(id, level, mem, deadlineMs, add, label, after, afterMode == "any"))
+
+amend(args: Vector[string]) -> int
+  if args.isEmpty || args(0).startsWith("-") then return complain("marshal: amend <id> [options]")
+  val id = args(0).toLongOption() match
+    Some(x) -> x
+    None -> return complain(s"marshal: `${args(0)}` is not a job id")
+  parseAmend(id, args.drop(1)) match
+    Ok(r) -> simple(r)
+    Err(e) -> complain(s"marshal: $e")
+
+rerun(id: long) -> int = askDaemon(Request.Rerun(id)) match
+  Ok(Submitted(j, note)) ->
+    if note.nonEmpty then eprintln(note)
+    println(j.id.toString())
+    0
+  Ok(Failed(e)) -> complain(s"marshal: $e")
+  Ok(other) -> complain(s"marshal: unexpected reply $other")
+  Err(e) -> complain(e)
+
+// ---- clean ----
+
+clean(args: Vector[string]) -> int
+  var olderThanMs: long = 0
+  var keep = -1
+  var dry = false
+  var i = 0
+  val t = time.now().epochMillis
+  while i < args.length
+    val word = args(i)
+    word match
+      "--dry-run" -> dry = true
+      "--older-than" | "--keep" ->
+        if i + 1 >= args.length then return complain(s"marshal: $word needs a value")
+        val v = args(i + 1)
+        if word == "--keep"
+          keep = v.toIntOption().filter(n -> n >= 0) match
+            Some(n) -> n
+            None -> return complain(s"marshal: --keep is a number of logs, not `$v`")
+        else
+          olderThanMs = ledger.parseSince(v, t, time.localZone()) match
+            Some(cut) -> t - cut
+            None -> return complain(s"marshal: --older-than is a time such as 3d or 12h, not `$v`")
+        i += 1
+      _ -> return complain(unknownOption(word))
+    i += 1
+  val plan = ledger.planClean(home(), t, olderThanMs, keep) match
+    Ok(p) -> p
+    Err(e) -> return complain(s"marshal: $e")
+  var freed: long = 0
+  for r in plan
+    if !dry
+      val gone = if fs.isDir(r.path) then fs.removeDirAll(r.path) else fs.remove(r.path)
+      if gone.isErr
+        eprintln(s"marshal: cannot remove ${r.path}")
+        continue
+    freed += r.bytes
+    println(r.path)
+  val what = if dry then "would free" else "freed"
+  println(
+    s"marshal: ${plan.length} removed${if dry then " (dry run: nothing was)" else ""}; $what ${marshal.roundSize(freed)}"
+  )
+  0
+
+// ---- polite ----
+
+polite(args: Vector[string]) -> int
+  val fraction = args match
+    [] -> marshal.DefaultPolite
+    ["off"] -> 0.0
+    [word] if !word.startsWith("-") -> marshal.parseFraction(word) match
+      Ok(f) -> f
+      Err(e) -> return complain(s"marshal: $e")
+    [word, _*] -> return complain(unknownOption(word))
+  simple(Request.Polite(fraction))

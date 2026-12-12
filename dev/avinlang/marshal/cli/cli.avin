@@ -18,17 +18,22 @@ import dev.avinlang.json.Json
 import dev.avinlang.marshal
 import dev.avinlang.marshal.daemon
 import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.ledger
 import dev.avinlang.marshal.platform.Native
 import dev.avinlang.marshal.protocol
 import dev.avinlang.marshal.protocol.{JobView, Reply, Request, Spec, StatusView}
 import dev.avinlang.marshal.protocol.TakeSlotView
 import dev.avinlang.marshal.protocol.{Submitted, Ended, Found, Listing, Status, Done, Killed, Failed, Hi}
+import dev.avinlang.marshal.remote
 
 // Every command, with a one-line description, as `marshal --help` lists them.
 val Commands: Vector[(string, string)] = [
   ("submit [options] -- <command...>", "queue a job; prints its id"),
   ("run [options] -- <command...>", "submit and wait: prints the result; exits with the job's status"),
-  ("wait <id>", "waits for the job, prints its result line, exits with its status (at once for one that has ended)"),
+  (
+    "wait <id> | --until <condition> [--timeout <t>] [--since <t>]",
+    "waits for the job, prints its result line, exits with its status (at once for one that has ended); or waits for an event (marshal help events), prints it, exits 0, or 124 at the timeout"
+  ),
   (
     "ls [--json] [--running] [--queued] [--ended] [--owner <o>] [--level <l>] [--kind <k>]",
     "jobs queued, running and recently ended; a queued job's WHY says why it waits"
@@ -54,9 +59,60 @@ val Commands: Vector[(string, string)] = [
     "restart [--wait | --force]",
     "the daemon becomes the marshal installed now, keeping its jobs; refused while a critical or exclusive job runs unless it may wait or restart anyway"
   ),
+  (
+    "remote token | rotate",
+    "the remote API's bearer token (made where there is none); rotate replaces it, refusing the old one at once"
+  ),
   ("version", "marshal's version, platform and containment, and the running daemon's"),
-  ("daemon", "runs the daemon in the foreground")
+  ("daemon", "runs the daemon in the foreground"),
+  // the commands of cli/more.avin
+  (
+    "kinds [--owner <o>]",
+    "each kind learned (of one owner): its reservation, typical duration, runs and spread; subcategories under their parent"
+  ),
+  (
+    "history [--owner <o>] [--kind <k>] [--level <l>] [--label <text>] [--since <t>] [--failed] [--limit <n>] [--json]",
+    "ended jobs from the event log, newest first (20 by default)"
+  ),
+  (
+    "stats [--owner <o>] [--kind <k>] [--level <l>] [--label <text>] [--since <t>] [--json]",
+    "per learning key (owner/kind, or the command without a kind): runs, share ok, p50/p90/max duration, timeouts, peak memory"
+  ),
+  (
+    "grep <id> <pattern> [-i] [-v] [-n] [-c] [-F] [-m <n>] [-A|-B|-C <n>] [--last <n>]",
+    "the lines of the job's log that match the pattern, as grep prints them; exits 0 when a line matched, 1 when none did, 2 on an error"
+  ),
+  ("events [--follow] [--since <t>] [<filter>]", "the logged events as JSON lines; --follow goes on until killed"),
+  (
+    "amend <id> [--level <l>] [--mem <size>] [--deadline [+]<t>] [--label <text>] [--after <ids>]",
+    "changes a job in place: queued, any of these, keeping its place; running, only --level, --deadline and --label"
+  ),
+  ("rerun <id>", "submits an ended job again, as it was submitted and amended; prints the new id"),
+  (
+    "clean [--older-than <t>] [--keep <n>] [--dry-run]",
+    "removes the logs of ended jobs (never one not over) and what marshal 0.5 left (runs/, steps/, typed/)"
+  ),
+  (
+    "polite [<fraction> | off]",
+    "while you work: admit jobs against only a fraction of the memory budget (default 0.75); off: all of it again"
+  ),
+  ("help [<command>]", "this text, or one command's")
 ]
+
+// What `marshal --help` opens with: what every submitter, an agent above all, needs first.
+val Learning: string = """
+How marshal learns
+  Each job's memory reservation and deadline come from earlier runs of the same work, which is
+  named by:
+  --owner <o>   the project (or release) the work is for: sysl, fettle
+  --kind <k>    the type of work, the SAME kind for the same work every time: compiler-gate, train.
+                Start a new kind, or a subcategory (gate/full, gate/one-file), only when the size
+                really differs. `marshal kinds` lists what is learned.
+  --label <t>   describes this run for people. Anything instance-specific (a ticket, a branch, a
+                file list) goes in the label, never in the kind.
+  Without --kind a job learns under its exact command and place; a kind not seen before reserves
+  the default (8G) until its first runs are learned.\
+"""
 
 // The options of `submit` and `run`.
 val Options: string = """
@@ -91,14 +147,24 @@ val Footer: string = "Marshal's files are in $MARSHAL_HOME, or ~/.marshal. `mars
 // A command's line in the usage: the command, padded, and its description.
 commandLine(c: (string, string)) -> string = s"  marshal ${c.0}\n      ${c.1}"
 
-val usage: string = "usage: marshal <command> [options]\n\n" + Commands.map(
+val usage: string = Learning +"\n\nusage: marshal <command> [options]\n\n" + Commands.map(
   commandLine
 ).mkString("\n") + "\n" + Options + "\n\n" + Footer
+
+// The name of every command, as the usage lists them.
+commandNames() -> Vector[string] = Commands.map(c -> c.0.split(" ")(0))
 
 // The help of command `name`, None for no such command.
 commandHelp(name: string) -> Option[string]
   val line = Commands.find(c -> c.0.split(" ")(0) == name)?
-  val extra = if name == "submit" || name == "run" then "\n" + Options else ""
+  val extra = name match
+    "submit" | "run" -> "\n" + Options + "\n" + Learning
+    "grep" -> "\n" + GrepOptions
+    "history" | "stats" -> "\n" + Queries
+    "events" | "wait" -> "\n" + ledger.Grammar
+    "amend" -> "\n" + AmendText
+    "polite" -> "\n" + PoliteText
+    _ -> ""
   Some("usage: marshal " + line.0 + "\n\n" + line.1 + extra)
 
 private isHelp(word: string) -> bool = word == "--help" || word == "-h"
@@ -123,7 +189,7 @@ main(args: Vector[string]) -> int
   args(0) match
     "submit" -> submit(rest, false)
     "run" -> submit(rest, true)
-    "wait" -> withId(rest, id -> waitFor(id))
+    "wait" -> if rest.contains("--until") then waitUntil(rest) else withId(rest, id -> waitFor(id))
     "ls" -> list(rest)
     "status" -> status(rest)
     "kill" -> kill(rest)
@@ -137,14 +203,31 @@ main(args: Vector[string]) -> int
     "top" -> top(rest)
     "stop" -> stop(rest)
     "restart" -> restart(rest)
+    "remote" -> remoteToken(rest)
     "version" -> noArgs("version", rest, () -> version())
     "daemon" -> rest match
       [] -> daemon.run(home())
       ["--resume"] -> daemon.run(home(), true)
       [word, _*] -> complain(unknownOption(word))
-    "--help" | "-h" | "help" ->
-      println(usage)
-      0
+    // the commands of cli/more.avin
+    "kinds" -> kinds(rest)
+    "history" | "stats" -> accounts(args(0), rest)
+    "grep" -> grep(rest)
+    "events" -> events(rest)
+    "amend" -> amend(rest)
+    "rerun" -> withId(rest, id -> rerun(id))
+    "clean" -> clean(rest)
+    "polite" -> polite(rest)
+    "--help" | "-h" | "help" -> rest match
+      [] ->
+        println(usage)
+        0
+      [name] -> commandHelp(name) match
+        Some(text) ->
+          println(text)
+          0
+        None -> complain(s"marshal: no command `$name`; see marshal --help")
+      [_, word, _*] -> complain(unknownOption(word))
     other -> complain(s"marshal: no command `$other`; see marshal --help")
 
 // What an unknown option is told.
@@ -451,6 +534,7 @@ statusText(s: StatusView) -> string
   )
   val paused = if s.paused then ", the queue is paused" else ""
   lines += s"jobs: ${s.running} running, ${s.queued} queued$paused"
+  if s.polite.nonEmpty then lines += s"${s.polite}: jobs are admitted against ${size(s.politeBudget)} of the budget"
   for n in s.nominations
     lines += s"nominated: ${size(n.memory)} for #${n.id}" + (
       if n.victims.isEmpty then "" else s", preempting ${n.victims.map(v -> s"#$v").mkString(", ")}"
@@ -651,6 +735,20 @@ restart(args: Vector[string]) -> int
     Ok(Failed(e)) -> complain(e)
     Ok(other) -> complain(s"marshal: unexpected reply $other")
     Err(e) -> complain(e)
+
+// `remote token` prints the remote API's token, making it where there is none; `remote rotate` makes
+// a new one. Neither needs the daemon: it reads the token file at every request.
+remoteToken(args: Vector[string]) -> int
+  val made = args match
+    ["token"] -> remote.ensureToken(home())
+    ["rotate"] -> remote.rotateToken(home())
+    [word, _*] if word.startsWith("-") -> return complain(unknownOption(word))
+    _ -> return complain("usage: marshal remote token | rotate")
+  made match
+    Ok(t) ->
+      println(t)
+      0
+    Err(e) -> complain(s"marshal: cannot write ${remote.tokenFile(home())}: ${e.message}")
 
 // This system's name, as `version` prints it.
 platformName() -> string =
