@@ -385,6 +385,20 @@ marshal 0.5 left.
 | `projects` | `"~/dev"` | the directory whose first level names a job's default owner |
 | `nofile` | the hard limit | the soft limit on open files every job inherits |
 | `polite_schedule` | none | windows of the week in which marshal is polite |
+| `remote` | off | the read-only HTTP API: `{"enabled": true, "port": 7177, "bind": "127.0.0.1"}` |
+
+## Merge trains
+
+`share/marshal/train.zsh` merges a list of branches, gates the union as one `--critical` job of kind
+`train`, bisects a red train to blame the branch that broke it, and lands the green ones with
+`--ff-only`. It tears nothing down after a failed push. Usage and rules: `docs/train.md`.
+
+## Remote API
+
+A read-only HTTP API (status, jobs, a job's log) for a phone or a dashboard, behind a bearer token
+(`marshal remote token`). It is off unless `remote.enabled` is set and listens on `127.0.0.1` unless
+`remote.bind` names another address; from another machine, reach it with `ssh -L`. Endpoints and
+fields: `docs/remote.md`.
 
 ## Building and testing
 
