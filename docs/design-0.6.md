@@ -242,6 +242,22 @@ Helping submitters converge (the names only help if they are reused):
   really differs (`gate-full` versus `gate-one-file`); `--label` describes this run for people,
   and anything instance-specific (a ticket, a branch, a file list) goes there, never in the kind.
 
+**Subcategories (owner, 2026-12-12).** A kind may have one `/` level: `gate/full`, `gate/one-file`.
+There is no new flag, and deeper levels are refused.
+
+- Each subcategory learns on its own key (`sysl/gate/one-file`).
+- A subcategory not seen before starts from its parent's **highest** recent peak, and its parent's
+  longest recent duration for the deadline, not from `default_mem`. It is part of the parent's work,
+  so the parent's high end is a safe upper bound: it can over-reserve, never under-reserve. After
+  its first counted run it uses its own record. It never takes an average, and never takes from a
+  sibling.
+- With no parent record either, it starts from the defaults.
+- The parent's record also counts its subcategories' runs, so the parent's high end stays an upper
+  bound for the next new subcategory. A job submitted with the bare parent kind is learned from that
+  same record.
+- The spread flag on a parent suggests a subcategory: `kind gate varies 1–21G: split it (gate/…)?`.
+  `marshal kinds` lists subcategories indented under their parent.
+
 For a job without a kind:
 
 - **signature** is the argv exactly, joined with NUL. There is no normalising of numbers, and no
@@ -579,7 +595,7 @@ in parallel.
      owner gets nothing from the owner's other kinds;
    - an overrun raises the next reservation, and a spike decays after 10 runs;
    - two worktrees share a command key, and the same kind from two owners is two keys;
-   - a kind spread past 3× is flagged;
+   - a kind spread past 3× is flagged; a new subcategory starts from its parent's highest peak, then its own; a sibling's record is never used; a second `/` is refused;
    - the rebuild from a 0.5 event log.
 6. **Deadlines.** The formula of section 5, the after-timeout widening, and the kill sequence with
    sample and grace through the platform. Tests: each branch of the formula; SIGTERM then SIGKILL
