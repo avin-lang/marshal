@@ -419,6 +419,9 @@ class Daemon(
   var unwritten = 0
   // While a restart hands over, nothing starts and requests wait for its outcome.
   var restarting = false
+  // The restarts asked to wait until no landing or exclusive job runs: each one's reply and the
+  // program its client named. While any waits, no landing or exclusive job starts.
+  val restartWaits = Buffer[(Channel[Reply], Option[string])]()
   var termed = false
   // While the queue is held, nothing new starts in either lane.
   var queueHeld = false
@@ -860,6 +863,7 @@ class Daemon(
         Terminate ->
           eprintln("marshal: TERM received: stopping, killing what runs")
           stop(true, false, None)
+      if restartWaits.nonEmpty && protectedRunning().isEmpty then restartWaited()
       if draining && idle() then stopping = true
       if stopping && idle() then break
     finish()
@@ -885,7 +889,7 @@ class Daemon(
       Request.Snapshot -> give(reply, Viewed(overview()))
       Stop(force, drain) -> stop(force, drain, Some(reply))
       Request.Hello -> give(reply, Hi(reportedVersion(), process.pid()))
-      Request.Restart(program) -> restart(reply, program)
+      Request.Restart(program, force, wait) -> restart(reply, program, force, wait)
       Rerun(id) -> give(reply, rerun(id))
       Clean(rule) -> give(reply, Cleaned(cleanNow(rule)))
       Request.PauseQueue -> give(reply, holdQueue(true))
@@ -1673,7 +1677,18 @@ class Daemon(
         ts.unlock()
 
   // The queued jobs the scheduler weighs: those neither held nor kept waiting by a reservation.
-  eligible() -> Vector[Job] = queue.filter(j -> !j.held && !reservedOutNow(j)).toVector
+  eligible() -> Vector[Job] = queue.filter(j -> !j.held && !reservedOutNow(j) && !restartHolds(j)).toVector
+
+  // Whether a restart protects `job` while it runs: a landing job and an exclusive job, the jobs
+  // whose loss costs most, a merge's gate and a run the whole machine was emptied for.
+  protects(job: Job) -> bool = job.spec.landing || job.spec.exclusive
+
+  // The running jobs a restart is refused for, unless forced.
+  protectedRunning() -> Vector[Job] = running.filter(j -> protects(j)).toVector
+
+  // Whether the queued `job` is kept from starting by a restart that waits: one more landing or
+  // exclusive job running would keep the restart waiting longer.
+  restartHolds(job: Job) -> bool = restartWaits.nonEmpty && protects(job)
 
   // The pids of the running jobs.
   ours() -> Vector[long] = running.map(j -> j.pid).toVector
@@ -2293,12 +2308,13 @@ class Daemon(
     val guard = if diskLow() then Some(Why.DiskLow(diskFree)) elif pressureHeld() then Some(
       Why.MemoryPressure(pressure.cause)
     ) else None
-    // a job held, or kept waiting by a reservation, says so whatever the guards say
-    guard match
-      None -> whys
-      Some(g) -> whys.map(
-        w -> if w.2 == Why.Held || w.2 == Why.QueueHeld || reservedOut.contains(w.0) then w else (w.0, w.1, g)
-      )
+    // a job held, or kept waiting by a reservation, says so whatever the guards say; and so does a
+    // landing or exclusive job a waiting restart keeps from starting
+    val kept = (w: (long, int, Why)) -> w.2 == Why.Held || w.2 == Why.QueueHeld || reservedOut.contains(w.0)
+    whys.map(w ->
+      if kept(w) then w elif restartHolds(jobs(w.0)) then (w.0, w.1, Why.RestartWaits) else guard match
+        None -> w
+        Some(g) -> (w.0, w.1, g))
 
   // How long each queued job is expected to wait before it starts, by id, where that can be
   // reckoned from the running jobs' expected ends (eta.avin).
@@ -2489,6 +2505,9 @@ class Daemon(
         )
         return
     reply.foreach(r -> stopReplies += r)
+    // a daemon that stops does not restart
+    for (r, _) in restartWaits do give(r, Failed("the daemon is stopping"))
+    restartWaits.clear()
     if force
       stopping = true
       // the waiting go first, so none joins the queue because a job cancelled before it ended
@@ -2544,9 +2563,24 @@ class Daemon(
   // written, and the state is in `<home>/state.json`; requests that arrive meanwhile are not
   // carried out, so their connections close unanswered and their clients ask the new image. When
   // the program cannot be run, the daemon goes on as it was and says why.
-  restart(reply: Channel[Reply], client: Option[string])
+  //
+  // While a landing or exclusive job runs the restart is refused, naming each, unless `force`: a job
+  // that ends in the instant between the daemon's last look and its new program is recorded `lost`,
+  // and a new program that cannot start loses every running job. With `wait` the request is kept
+  // instead and carried out once none of them runs (`restartWaited`), and no other landing or
+  // exclusive job starts until then.
+  restart(reply: Channel[Reply], client: Option[string], force: bool, wait: bool)
     if stopping || draining
       give(reply, Failed("the daemon is stopping"))
+      return
+    val busy = protectedRunning()
+    if busy.nonEmpty && !force
+      val names = busy.map(j -> (j.id, j.spec.landing))
+      if !wait
+        give(reply, Failed(marshal.restartRefusal(names)))
+        return
+      restartWaits += (reply, client)
+      eprintln(s"marshal: a restart waits for ${marshal.restartProtected(names)} to end")
       return
     val program = process.env("MARSHAL_RESTART_PROGRAM").orElse(client).orElse(process.executable()) match
       Some(p) -> p
@@ -2592,6 +2626,18 @@ class Daemon(
     if termed
       eprintln("marshal: TERM received: stopping, killing what runs")
       stop(true, false, None)
+    schedule()
+
+  // Carries out the restarts that waited, now that no landing or exclusive job runs: the daemon
+  // becomes the program the last of them named. Still here afterwards, it could not, and each is
+  // told why.
+  restartWaited()
+    val waits = restartWaits.toVector
+    restartWaits.clear()
+    val (last, program) = waits.last
+    restart(last, program, true, false)
+    for (r, _) in waits.dropRight(1) do give(r, Failed("the daemon did not restart: see its log"))
+    // the landing and exclusive jobs the wait kept back start again
     schedule()
 
   // Settles each running job: one that has ended is reaped and recorded here; one whose waiting

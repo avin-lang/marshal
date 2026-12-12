@@ -134,7 +134,7 @@ data Request
   Hello
   // The daemon replaces itself with a program, keeping its jobs: the one the command line was run
   // from when it sends its path, else the one at the daemon's own path.
-  Restart(program: Option[string])
+  Restart(program: Option[string], force: bool = false, wait: bool = false)
   // Submits again a job that has ended, as it was submitted.
   Rerun(id: long)
   // Holds the queue, both lanes: running jobs go on and nothing new starts.
@@ -567,7 +567,9 @@ data TakeSlotUse(dir: string, units: int, waiting: int, landing: bool)
 // than the polite budget waits `RunsAlone` until nothing else of marshal's runs, and every job held
 // back by it, waiting or running alone, waits `ForAlone(id)`. A low job (low.avin) that cannot start
 // in spare room waits `LowWaits`. While marshal is reserved for an owner (control.avin's
-// `OwnerReserve`), a job of any other owner, not quick, waits `Reserved(owner)`.
+// `OwnerReserve`), a job of any other owner, not quick, waits `Reserved(owner)`. While a restart
+// waits for the running landing and exclusive jobs to end (`restart` with `wait`), a queued landing
+// or exclusive job waits `RestartWaits`.
 data Why
   NoUnits
   NoMemory
@@ -590,6 +592,7 @@ data Why
   ForAlone(id: long)
   LowWaits
   Reserved(owner: string)
+  RestartWaits
 
 // A queued job, its place in its lane's queue (from 1; landing jobs, quick jobs and development jobs
 // each have a queue), and why it waits.
@@ -655,8 +658,10 @@ encodeRequest(Stop(force, drain)) = Json.obj(
   ("wait", Json.Bool(drain))
 )
 encodeRequest(Hello) = Json.obj(("op", Json.str("version")))
-encodeRequest(Restart(program)) = Json.Obj(
-  [("op", Json.str("restart"))] ++ program.map(p -> [("program", Json.str(p))]).getOrElse([])
+encodeRequest(Restart(program, force, wait)) = Json.Obj(
+  [("op", Json.str("restart"))] ++ program.map(p -> [("program", Json.str(p))]).getOrElse([]) ++ (
+    if force then [("force", Json.Bool(true))] else []
+  ) ++ (if wait then [("wait", Json.Bool(true))] else [])
 )
 encodeRequest(Rerun(id)) = Json.obj(("op", Json.str("rerun")), ("id", Json.num(id)))
 encodeRequest(Clean(rule)) = Json.obj(
@@ -1079,7 +1084,13 @@ decodeRequest(text: string) -> Result[Request, string]
       Stop(optional(j, "force", v -> v.asBool, "a bool", false)?, optional(j, "wait", v -> v.asBool, "a bool", false)?)
     )
     "version" -> Ok(Hello)
-    "restart" -> Ok(Restart(if j.has("program") then Some(field(j, "program", v -> v.asString, "a string")?) else None))
+    "restart" -> Ok(
+      Restart(
+        if j.has("program") then Some(field(j, "program", v -> v.asString, "a string")?) else None,
+        optional(j, "force", v -> v.asBool, "a bool", false)?,
+        optional(j, "wait", v -> v.asBool, "a bool", false)?
+      )
+    )
     "rerun" -> Ok(Rerun(field(j, "id", v -> v.asLong, "a whole number")?))
     "pause" -> if j.has("id") then Ok(PauseJob(field(j, "id", v -> v.asLong, "a whole number")?)) else Ok(PauseQueue)
     "resume" -> if j.has("id") then Ok(ResumeJob(field(j, "id", v -> v.asLong, "a whole number")?)) else Ok(ResumeQueue)
@@ -1608,6 +1619,7 @@ whyWord(RunsAlone) = "alone"
 whyWord(ForAlone(_)) = "for-alone"
 whyWord(LowWaits) = "low"
 whyWord(Reserved(_)) = "reserved"
+whyWord(RestartWaits) = "restart"
 
 // The job a reason names, as the field beside its word: `behind` for `Behind`, `draining_for` for
 // `DrainingFor`, `exclusive_id` for `ForExclusive` (beside the job's own `exclusive`), `alone_id` for
@@ -1680,6 +1692,7 @@ private decodeWhy(j: Json) -> Result[Why, string]
     "for-alone" -> Ok(ForAlone(field(j, "alone_id", v -> v.asLong, "a whole number")?))
     "low" -> Ok(LowWaits)
     "reserved" -> Ok(Reserved(field(j, "reserved_for", v -> v.asString, "a string")?))
+    "restart" -> Ok(RestartWaits)
     other -> Err(s"no such reason to wait: `$other`")
 
 private decodeQueued(j: Json) -> Result[QueuedJob, string] =
