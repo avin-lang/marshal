@@ -2,10 +2,13 @@ module tests
 
 // Deadlines learned from recorded durations: a command's, else its kind's.
 import dev.avinlang.marshal
-import dev.avinlang.marshal.Learning
+import dev.avinlang.marshal.{EtaBasis, Learning}
 
 val minute: long = 60000
 val learning: Learning = marshal.defaultLearning
+
+// `m` whole minutes and a tenth more: what a learned deadline is over what its runs teach.
+private up(m: long) -> long = m * minute * 11 / 10
 
 // The deadline of a job whose command has `dirRuns` in its directory and `cmdRuns` anywhere; a
 // kind's runs (`history`) are no key of the chain, and teach a command's deadline nothing.
@@ -41,8 +44,8 @@ tooFew()
 
 @test("enough runs give twice their median, or half again their longest where that is later")
 learned()
-  assertEq(marshal.deadlineMs(learning, "test", false, [10 * minute, 12 * minute, 14 * minute]), 24 * minute)
-  assertEq(marshal.deadlineMs(learning, "test", false, [10 * minute, 12 * minute, 50 * minute]), 75 * minute)
+  assertEq(marshal.deadlineMs(learning, "test", false, [10 * minute, 12 * minute, 14 * minute]), up(24))
+  assertEq(marshal.deadlineMs(learning, "test", false, [10 * minute, 12 * minute, 50 * minute]), up(75))
   assertEq(marshal.expectedMs(learning, "test", false, [10 * minute, 12 * minute, 50 * minute]), 12 * minute)
 
 @test("the nex train: runs of 6 to 13 minutes do not stop a run of 13m17s")
@@ -56,11 +59,13 @@ nexTrain()
   // by the median alone, as before
   assertEq(marshal.median(runs.takeRight(20)) * 2, 791876)
   val d = dl(learning, "train", true, runs, runs, runs, 0)
-  assertEq(d, marshal.LearnedDeadline(1296502 * 3 / 2, "cmd+dir"))
+  // half again the longest, 1944753, and a tenth more, rounded up
+  assertEq(d, marshal.LearnedDeadline(2139229, "cmd+dir"))
   assert(d.ms > ran)
-  // without the 21-minute run, the longest left (12m58s) still leaves room: 19m26s
+  // without the 21-minute run, the longest left (12m58s) still leaves room: 21m23s
+  // (half again it, 1166343, and a tenth more, rounded up)
   val later = runs.filter(r -> r != 1296502)
-  assertEq(dl(learning, "train", true, [], later, [], 0).ms, 777562 * 3 / 2)
+  assertEq(dl(learning, "train", true, [], later, [], 0).ms, 1282978)
   assert(dl(learning, "train", true, [], later, [], 0).ms > ran * 14 / 10)
 
 @test("a job's deadline is learned from its command in its directory, then anywhere, never its kind alone")
@@ -70,12 +75,12 @@ perCommand()
   val elsewhere = [8 * minute, 8 * minute, 8 * minute]
   assertEq(
     dl(learning, "test", false, kind, mine, elsewhere, 0),
-    marshal.LearnedDeadline(40 * minute, "cmd+dir")
+    marshal.LearnedDeadline(up(40), "cmd+dir")
   )
   // too few runs in its directory: its command's runs anywhere
   assertEq(
     dl(learning, "test", false, kind, mine.take(2), elsewhere, 0),
-    marshal.LearnedDeadline(16 * minute, "cmd")
+    marshal.LearnedDeadline(up(16), "cmd")
   )
   // too few of its command: its kind's many runs are not a key, so the kind's default
   assertEq(
@@ -99,20 +104,20 @@ growing()
     next = next + next / 10
   // runs that do not grow keep twice their median
   val steady = Vector.fill(10, 10 * minute)
-  assertEq(dl(learning, "test", false, [], steady, [], 0).ms, 20 * minute)
+  assertEq(dl(learning, "test", false, [], steady, [], 0).ms, up(20))
 
 @test("a single outlier raises the deadline to half again it, until it leaves the window")
 outlier()
   val runs = Vector.fill(10, 10 * minute) ++ [60 * minute]
-  assertEq(dl(learning, "test", false, [], runs, [], 0).ms, 90 * minute)
+  assertEq(dl(learning, "test", false, [], runs, [], 0).ms, up(90))
   // twenty ordinary runs later it is forgotten
   val gone = runs ++ Vector.fill(20, 10 * minute)
-  assertEq(dl(learning, "test", false, [], gone, [], 0).ms, 20 * minute)
+  assertEq(dl(learning, "test", false, [], gone, [], 0).ms, up(20))
 
 @test("a run its deadline stopped sets the next deadline at half again how long it ran")
 overrun()
   val runs = [6 * minute, 6 * minute, 6 * minute]
-  assertEq(dl(learning, "test", false, [], runs, [], 0).ms, 12 * minute)
+  assertEq(dl(learning, "test", false, [], runs, [], 0).ms, up(12))
   assertEq(
     dl(learning, "test", false, [], runs, [], 12 * minute),
     marshal.LearnedDeadline(18 * minute, "overrun")
@@ -120,7 +125,7 @@ overrun()
   // a deadline the runs give that is later already is kept
   assertEq(
     dl(learning, "test", false, [], runs, [], 4 * minute),
-    marshal.LearnedDeadline(12 * minute, "cmd+dir")
+    marshal.LearnedDeadline(up(12), "cmd+dir")
   )
   // with nothing learned, the default stands unless the stopped run asks for more
   assertEq(dl(learning, "test", false, [], [], [], 45 * minute).ms, 135 * minute / 2)
@@ -130,7 +135,7 @@ overrun()
 @test("the margin over the longest run is configurable, and a huge longest saturates")
 margin()
   val tight = Learning(20, 3, 2, 0, 100)
-  assertEq(dl(tight, "test", false, [], [10, 10, 30], [], 0).ms, 30)
+  assertEq(dl(tight, "test", false, [], [10, 10, 30], [], 0).ms, 33)
   assertEq(dl(learning, "test", false, [], [1, 1, long.MaxValue], [], 0).ms, long.MaxValue)
 
 @test("a learned deadline is never below the floor")
@@ -138,13 +143,67 @@ floor()
   assertEq(marshal.deadlineMs(learning, "build", false, [1000, 1000, 1000]), 5 * minute)
   assertEq(marshal.expectedMs(learning, "build", false, [1000, 1000, 1000]), 1000)
 
+@test("a tenth more is added to what the runs teach, never to the floor")
+tenthMore()
+  // the median branch: twice 12 minutes is 24, and a tenth more 26.4
+  assertEq(marshal.deadlineMs(learning, "test", false, Vector.fill(3, 12 * minute)), 1584000)
+  // the longest branch: half again 40 minutes is 60, and a tenth more 66
+  assertEq(marshal.deadlineMs(learning, "test", false, [10 * minute, 10 * minute, 40 * minute]), 3960000)
+  // the case that stopped a gate: a learned 15 minutes needed 15.5; now 16.5 is learned
+  assertEq(marshal.deadlineMs(learning, "test", false, Vector.fill(3, 450000)), 990000)
+  // the floor is 5 minutes, not 5.5: runs whose tenth more is still under it keep it exactly
+  assertEq(marshal.deadlineMs(learning, "test", false, Vector.fill(3, 135000)), 5 * minute)
+  assertEq(marshal.deadlineMs(learning, "test", false, Vector.fill(3, 136363)), 5 * minute)
+  // one millisecond more of the median and the tenth shows: 272728 and a tenth is 300000.8
+  assertEq(marshal.deadlineMs(learning, "test", false, Vector.fill(3, 136364)), 300001)
+  assertEq(marshal.deadlineMs(learning, "test", false, Vector.fill(3, 150000)), 330000)
+  // the same by the longest branch, past the floor
+  assertEq(marshal.deadlineMs(learning, "test", false, [1000, 1000, 200001]), 330002)
+
+@test("the tenth is rounded up to the millisecond, so it is never less than exactly 1.1 times")
+tenthRoundsUp()
+  val none = Learning(20, 3, 2, 0)
+  // 2 x 5 = 10, 11 exactly
+  assertEq(marshal.deadlineMs(none, "x", false, [5, 5, 5]), 11)
+  // 2 x 3 = 6, 6.6 up to 7
+  assertEq(marshal.deadlineMs(none, "x", false, [3, 3, 3]), 7)
+  // 2 x 1 = 2, 2.2 up to 3
+  assertEq(marshal.deadlineMs(none, "x", false, [1, 1, 1]), 3)
+  // half again 50 is 75, 82.5 up to 83
+  assertEq(marshal.deadlineMs(none, "x", false, [1, 1, 50]), 83)
+  // across the hundreds: 2 x 333 = 666, 732.6 up to 733
+  assertEq(marshal.deadlineMs(none, "x", false, [333, 333, 333]), 733)
+  val samples: Vector[long] = [1, 2, 7, 99, 100, 101, 12345, 999999, 7777777]
+  for ms in samples
+    val got = marshal.deadlineMs(none, "x", false, [ms, ms, ms])
+    assert(got * 10 >= ms * 2 * 11 && got * 10 < ms * 2 * 11 + 10, s"$ms gave $got")
+  // a huge one saturates, as before
+  val half = long.MaxValue / 2
+  assertEq(marshal.deadlineMs(none, "x", false, [half, half, half]), long.MaxValue)
+
+@test("the enforced deadline, the expectation cap and the time left all start from the learned deadline with its tenth")
+tenthEverywhere()
+  val runs = Vector.fill(3, 12 * minute)
+  val learned = marshal.deadlineMs(learning, "test", false, runs)
+  assertEq(learned, up(24))
+  val d = enforced(learning, "test", false, four(runs, [], [], []), 0)
+  assertEq(d, marshal.LearnedDeadline(learned * 3 / 2, "cmd+dir"))
+  // an ETA basis is held to the deadline of the job: a run learned at 12 minutes under it is not
+  // cut, and one reckoned at more than it is held to it
+  val e = marshal.expectationFor(learning, "test", false, runs, None, d.ms)
+  assertEq(e.ms, 12 * minute)
+  val held = marshal.expectationFor(learning, "test", false, [60 * minute, 60 * minute, 60 * minute], None, d.ms)
+  assertEq(held.ms, d.ms)
+  // time left of a job that has run 30 of its 39.6 minutes counts down to that deadline
+  assertEq(marshal.timeLeft(EtaBasis(60 * minute, false), [], 30 * minute, d.ms).ms, d.ms - 30 * minute)
+
 @test("only the last window of runs is read")
 window()
   val old = Vector.fill(100, 100 * minute)
   val fresh = Vector.fill(20, 10 * minute)
-  assertEq(marshal.deadlineMs(learning, "test", false, old ++ fresh), 20 * minute)
+  assertEq(marshal.deadlineMs(learning, "test", false, old ++ fresh), up(20))
   val small = Learning(3, 1, 3, 0)
-  assertEq(marshal.deadlineMs(small, "x", false, [100, 1, 2, 3]), 6)
+  assertEq(marshal.deadlineMs(small, "x", false, [100, 1, 2, 3]), 7)
 
 @test("the median is the middle, or the mean of the two middles, of any order")
 medians()
@@ -177,20 +236,20 @@ deadlineChain()
   ]
   assertEq(
     marshal.jobDeadline(learning, "build", false, chain(three(10), three(11), three(12), three(13)), 0),
-    marshal.LearnedDeadline(20 * minute, "cmd+dir")
+    marshal.LearnedDeadline(up(20), "cmd+dir")
   )
   assertEq(
     marshal.jobDeadline(learning, "build", false, chain([], three(11), three(12), three(13)), 0),
-    marshal.LearnedDeadline(22 * minute, "cmd")
+    marshal.LearnedDeadline(up(22), "cmd")
   )
   // a new train script: its own name has no runs, its numbered siblings in its project have
   assertEq(
     marshal.jobDeadline(learning, "build", true, chain([], [], three(30), three(1)), 0),
-    marshal.LearnedDeadline(60 * minute, "norm+project")
+    marshal.LearnedDeadline(up(60), "norm+project")
   )
   assertEq(
     marshal.jobDeadline(learning, "build", false, chain([], [], [minute], three(13)), 0),
-    marshal.LearnedDeadline(26 * minute, "kind+project")
+    marshal.LearnedDeadline(up(26), "kind+project")
   )
   // two runs of each are too few anywhere: the kind's default
   val two = Vector.fill(2, 10 * minute)
@@ -201,7 +260,7 @@ deadlineChain()
   // a key's runs spread widely are still learned from: the longest is what the deadline covers
   assertEq(
     marshal.jobDeadline(learning, "build", false, chain([], [], [], [minute, minute, 54 * minute]), 0),
-    marshal.LearnedDeadline(81 * minute, "kind+project")
+    marshal.LearnedDeadline(up(81), "kind+project")
   )
   // a run its deadline stopped still asks for more
   assertEq(
@@ -231,27 +290,27 @@ private threeOf(m: long) -> Vector[long] = Vector.fill(3, m * minute)
 @test("a learned deadline is enforced at half again itself, at every key of the chain")
 marginEveryKey()
   assertEq(learning.enforcePct, 150)
-  // twice the median of 10-minute runs is 20 minutes, enforced at 30
+  // twice the median of 10-minute runs is 20 minutes, a tenth more is 22, enforced at 33
   assertEq(
     enforced(learning, "build", false, four(threeOf(10), threeOf(11), threeOf(12), threeOf(13)), 0),
-    marshal.LearnedDeadline(30 * minute, "cmd+dir")
+    marshal.LearnedDeadline(up(20) * 3 / 2, "cmd+dir")
   )
   assertEq(
     enforced(learning, "build", false, four([], threeOf(11), threeOf(12), threeOf(13)), 0),
-    marshal.LearnedDeadline(33 * minute, "cmd")
+    marshal.LearnedDeadline(up(22) * 3 / 2, "cmd")
   )
   assertEq(
     enforced(learning, "build", true, four([], [], threeOf(30), threeOf(1)), 0),
-    marshal.LearnedDeadline(90 * minute, "norm+project")
+    marshal.LearnedDeadline(up(60) * 3 / 2, "norm+project")
   )
   assertEq(
     enforced(learning, "build", false, four([], [], [minute], threeOf(13)), 0),
-    marshal.LearnedDeadline(39 * minute, "kind+project")
+    marshal.LearnedDeadline(up(26) * 3 / 2, "kind+project")
   )
   // what is learned is unchanged: only what is enforced is widened
   assertEq(
     marshal.jobDeadline(learning, "build", false, four([], [], [minute], threeOf(13)), 0),
-    marshal.LearnedDeadline(26 * minute, "kind+project")
+    marshal.LearnedDeadline(up(26), "kind+project")
   )
 
 @test("a deadline learned from a run its deadline stopped is widened too")
@@ -282,9 +341,9 @@ marginConfigured()
     enforced(exact, "build", false, four(threeOf(10), [], [], []), 0),
     marshal.jobDeadline(exact, "build", false, four(threeOf(10), [], [], []), 0)
   )
-  assertEq(enforced(exact, "build", false, four(threeOf(10), [], [], []), 0).ms, 20 * minute)
+  assertEq(enforced(exact, "build", false, four(threeOf(10), [], [], []), 0).ms, up(20))
   val double = Learning(20, 3, 2, 5 * minute, 150, 200)
-  assertEq(enforced(double, "build", false, four(threeOf(10), [], [], []), 0).ms, 40 * minute)
+  assertEq(enforced(double, "build", false, four(threeOf(10), [], [], []), 0).ms, up(20) * 2)
   // a floor-held deadline is widened from the floor
   assertEq(enforced(learning, "build", false, four([1000, 1000, 1000], [], [], []), 0).ms, 15 * minute / 2)
   // a huge one saturates
