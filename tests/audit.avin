@@ -1,0 +1,241 @@
+module tests
+
+// `marshal audit`: what it judges from crafted event logs (an inversion, borrows, jumps, a double
+// preemption, waits and sizing with known percentiles), its JSON, and a real daemon's three jobs.
+import dev.avinlang.json
+import dev.avinlang.marshal.audit
+import dev.avinlang.marshal.audit.Audit
+
+val Gb: long = 1024 * 1024 * 1024
+
+// One event line of job `id`: its `state` and `level` and reservation in GiB, submitted at `sub`;
+// `extra` is more members, starting with a comma.
+au(
+    ts: long,
+    name: string,
+    id: long,
+    state: string,
+    level: string,
+    gib: long,
+    extra: string = "",
+    sub: long = 0
+) -> string =
+  s"{\"ts\":$ts,\"event\":\"$name\",\"id\":$id,\"state\":\"$state\",\"level\":\"$level\",\"resv\":${gib * Gb},\"submittedAt\":${if sub > 0 then sub else ts}$extra}"
+
+// The audit of `lines`, for a 10G budget unless given.
+auditOf(lines: Vector[string], budget: long = 10 * Gb, since: long = 0) -> Audit
+  val a = Audit(budget, since)
+  for l in lines do a.add(l)
+  a
+
+@test("audit: a start under a higher job that did not fit is explained; one under a job that fitted is a problem")
+auditInversion()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 6),
+      au(1001, "started", 1, "running", "normal", 6),
+      au(1002, "submitted", 2, "queued", "urgent", 8),
+      au(1003, "submitted", 3, "queued", "low", 2),
+      au(1004, "started", 3, "running", "low", 2, ",\"borrower\":true"),
+      au(2000, "submitted", 4, "queued", "urgent", 1),
+      au(2001, "submitted", 5, "queued", "normal", 1),
+      au(2002, "started", 5, "running", "normal", 1)
+    ]
+  )
+  // job 3 passed job 2 (8G beside 6G: no); job 5 passed job 2 (no) and job 4 (1G beside 8G: yes)
+  assertEq(a.inversions.length, 3)
+  assertEq(a.inversions.filter(i -> i.fit == "not fitted").length, 2)
+  assertEq(a.inversions.filter(i -> i.fit == "fitted").length, 1)
+  assertEq(a.inversions.filter(i -> i.fit == "fitted")(0).waiting, 4)
+  assertEq(a.orderProblems(), 1)
+  assert(audit.verdict(a).startsWith("order 1 problems;"), audit.verdict(a))
+  assert(audit.text(a).contains("PROBLEM job 5 started while higher job 4 waited and fitted"), audit.text(a))
+
+@test("audit: without a budget the fit of a higher job is unknown, and unknown is not a problem")
+auditUnknownFit()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "urgent", 8),
+      au(1001, "submitted", 2, "queued", "low", 1),
+      au(1002, "started", 2, "running", "low", 1, ",\"borrower\":true")
+    ],
+    0
+  )
+  assertEq(a.inversions.toVector.map(i -> i.fit), ["unknown"])
+  assertEq(a.orderProblems(), 0)
+  assert(audit.verdict(a).startsWith("order ok;"), audit.verdict(a))
+
+@test("audit: a same-level start past an earlier job is a borrow, a dependency or a hold, or unexplained")
+auditSameLevel()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 6),
+      au(1001, "started", 1, "running", "normal", 6),
+      au(1002, "submitted", 2, "queued", "normal", 8),
+      au(1003, "submitted", 3, "waiting", "normal", 1, ",\"after\":[1]"),
+      au(1004, "submitted", 4, "queued", "normal", 1),
+      au(1005, "held", 4, "held", "normal", 1),
+      au(1006, "submitted", 5, "queued", "normal", 2),
+      au(1007, "started", 5, "running", "normal", 2, ",\"borrower\":true"),
+      au(1008, "submitted", 6, "queued", "normal", 1),
+      au(1009, "started", 6, "running", "normal", 1)
+    ]
+  )
+  // job 5 passed 2 (borrowing), 3 (dependency) and 4 (held); job 6 passed 2 without borrowing, so
+  // is unexplained
+  val js = a.jumps.toVector
+  assertEq(js.filter(x -> x.starter == 5).map(x -> x.reason).sorted, ["borrowing", "dependency", "held"])
+  assertEq(js.filter(x -> x.starter == 6).map(x -> x.reason).sorted, ["dependency", "held", "unexplained"])
+  assertEq(a.orderProblems(), 1)
+  assert(audit.text(a).contains("PROBLEM job 6 started ahead of earlier job 2"), audit.text(a))
+
+@test("audit: a borrower that started while the earlier job fitted is not explained by borrowing")
+auditBorrowedWhileFit()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 2),
+      au(1001, "submitted", 2, "queued", "normal", 2),
+      au(1002, "started", 2, "running", "normal", 2, ",\"borrower\":true")
+    ]
+  )
+  assertEq(a.jumps.toVector.map(x -> x.reason), ["unexplained"])
+
+@test("audit: a job preempted twice is flagged, and counts as a disruption each time")
+auditDoublePreemption()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 1),
+      au(1001, "started", 1, "running", "normal", 1),
+      au(1002, "stopping", 1, "stopping", "normal", 1, ",\"why\":\"preempted\""),
+      au(1003, "preempted", 1, "stopping", "normal", 1),
+      au(1003, "requeued", 1, "queued", "normal", 1),
+      au(1004, "started", 1, "running", "normal", 1),
+      au(1005, "preempted", 1, "stopping", "normal", 1),
+      au(1005, "requeued", 1, "queued", "normal", 1),
+      au(1006, "submitted", 2, "queued", "normal", 1),
+      au(1007, "started", 2, "running", "normal", 1),
+      au(1008, "evicted", 2, "stopping", "normal", 1),
+      au(1008, "requeued", 2, "queued", "normal", 1),
+      au(1009, "oom", 2, "ended", "normal", 1, ",\"outcome\":\"oom\",\"code\":9")
+    ]
+  )
+  assertEq(a.twicePreempted(), [1])
+  assertEq(a.disruptions.length, 4)
+  assert(audit.verdict(a).contains("disruptions 4 (1 preempted twice)"), audit.verdict(a))
+  assert(audit.text(a).contains("preempted 2, evicted 1, oom 1"), audit.text(a))
+  assert(audit.text(a).contains("PROBLEM preempted more than once (I7): job 1"), audit.text(a))
+
+@test("audit: waits per level have their percentiles, the longest three are named, and the WHY is not guessed")
+auditWaits()
+  val lines = Buffer[string]()
+  for n in 1 .. 10
+    val id = long(n)
+    lines += au(0, "submitted", id, "queued", "normal", 0, "", 100000)
+    lines += au(100000 + id * 1000, "started", id, "running", "normal", 0, "", 100000)
+  lines += au(0, "submitted", 20, "queued", "urgent", 0, "", 500000)
+  lines += au(500000, "started", 20, "running", "urgent", 0, "", 500000)
+  val a = auditOf(lines.toVector)
+  assertEq(a.waitsOf("normal").sorted, [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000])
+  val t = audit.text(a)
+  assert(t.contains("normal: 10 p50 5s p90 9s max 10s"), t)
+  assert(t.contains("urgent: 1 p50 0ms p90 0ms max 0ms"), t)
+  assert(t.contains("longest: job 10 (normal) 10s, why: not logged"), t)
+  assert(t.contains("longest: job 9 (normal) 9s"), t)
+  assert(t.contains("longest: job 8 (normal) 8s"), t)
+  assert(!t.contains("longest: job 7 "), t)
+  assert(audit.verdict(a).contains("wait p90 critical - urgent 0ms normal 9s low -"), audit.verdict(a))
+
+@test("audit: sizing ratios split into learned and unlearned keys, with reserved against peak hours")
+auditSizing()
+  val done = (id: long, gib: long, peakGib: long, from: string) ->
+    au(
+      10000 + id,
+      "finished",
+      id,
+      "ended",
+      "normal",
+      gib,
+      s",\"outcome\":\"exit\",\"code\":0,\"resvFrom\":\"$from\",\"peak\":${peakGib * Gb},\"startedAt\":1,\"run_ms\":3600000"
+    )
+  val a = auditOf(
+    [
+      done(1, 4, 2, "learned"),
+      done(2, 3, 2, "default"),
+      done(3, 2, 2, "default"),
+      done(4, 8, 2, "learned")
+    ]
+  )
+  assertEq(a.ratiosLearned.toVector.sorted, [200, 400])
+  assertEq(a.ratiosUnlearned.toVector.sorted, [100, 150])
+  val t = audit.text(a)
+  assert(t.contains("learned: 2 p50 2.00 p90 4.00 max 4.00"), t)
+  assert(t.contains("unlearned: 2 p50 1.00 p90 1.50 max 1.50"), t)
+  assert(t.contains("reserved 17.00 GiB-hours, peak times run time 8.00 GiB-hours"), t)
+  assert(audit.verdict(a).contains("sizing ratio p50 1.50"), audit.verdict(a))
+  assert(t.contains("4 ended, 4 ok") || t.contains("ok 4"), t)
+
+@test("audit: throughput counts how jobs ended; --since leaves earlier events out of every count")
+auditThroughputAndSince()
+  val end = (ts: long, id: long, outcome: string, code: long) ->
+    au(ts, "finished", id, "ended", "normal", 1, s",\"outcome\":\"$outcome\",\"code\":$code")
+  val lines = [
+    end(1000, 1, "exit", 0),
+    end(2000, 2, "exit", 1),
+    end(3000, 3, "timeout", 0),
+    end(4000 + 3600000, 4, "killed", 0)
+  ]
+  val all = auditOf(lines)
+  assertEq(all.ends.toVector, ["ok", "failed", "timeout", "killed"])
+  assert(audit.text(all).contains("ok 1, failed 1, timeout 1, killed 1"), audit.text(all))
+  val late = auditOf(lines, 10 * Gb, 4000)
+  assertEq(late.ends.toVector, ["killed"])
+  assertEq(late.events, 1)
+
+@test("audit: a line that is not an event is skipped and counted; an empty log is a clean report")
+auditSkipsNonEvents()
+  val a = auditOf(["not json", "{\"x\":1}", ""])
+  assertEq(a.unreadable, 2)
+  assertEq(a.orderProblems(), 0)
+  assert(
+    audit.verdict(a).startsWith(
+      "order ok; wait p90 critical - urgent - normal - low -; sizing ratio p50 -; disruptions 0"
+    )
+  )
+
+@test("audit --json: one object with the counts and the verdict")
+auditJson()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "urgent", 1),
+      au(1001, "submitted", 2, "queued", "low", 1),
+      au(1002, "started", 2, "running", "low", 1),
+      au(1003, "started", 1, "running", "urgent", 1)
+    ]
+  )
+  val j = json.parse(audit.toJson(a).render).ok.get
+  assertEq(j("order")("problems").asLong, Some(1))
+  assertEq(j("order")("inversions")(0)("fit").asString, Some("fitted"))
+  assertEq(j("wait_ms")("low")("count").asLong, Some(1))
+  assertEq(j("disruption")("preempted").asLong, Some(0))
+  assertEq(j("verdict").asString, Some(audit.verdict(a)))
+  assert(j("not_logged").asVector.get.length >= 4)
+
+@test("audit: a real daemon's three jobs end, and the audit finds the order ok")
+auditEndToEnd()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val ids = [
+    submitted(home, "--mem", "1G", "--", "true"),
+    submitted(home, "--mem", "1G", "--", "true"),
+    submitted(home, "--mem", "1G", "--", "true")
+  ]
+  for id in ids do assertEq(m(home, "wait", id.toString()).code, 0)
+  val r = m(home, "audit")
+  assertEq(r.code, 0)
+  assert(r.out.contains("3 ended, "), r.out)
+  assert(r.out.contains("ok 3"), r.out)
+  assert(r.out.contains("order ok;"), r.out)
+  val j = json.parse(m(home, "audit", "--json").out.trim).ok.get
+  assertEq(j("ended").asLong, Some(3))
+  assertEq(j("order")("problems").asLong, Some(0))
+  assertEq(m(home, "audit", "--bogus").code, 2)
