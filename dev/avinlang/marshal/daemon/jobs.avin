@@ -9,6 +9,7 @@ import dev.avinlang.marshal
 import dev.avinlang.marshal.{CpuMeter, QuietClock, Resident}
 import dev.avinlang.marshal.protocol.{JobView, NominationView, Spec}
 import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.takeslot
 
 // The state file's and the event log's names in marshal's home. They are new to 0.6, so a file an
 // earlier marshal left is never read.
@@ -100,10 +101,11 @@ notStarted(state: string) -> bool = state == "queued" || state == "held" || stat
 alive(state: string) -> bool = state == "running" || state == "stopping"
 
 // The scheduler's view of a job not running; `held` holds it whatever its own state (a paused queue).
+// Its seq is twice its id, leaving the odd numbers for take-slot's waiters (`waiterJob`).
 schedJob(j: Job, held: bool) -> sched.Job =
   sched.Job(
     j.id,
-    j.id,
+    j.id * 2,
     levelOf(j.level),
     j.resv,
     j.eligibleSince,
@@ -129,6 +131,24 @@ outsideRunning(pid: long, since: long, measured: long, defaultMem: long) -> sche
     measured,
     false,
     false,
+    true
+  )
+
+// The scheduler's view of take-slot's waiter `w`: a normal job by its arrival that marshal never
+// starts (`outside`), reserving `defaultMem`, placed just before marshal's job `nextId`, the first
+// submitted after it arrived. Its id is its pid negated.
+waiterJob(w: takeslot.Waiter, nextId: long, defaultMem: long) -> sched.Job =
+  sched.Job(
+    -w.pid,
+    nextId * 2 - 1,
+    sched.Normal,
+    defaultMem,
+    w.arrivedMicros / 1000,
+    false,
+    false,
+    false,
+    true,
+    "take-slot",
     true
   )
 
@@ -221,6 +241,8 @@ whyOf(
     val outside = running.count(r -> r.outside)
     val mine = running.length - outside
     return if outside == 0 then s"exclusive: $mine running" else s"exclusive: $mine running, $outside of take-slot"
+  for b in blocker.toList
+    if b < 0 then return s"behind take-slot (pid ${-b})"
   val borrows = blocker.isDefined || reservedFor.exists(o -> o != j.owner)
   if j.noBorrow && borrows
     for o in reservedFor.toList

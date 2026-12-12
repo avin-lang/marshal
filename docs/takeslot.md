@@ -28,5 +28,13 @@ overrides it (empty for none).
 marshal job holding it). A job held back by take-slot's memory says so in its WHY: `blocked (needs
 3.0G, 2.0G free; take-slot holds 8.0G)`.
 
-take-slot's waiters (`slot-waiting/`) are not read, and marshal writes no ticket there: take-slot
-counts units, not memory, so it waits for marshal's running jobs only by their units.
+- **One queue.** take-slot's waiters (`slot-waiting/<arrival>-<pid>`, live pids only) stand in
+  marshal's queue as normal jobs by their arrival. marshal never starts them, and starts no later
+  normal or low job while one waits ahead of it: such a job's WHY is `behind take-slot (pid N)`.
+  Urgent and critical jobs still go first. While marshal's own jobs wait, the daemon keeps one ticket
+  in `slot-waiting/`, named as take-slot names its own with the daemon's pid and holding the job's
+  units and the word `marshal`: the first waiting normal job's arrival, or, for an urgent or
+  critical job, a time ahead of every take-slot waiter. take-slot admits only its earliest live
+  ticket, so none of its later runs jumps marshal's earlier job. The ticket goes once nothing waits,
+  and while the queue is paused there is none. `status` counts the waiters, and `status --json` lists
+  their pids under `takeSlot.waiting`.

@@ -4,16 +4,19 @@ module tests
 // run is measured and charged against the memory budget and a dead one ignored; marshal's running
 // jobs are written into take-slot's units and removed when they end; a critical job holds land.lock
 // while it runs, through success, failure, a kill and a restart, and waits while take-slot holds it;
-// and take-slot.zsh itself waits for marshal's units. Each daemon has a 10G budget, so a take-slot
-// run, charged at least default_mem (8G), leaves 2G.
+// take-slot's waiters and marshal's own stand in one order of arrival within normal; and
+// take-slot.zsh itself waits for marshal's units and for its ticket. Each daemon has a 10G budget, so
+// a take-slot run, charged at least default_mem (8G), leaves 2G.
 import avin.fs
 import avin.process
 import avin.process.{Command, ExitStatus}
 import avin.threads
 import avin.threads.{Atomic, spawn}
+import avin.time
 import avin.time.millis
 import dev.avinlang.json
 import dev.avinlang.marshal.protocol.{StatusView, TakeSlotView}
+import dev.avinlang.marshal.takeslot
 
 private val tsGi: long = 1073741824
 
@@ -167,6 +170,86 @@ tsTakeSlotLandingFirst()
   assert(reaches(home, crit, "running"), m(home, "ls").out)
   assertEq(tsLanding(home), view(home, crit).pid.toString())
   assertEq(m(home, "kill", "--all", "--include-critical").code, 0)
+
+// Writes a take-slot ticket for the process `pid`, arrived `agoMs` before now; answers its file.
+tsTicket(home: string, pid: long, agoMs: long) -> string
+  fs.createDirAll(tsSlots(home) + "/slot-waiting").ok.get
+  val file = tsSlots(home) + "/slot-waiting/" + takeslot.ticketName(time.now().epochMicros - agoMs * 1000, pid)
+  fs.writeText(file, "1\n").ok.get
+  file
+
+// The tickets in take-slot's queue, earliest first.
+tsTickets(home: string) -> Vector[string] = fs.listDir(tsSlots(home) + "/slot-waiting").getOrElse([]).sorted
+
+@test("take-slot: an earlier waiter holds back a later normal job, which names it; urgent and critical jobs go first")
+tsWaiterFirst()
+  val w = tsProcess()
+  defer tsStop(w)
+  val home = tsHome()
+  defer cleanUp(home)
+  val ticket = tsTicket(home, w, 1000)
+  val id = sleeper(home, "--mem", "1G")
+  val low = sleeper(home, "--low", "--mem", "1G")
+  assert(within(5000, () -> view(home, id).why == s"behind take-slot (pid $w)"), view(home, id).why)
+  assertEq(view(home, id).state, "queued")
+  assertEq(view(home, low).state, "queued")
+  assertEq(tsShare(home).waiting, [w])
+  val urgent = sleeper(home, "--urgent", "--mem", "1G")
+  val crit = sleeper(home, "--critical", "--mem", "1G")
+  assert(reaches(home, urgent, "running"), m(home, "ls").out)
+  assert(reaches(home, crit, "running"), m(home, "ls").out)
+  assertEq(view(home, id).state, "queued")
+  // the waiter takes its slot: its ticket goes, and the queue moves on
+  fs.remove(ticket).ok.get
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  assert(reaches(home, low, "running"), m(home, "ls").out)
+  assertEq(m(home, "kill", "--all", "--include-critical").code, 0)
+
+@test("take-slot: a dead waiter's ticket holds nothing back")
+tsDeadWaiter()
+  val home = tsHome()
+  defer cleanUp(home)
+  val _ = tsTicket(home, NoProcess, 1000)
+  val id = sleeper(home, "--mem", "1G")
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  assertEq(tsShare(home).waiting, [])
+  assertEq(m(home, "kill", id.toString()).code, 0)
+
+@test("take-slot: a later take-slot.zsh waiter does not jump marshal's earlier waiting job, whose ticket stands first")
+tsMarshalFirst()
+  val holder = tsProcess()
+  defer tsStop(holder)
+  // the holder weighs no units, so take-slot's budget has room: only marshal's ticket holds it back
+  val home = tsHome(h -> fs.writeText(tsSlots(h) + s"/slot-units/$holder", "0\n").ok.get)
+  defer cleanUp(home)
+  assert(within(6000, () -> tsShare(home).holders.length == 1))
+  val id = sleeper(home, "--mem", "3G")
+  val daemonPid = fs.readText(home + "/daemon.pid").ok.get.trim
+  assert(within(3000, () -> tsTickets(home).exists(t -> t.endsWith("-" + daemonPid))), tsTickets(home).mkString(" "))
+  val mine = tsTickets(home).find(t -> t.endsWith("-" + daemonPid)).get
+  assertEq(fs.readText(tsSlots(home) + "/slot-waiting/" + mine).ok.get, "1\nmarshal\n")
+  val child = Command("zsh", tsScript(), home, "touch", "marker").withEnv("SLOT_LOCKDIR", tsSlots(home)).withEnv(
+    "SLOT_UNITS",
+    "1"
+  ).toFile(home + "/take-slot.out").errorsToOutput().start().ok.get
+  val code = Atomic(-1)
+  spawn(() ->
+    code.store(child.waitFor() match
+      Ok(ExitStatus.Exited(n)) -> n
+      _ -> 125))
+  assert(within(5000, () -> tsShare(home).waiting == [child.pid()]), m(home, "status").out)
+  assertEq(tsTickets(home)(0), mine)
+  threads.sleep(millis(11000))
+  assert(!fs.exists(home + "/marker"), "take-slot jumped marshal's earlier job")
+  // marshal's job is held by memory, not by the later waiter
+  assert(view(home, id).why.startsWith("blocked"), view(home, id).why)
+  tsStop(holder)
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  assert(within(3000, () -> !tsTickets(home).contains(mine)), "the ticket outlived the wait")
+  assert(within(15000, () -> code.load() >= 0), "take-slot never followed")
+  assertEq(code.load(), 0)
+  assert(fs.exists(home + "/marker"))
+  assertEq(m(home, "kill", id.toString()).code, 0)
 
 // The take-slot script marshal shares with; $TAKE_SLOT overrides.
 tsScript() -> string = process.env("TAKE_SLOT").getOrElse("/Users/ed/dev/sysl-lang/sysl/.claude/scripts/take-slot.zsh")

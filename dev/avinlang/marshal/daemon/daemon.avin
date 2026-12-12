@@ -135,6 +135,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   var landingPid: long = 0
   // who else holds land.lock, as `takeslot.Dir.landing` says: None for no one
   var landingOther: Option[long] = None
+  // its live waiters, earliest first
+  var slotWaiters: Vector[takeslot.Waiter] = []
+  // this daemon's ticket in its queue, for marshal's first waiting job: name, arrival (µs), units
+  var ticket: Option[(string, long, long)] = None
 
   settings() -> learn.Settings = learn.Settings(config.defaultMem, config.budget)
 
@@ -317,7 +321,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       holders.map(h -> h.charged).sum,
       holders,
       if landingPid != 0 then landingPid else landingOther.getOrElse(0),
-      job.getOrElse(0)
+      job.getOrElse(0),
+      slotWaiters.map(w -> w.pid)
     ))
 
   pressureName() -> string = schedReading().pressure match
@@ -681,12 +686,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   pass()
     settleWaiting()
-    lookAtLanding()
+    lookAtTakeSlot()
     val t = now()
     val cfg = sched.Config(config.budget, config.memFloor, config.killFloor)
     val r = schedReading()
     val res = standing()
-    val queued = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, holdsAll())).toVector
+    val queued = jobs.values.filter(j -> notStarted(j.state)).map(
+      j -> schedJob(j, holdsAll())
+    ).toVector ++ schedWaiters()
     val running = schedRunningAll()
     val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
     val actions = sched.decide(
@@ -718,13 +725,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   // ---- take-slot ----
 
-  // Reads who holds land.lock: one of marshal's running critical jobs (taken over after a restart),
-  // or someone else (`landingOther`), whom a critical job waits for.
-  lookAtLanding()
+  // Reads take-slot's waiters, and who holds land.lock: one of marshal's running critical jobs (taken
+  // over after a restart), or someone else (`landingOther`), whom a critical job waits for.
+  lookAtTakeSlot()
     landingOther = None
     val d = slots match
       Some(x) -> x
       None -> return
+    slotWaiters = d.waiters()
     val critical = jobs.values.filter(
       j -> alive(j.state) && j.level == "critical" && j.pid > 0
     ).map(j -> j.pid).toVector
@@ -733,18 +741,51 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       Some(p) -> landingOther = Some(p)
       None -> ()
 
+  // take-slot's waiters as the scheduler sees them: normal jobs by arrival that marshal never starts.
+  schedWaiters() -> Vector[sched.Job] =
+    slotWaiters.map(w -> waiterJob(w, firstSubmittedAfter(w.arrivedMicros), config.defaultMem))
+
+  // The id of marshal's first job submitted after `micros` (microseconds of the epoch): the next id
+  // when there is none.
+  firstSubmittedAfter(micros: long) -> long =
+    jobs.values.filter(j -> j.submittedAt * 1000 > micros).map(j -> j.id).toVector.sorted.headOption.getOrElse(nextId)
+
+  // The ticket marshal's waiting jobs keep in take-slot's queue (arrival in microseconds, units): None
+  // while the queue is held or no queued job is above low; otherwise the first queued job's, by
+  // level then arrival. An urgent or critical job's ticket is put ahead of every take-slot waiter, as
+  // it goes ahead of them in marshal's queue.
+  wantedTicket() -> Option[(long, long)]
+    if holdsAll() then return None
+    val queued = jobs.values.filter(j -> j.state == "queued" && j.level != "low").toVector.sortBy(j -> j.id)
+    val ahead = queued.filter(j -> j.level == "critical" || j.level == "urgent")
+    val first = (ahead ++ queued.filter(j -> j.level == "normal")).headOption match
+      Some(j) -> j
+      None -> return None
+    val arrived = first.submittedAt * 1000
+    val micros = if ahead.isEmpty then arrived else slotWaiters.headOption.map(
+      w -> if w.arrivedMicros - 1 < arrived then w.arrivedMicros - 1 else arrived
+    ).getOrElse(arrived)
+    Some((micros, unitsOf(first)))
+
   // What marshal's running job `j` weighs in take-slot's units: the peak cores learned for its key,
   // or those it has used so far where more.
   unitsOf(j: Job) -> long =
     takeslot.unitsFor(larger(if j.learnKey.isEmpty then -1 else learn.coresOf(learned, j.learnKey), j.cores))
 
-  // Brings take-slot's files in line with marshal's running jobs: each one that is not critical is
-  // registered with its units (`unitsOf`), and one that has ended is not; land.lock is held while a
-  // critical job runs, in one of their pids, and released once none does.
+  // Brings take-slot's files in line with marshal's jobs: each running one that is not critical is
+  // registered with its units (`unitsOf`), and one that has ended is not; the ticket of the first
+  // waiting job stands in `slot-waiting/` (`wantedTicket`); land.lock is held while a critical job
+  // runs, in one of their pids, and released once none does.
   shareSlots()
     val d = slots match
       Some(x) -> x
       None -> return
+    val ticketWanted = wantedTicket()
+    if ticketWanted != ticket.map(t -> (t.1, t.2))
+      d.lock()
+      for t in ticket.toList do d.removeTicket(t.0)
+      ticket = ticketWanted.map(w -> (d.putTicket(w.0, w.1), w.0, w.1))
+      d.unlock()
     val live = jobs.values.filter(j -> alive(j.state) && j.pid > 0).toVector
     val critical = live.filter(j -> j.level == "critical").map(j -> j.pid)
     val want = live.filter(j -> j.level != "critical").map(j -> (j.pid, unitsOf(j)))
@@ -777,9 +818,13 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   explain(cfg: sched.Config, r: sched.Reading, res: Option[SavedReservation])
     val running = schedRunningAll()
     val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
-    val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector
+    val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector ++ schedWaiters()
     var blocker: Option[long] = None
     for sj in sched.passOrder(waiting, res.map(v -> sched.Reservation(v.owner, v.since)))
+      // a take-slot waiter has no WHY of its own, but holds back the jobs after it
+      if sj.outside
+        if blocker.isEmpty then blocker = Some(sj.id)
+        continue
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
       val why = whyOf(
@@ -964,6 +1009,8 @@ run(home: string, resumed: bool = false) -> int
   d.reading = marshal.readMemory()
   d.diskFree = marshal.diskFree([home]).getOrElse(-1)
   d.restore(resumed)
+  // an earlier image of this daemon (a restart in place) may have left its ticket
+  for s in d.slots.toList do s.forgetTickets()
   spawn(() ->
     loop
       listener.accept() match

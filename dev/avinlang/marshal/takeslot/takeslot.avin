@@ -4,13 +4,18 @@ module dev.avinlang.marshal.takeslot
 // purpose, through the files it keeps in one directory and with no change to it:
 //
 //   slot-units/<pid>        a run holding units: the file holds how many; it counts while <pid> lives
+//   slot-waiting/<t>-<pid>  a run waiting for units, <t> its arrival as `%.6f` seconds of the epoch;
+//                           take-slot admits only the earliest live one, and only when it fits
 //   slot-units.mutex/pid    the mutex take-slot holds while it reads or changes slot-units, made by mkdir
 //   land.lock/pid           the landing lane, made by mkdir; a lock with no pid yet is being taken
 //
 // marshal reads the first, to measure take-slot's runs and charge them against its memory budget
 // (the daemon), and writes its own running jobs there in take-slot's units, so take-slot counts them
 // without knowing marshal exists. Its critical jobs hold `land.lock` while they run, as take-slot's
-// landing runs do. A file whose pid is dead is stale: marshal ignores it, and take-slot removes it.
+// landing runs do. take-slot's waiters stand in marshal's queue as normal jobs by arrival, which
+// marshal never starts and never starts a later normal or low job ahead of; and while marshal's own
+// jobs wait, the daemon keeps a ticket in `slot-waiting/` of the first one's arrival (ahead of every
+// take-slot waiter for an urgent or critical job), so the two queues are one order. A file whose pid is dead is stale: marshal ignores it, and take-slot removes it.
 import avin.fs
 import avin.process
 import avin.threads
@@ -42,12 +47,42 @@ treeOf(table: Vector[GroupedCpu], pid: long) -> Vector[long]
   val pids = marshal.jobTree(table, [], [], [pid]).pids.toVector.sorted
   if pids.isEmpty then [pid] else pids
 
+// The second line of marshal's tickets, which take-slot never reads.
+val TicketMark: string = "marshal"
+
+// A waiter's ticket name as take-slot writes it: `<seconds>.<six digits>-<pid>`, `arrivedMicros` the
+// arrival in microseconds of the epoch. take-slot's glob sorts these names by arrival.
+ticketName(arrivedMicros: long, pid: long) -> string =
+  s"${arrivedMicros / 1000000}.${(arrivedMicros % 1000000).toString().padStart(6, '0')}-$pid"
+
+// The arrival (microseconds of the epoch) and pid a ticket name holds, or None for another name.
+parseTicket(name: string) -> Option[(long, long)]
+  val dash = name.lastIndexOf("-")
+  if dash < 1 then return None
+  val time = name.slice(0, dash)
+  val dot = time.indexOf(".")
+  val (whole, fraction) = if dot < 0 then (time, "") else (time.slice(0, dot), time.slice(dot + 1, time.byteLength))
+  if dot >= 0 && fraction.isEmpty then return None
+  val micros = if fraction.isEmpty then Some(long(0)) else digits(fraction).flatMap(
+    _ -> digits((fraction + "000000").take(6))
+  )
+  (digits(whole), micros, digits(name.slice(dash + 1, name.byteLength))) match
+    (Some(seconds), Some(us), Some(pid)) -> Some((seconds * 1000000 + us, pid))
+    _ -> None
+
+private digits(text: string) -> Option[long] =
+  if text.nonEmpty && text.chars.forall(c -> '0' <= c <= '9') then text.toLongOption() else None
+
+// A take-slot run waiting for units: its pid and its arrival in microseconds of the epoch.
+data Waiter(pid: long, arrivedMicros: long)
+
 // The pid a file holds, or None when it is missing, empty or not a number.
 private pidIn(file: string) -> Option[long] = fs.readText(file).ok.flatMap(t -> t.trim.toLongOption())
 
 // take-slot's directory `dir`, used by the process `me` (the daemon).
 class Dir(val dir: string, val me: long)
   held() -> string = dir + "/slot-units"
+  waiting() -> string = dir + "/slot-waiting"
   mutex() -> string = dir + "/slot-units.mutex"
   landLock() -> string = dir + "/land.lock"
 
@@ -76,6 +111,35 @@ class Dir(val dir: string, val me: long)
     fs.listDir(held()).getOrElse([]).flatMap(name -> name.toLongOption().toList).filter(
       pid -> !ours.contains(pid) && alive(pid)
     ).sorted
+
+  // take-slot's live waiters, earliest first: every ticket in `slot-waiting/` of a live pid but this
+  // daemon's own. A ticket of a dead pid, or a name take-slot never makes, is ignored.
+  waiters() -> Vector[Waiter] =
+    fs.listDir(waiting()).getOrElse([]).flatMap(name -> parseTicket(name).toList).filter(
+      t -> t.1 != me && alive(t.1)
+    ).map(t -> Waiter(t.1, t.0)).sortBy(w -> w.arrivedMicros)
+
+  // Writes this daemon's ticket for a marshal job that arrived at `arrivedMicros` and weighs `units`;
+  // answers its name. take-slot admits none of its waiters that arrived after it while it stands.
+  // Call with the mutex held.
+  putTicket(arrivedMicros: long, units: long) -> string
+    val name = ticketName(arrivedMicros, me)
+    val _ = fs.createDirAll(waiting())
+    // a ticket that cannot be written leaves the job unseen by take-slot, as with none
+    val _ = marshal.writeAtomicVia(waiting() + "/" + name, s"$units\n$TicketMark\n", s"$dir/.ticket-$me.tmp")
+    name
+
+  removeTicket(name: string)
+    val _ = fs.remove(waiting() + "/" + name)
+
+  // Removes every ticket of this daemon's pid marked as marshal's: what an earlier image of it left
+  // before a restart in place. (A dead daemon's tickets name a dead pid, and take-slot removes them.)
+  forgetTickets()
+    for name in fs.listDir(waiting()).getOrElse([])
+      parseTicket(name) match
+        Some((_, pid)) if pid == me && fs.readText(waiting() + "/" + name).getOrElse("").contains(TicketMark) ->
+          removeTicket(name)
+        _ -> ()
 
   // Counts marshal's job `pid`, of `units` whole units, against take-slot's budget. Call with the
   // mutex held.

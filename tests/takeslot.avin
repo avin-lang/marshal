@@ -192,3 +192,51 @@ tsWhy()
     daemon.whyOf(ex, "queued", None, false, calm, [run], [], None, tsCfg, None, None),
     "exclusive: 0 running, 1 of take-slot"
   )
+  // a job behind a take-slot waiter names it
+  assertEq(
+    daemon.whyOf(tsJob(4, sched.Normal, 1), "queued", None, false, calm, [], [], None, tsCfg, Some(-77), None),
+    "behind take-slot (pid 77)"
+  )
+
+@test("take-slot: ticket names are take-slot's `<seconds>.<six digits>-<pid>`, read back; other names are not tickets")
+tsTickets()
+  assertEq(takeslot.ticketName(1700000000000042, 99), "1700000000.000042-99")
+  assertEq(takeslot.parseTicket("1700000000.000042-99"), Some((long(1700000000000042), long(99))))
+  assertEq(takeslot.parseTicket("12.5-7"), Some((long(12500000), long(7))))
+  assertEq(takeslot.parseTicket("12-7"), Some((long(12000000), long(7))))
+  for bad in ["x-1", "12.-7", "-7", "12.5", "12.5-x", "1.2.3-4"] do assert(takeslot.parseTicket(bad).isEmpty, bad)
+
+@test("take-slot: waiters are live tickets, earliest first, never this daemon's own; marshal's ticket is marked")
+tsWaiters()
+  val dir = tsDir()
+  defer fs.removeDirAll(dir)
+  val a = tsLive()
+  val b = tsLive()
+  defer tsKill(a)
+  defer tsKill(b)
+  val d = takeslot.Dir(dir, b)
+  fs.createDirAll(dir + "/slot-waiting").ok.get
+  fs.writeText(dir + "/slot-waiting/" + takeslot.ticketName(2000000, a), "1\n").ok.get
+  fs.writeText(dir + "/slot-waiting/" + takeslot.ticketName(1000000, NoProcess), "1\n").ok.get
+  val mine = d.putTicket(500000, 3)
+  assertEq(fs.readText(dir + "/slot-waiting/" + mine).ok.get, "3\nmarshal\n")
+  assertEq(d.waiters(), [takeslot.Waiter(a, 2000000)])
+  assertEq(takeslot.Dir(dir, 1).waiters(), [takeslot.Waiter(b, 500000), takeslot.Waiter(a, 2000000)])
+  d.forgetTickets()
+  assert(!fs.exists(dir + "/slot-waiting/" + mine), "the daemon's own ticket was left")
+  assertEq(fs.listDir(dir + "/slot-waiting").ok.get.length, 2)
+
+@test("take-slot: a waiter holds back every later normal and low job, but not urgent, critical or earlier ones")
+tsCoreWaiter()
+  val calm = sched.Reading(sched.PressureNormal, 64 * tsG)
+  // the waiter came after marshal's job 1 and before job 2 (seqs are twice the ids)
+  val w = daemon.waiterJob(takeslot.Waiter(55, 1000), 2, 8 * tsG)
+  assertEq(w.seq, long(3))
+  assertEq(w.level, sched.Normal)
+  val job = (id: long, level: sched.Level) -> sched.Job(id, id * 2, level, tsG, 0)
+  assertEq(sched.decide([w, job(2, sched.Normal), job(3, sched.Low)], [], [], calm, tsCfg, 10), [])
+  assertEq(sched.decide([w, job(1, sched.Normal)], [], [], calm, tsCfg, 10), [sched.Start(1, false)])
+  assertEq(
+    sched.decide([w, job(4, sched.Urgent), job(5, sched.Critical)], [], [], calm, tsCfg, 10),
+    [sched.Start(5, false), sched.Start(4, false)]
+  )
