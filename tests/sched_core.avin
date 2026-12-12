@@ -105,7 +105,8 @@ scI4Fcfs()
 
 @test("sched core I5: decide takes no duration, ETA or deadline, and shifting the clock changes nothing")
 scI5NoDuration()
-  // the signature, written out: its only time is `now` and the eviction instant, both instants
+  // the signature, written out: its only times are `now`, the eviction instant and the instant a
+  // reservation opened, all instants
   val f: (
     Vector[Job],
     Vector[Running],
@@ -113,14 +114,15 @@ scI5NoDuration()
     Reading,
     Config,
     long,
-    long
+    long,
+    Option[sched.Reservation]
   ) -> Vector[Action] = sched.decide
   val gate = scJob(1, Urgent, 20, since = 10)
   val r = [scRun(scJob(2, Normal, 8), 0), scRun(scJob(3, Normal, 14), 20, borrower = true)]
   val shift: long = 1000000000
   val gate2 = scJob(1, Urgent, 20, since = 10 + shift)
   val r2 = [scRun(scJob(2, Normal, 8), shift), scRun(scJob(3, Normal, 14), 20 + shift, borrower = true)]
-  assertEq(f([gate], r, [], scCalm(), scCfg, 100, 0), f([gate2], r2, [], scCalm(), scCfg, 100 + shift, 0))
+  assertEq(f([gate], r, [], scCalm(), scCfg, 100, 0, None), f([gate2], r2, [], scCalm(), scCfg, 100 + shift, 0, None))
 
 @test("sched core I6: preemption kills a minimal set of the waiting job's borrowers, and only to make it fit")
 scI6MinimalPreemption()
@@ -246,6 +248,55 @@ scCasePressureVsReservations()
   assertEq(scDecide([j], [nb], reading = scCalm(9)), [])
   // with the borrower gone 9G + its 6G measured is available: it is preempted for the live check
   assertEq(scDecide([j], [b], reading = scCalm(9)), [Preempt(2, 1), Nominate(1, 10 * scG)])
+
+// ---- owner reservations (3.4) ----
+
+// A job of `owner`, otherwise as `scJob`.
+scOwned(id: long, level: Level, resvG: long, owner: string, since: long = 0, noBorrow: bool = false) -> Job =
+  Job(id, id, level, resvG * scG, since, false, noBorrow, false, true, owner)
+
+// A reservation for `rel` opened at 50.
+val scRel: Option[sched.Reservation] = Some(sched.Reservation("rel", 50))
+
+scReserved(jobs: Vector[Job], running: Vector[Running], now: long = 100) -> Vector[Action] =
+  sched.decide(jobs, running, [], scCalm(), scCfg, now, 0, scRel)
+
+@test("sched core reservation: another owner's job starts as a borrower though nothing waits ahead of it")
+scReserveOthersBorrow()
+  assertEq(scReserved([scOwned(1, Normal, 4, "other"), scOwned(2, Normal, 4, "rel")], []), [Start(2, false), Start(1, true)])
+  // a critical job of another owner borrows too
+  assertEq(scReserved([scOwned(3, Critical, 4, "other")], []), [Start(3, true)])
+  // outside a reservation the same job starts normally
+  assertEq(scDecide([scOwned(1, Normal, 4, "other")], []), [Start(1, false)])
+
+@test("sched core reservation: the owner's jobs go first, whatever their level and arrival")
+scReserveOwnerFirst()
+  // room for one 20G job: the owner's normal job, submitted after an urgent one of another owner, starts
+  val q = [scOwned(1, Urgent, 20, "other"), scOwned(2, Normal, 20, "rel")]
+  assertEq(scReserved(q, [scRun(scOwned(9, Normal, 10, "x"), 0)]), [Start(2, false)])
+
+@test("sched core reservation: the owner's job preempts another owner's borrower started inside the window")
+scReservePreempts()
+  // the borrower is ahead of the owner's job in the order and started before it was submitted
+  val b = scRun(scOwned(1, Urgent, 20, "other"), 60, borrower = true)
+  val j = scOwned(2, Normal, 20, "rel", since = 80)
+  assertEq(scReserved([j], [b]), [Preempt(1, 2), Nominate(2, 20 * scG)])
+  // the preempted job, back with noBorrow, does not start beside the owner's while the window stands
+  val back = scOwned(1, Urgent, 4, "other", since = 90, noBorrow = true)
+  assertEq(scReserved([back], [scRun(j, 90)]), [])
+
+@test("sched core reservation: a job running before the window opened is never preempted")
+scReserveSparesEarlier()
+  val j = scOwned(2, Critical, 20, "rel", since = 80)
+  // started normally before the window: the owner's job waits for it
+  assertEq(scReserved([j], [scRun(scOwned(1, Normal, 20, "other"), 10)]), [])
+  // even one that started as a borrower before the window is preempted only by the plain rule
+  assertEq(scReserved([j], [scRun(scOwned(1, Normal, 20, "other"), 40, borrower = true)]), [])
+  // the owner's own borrower is not preempted for the owner by the reservation either
+  assertEq(scReserved([scOwned(3, Normal, 20, "rel", since = 80)], [scRun(scOwned(4, Normal, 20, "rel"), 60, borrower = true)]), [])
+  // outside a reservation, a borrower is preempted only by a job ahead of it that waited before it started
+  val b = scRun(scOwned(1, Urgent, 20, "other"), 60, borrower = true)
+  assertEq(scDecide([scOwned(2, Normal, 20, "rel", since = 80)], [b]), [])
 
 // ---- eviction ----
 

@@ -52,7 +52,8 @@ data Job(
     exclusive: bool = false,
     noBorrow: bool = false,
     held: bool = false,
-    ready: bool = true
+    ready: bool = true,
+    owner: string = ""
 )
 
 // A running job: started at `startedAt` (the daemon's clock), using `measured` bytes now, a borrower
@@ -68,6 +69,13 @@ data Reading(pressure: Pressure, available: long, diskOk: bool = true)
 // The scheduler's limits in bytes: the memory budget (the polite share already applied), the free
 // memory the live check keeps beside a starting job, and the free memory below which a job is evicted.
 data Config(budget: long, memFloor: long = 2147483648, killFloor: long = 1073741824)
+
+// A standing reservation (`marshal reserve --owner o --for t`): the owner it is for and the instant
+// it opened, on the daemon's clock. While it stands, the owner's eligible jobs are taken first, every
+// job of another owner starts only as a borrower, and a borrower of another owner that started inside
+// the window is preemptible by any job of the owner. A job that was running when the window opened is
+// not touched by it.
+data Reservation(owner: string, since: long)
 
 // Memory freed for waiting job `id` by preemption, held for it until it starts.
 data Nomination(id: long, memory: long)
@@ -109,6 +117,20 @@ held(r: Running) -> long = larger(r.job.resv, r.measured)
 // daemon records an event and runs its pass on one clock reading, so a borrower started by the pass
 // that the submission of `j` set off carries `j`'s own instant, and it started while `j` waited.
 preemptible(r: Running, j: Job) -> bool = r.borrower && ahead(j, r.job) && j.eligibleSince <= r.startedAt
+
+// Whether running job `r` may be preempted for waiting job `j`, with `reservation` standing: as
+// `preemptible`, or `j` is the reserving owner's and `r` a borrower of another owner that started
+// inside the window.
+preemptibleUnder(r: Running, j: Job, reservation: Option[Reservation]) -> bool =
+  preemptible(r, j) || reservation.exists(
+    v -> j.owner == v.owner && r.job.owner != v.owner && r.borrower && r.startedAt >= v.since
+  )
+
+// `jobs` in the order a pass takes them: under a reservation, the reserving owner's first, each part
+// in the order.
+passOrder(jobs: Vector[Job], reservation: Option[Reservation]) -> Vector[Job] = reservation match
+  None -> inOrder(jobs)
+  Some(v) -> inOrder(jobs.filter(j -> j.owner == v.owner)) ++ inOrder(jobs.filter(j -> j.owner != v.owner))
 
 // What `j` is charged against the budget: an exclusive job reserves the whole of it.
 charge(j: Job, cfg: Config) -> long = if j.exclusive then cfg.budget else j.resv
@@ -167,11 +189,12 @@ minimalVictims(
     running: Vector[Running],
     nominated: Vector[Nomination],
     reading: Reading,
-    cfg: Config
+    cfg: Config,
+    reservation: Option[Reservation] = None
 ) -> Vector[Running]
   val stopping = running.filter(r -> r.stopping).map(r -> r.job.id)
   if fits(j, running, stopping, nominated, reading, cfg) then return []
-  val candidates = running.filter(r -> !r.stopping && preemptible(r, j)).sortWith(victimOrder)
+  val candidates = running.filter(r -> !r.stopping && preemptibleUnder(r, j, reservation)).sortWith(victimOrder)
   var k = 1
   while k <= candidates.length && !fits(
     j,
@@ -216,6 +239,10 @@ evictOne(running: Vector[Running]) -> Option[Running] =
 // Only the first eligible job that does not fit preempts in a pass, so strict order (I3) is kept for
 // that job: a later job that does not fit could start only as a borrower while it stands behind one
 // that waits, so it claims nothing from a borrower until it is first.
+//
+// `reservation` is the owner reservation standing now, if any (`Reservation`): its owner's jobs are
+// taken first, and another owner's job that starts is a borrower whether or not a job waits ahead of
+// it. Outside a reservation no job that started normally is ever preempted.
 decide(
     jobs: Vector[Job],
     running: Vector[Running],
@@ -223,7 +250,8 @@ decide(
     reading: Reading,
     cfg: Config,
     now: long,
-    evictAfter: long = 0
+    evictAfter: long = 0,
+    reservation: Option[Reservation] = None
 ) -> Vector[Action]
   if reading.pressure == PressureCritical || reading.available < cfg.killFloor
     if now < evictAfter then return []
@@ -233,16 +261,17 @@ decide(
   var live = running
   var noms = nominated
   var blockedAhead = false
-  for j in inOrder(jobs.filter(eligible))
+  for j in passOrder(jobs.filter(eligible), reservation)
+    val borrowing = blockedAhead || reservation.exists(v -> j.owner != v.owner)
     // a job preempted or evicted once never borrows again
-    if j.noBorrow && blockedAhead then continue
+    if j.noBorrow && borrowing then continue
     if fits(j, live, [], noms, reading, cfg)
-      out += Start(j.id, blockedAhead)
-      live = live ++ [Running(j, now, 0, blockedAhead)]
+      out += Start(j.id, borrowing)
+      live = live ++ [Running(j, now, 0, borrowing)]
       noms = noms.filter(n -> n.id != j.id)
       continue
     if !blockedAhead
-      val victims = minimalVictims(j, live, noms, reading, cfg)
+      val victims = minimalVictims(j, live, noms, reading, cfg, reservation)
       if victims.nonEmpty
         for v in victims do out += Preempt(v.job.id, j.id)
         // The nomination is the room `j` takes when it starts, not the memory its victims hold. Once
