@@ -78,7 +78,8 @@ clean runs' held levels of the first trusted key, rounded up to a quarter). `uni
 the units came from: a key (`cmd+dir`, `cmd`, `norm+project`, `kind+project`), `given`, `default`
 (its class's share of the budget), `live` (raised while it ran, having used more than it weighed for
 `raise_after`), `exclusive` or `quick`; `deadline_from` where its deadline did: a key, `given`,
-`quick`, `overrun` or `none` (the kind's default); `project` the project its `dir` is in, which it
+`quick`, `overrun` or `none` (the kind's default, which a job also has where `kind+project` would
+stop it sooner than that); `project` the project its `dir` is in, which it
 learns under. All three are absent from an older daemon or log. `units_asked` (a number of units) and `units_capped` (true) are
 present only on a job that gave units and weighs the fewer its command's runs teach: `units_asked`
 is what it gave. `cores` is how many cores a running job kept busy over the last two
