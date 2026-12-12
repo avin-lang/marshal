@@ -17,10 +17,10 @@ Written from `docs/design-0.6.md` (sections 1, 3, 7, 8, 9, 11 item 7). Nothing o
   adopts the saved running jobs by pid. A dropped client never touches its job (I10).
 - `config.avin` (rewritten): memory, reserve, default_mem, default_deadline, kill_grace,
   preempt_grace, mem_floor, kill_floor, evict_interval, disk_min, projects, nofile. Unknown key = error.
-- `cli/cli.avin` (rewritten): daemon, run, submit, ls, status [--json], kill (id, --owner, --label,
+- `cli/cli.avin` (rewritten): daemon, run, submit, ls, status [--json], kill (id, --owner, --description,
   --all, --include-critical), wait, tail, stop, restart, reserve/unreserve, hold/release <id>,
   pause/resume (whole queue), top, version, help. Flags: --critical --urgent --low --exclusive
-  --external --owner --kind --label --mem --deadline --quiet-timeout --dir --after/--after-ok/--after-any.
+  --external --owner --kind --description --mem --deadline --quiet-timeout --dir --after/--after-ok/--after-any.
 - `top`: data source moved to the new protocol; the units line replaced by memory figures.
 
 ## Modules deleted

@@ -40,7 +40,7 @@ val Commands: Vector[(string, string)] = [
   ),
   ("status [<id>] [--json]", "the memory budget in use, the machine's pressure and the queue; <id>: that job's state"),
   (
-    "kill <id> | --owner <o> | --label <text> | --all [--include-critical]",
+    "kill <id> | --owner <o> | --description <text> | --all [--include-critical]",
     "ends the job's whole process tree (a queued job is cancelled), or every job selected; critical jobs only with --include-critical"
   ),
   ("hold <id>", "keeps a queued job from starting; it keeps its place"),
@@ -71,11 +71,11 @@ val Commands: Vector[(string, string)] = [
     "each kind learned (of one owner): its reservation, typical duration, runs and spread; subcategories under their parent"
   ),
   (
-    "history [--owner <o>] [--kind <k>] [--level <l>] [--label <text>] [--since <t>] [--failed] [--limit <n>] [--json]",
+    "history [--owner <o>] [--kind <k>] [--level <l>] [--description <text>] [--since <t>] [--failed] [--limit <n>] [--json]",
     "ended jobs from the event log, newest first (20 by default)"
   ),
   (
-    "stats [--owner <o>] [--kind <k>] [--level <l>] [--label <text>] [--since <t>] [--json]",
+    "stats [--owner <o>] [--kind <k>] [--level <l>] [--description <text>] [--since <t>] [--json]",
     "per learning key (owner/kind, or the command without a kind): runs, share ok, p50/p90/max duration, timeouts, peak memory"
   ),
   (
@@ -84,8 +84,8 @@ val Commands: Vector[(string, string)] = [
   ),
   ("events [--follow] [--since <t>] [<filter>]", "the logged events as JSON lines; --follow goes on until killed"),
   (
-    "amend <id> [--level <l>] [--mem <size>] [--deadline [+]<t>] [--label <text>] [--after <ids>]",
-    "changes a job in place: queued, any of these, keeping its place; running, only --level, --deadline and --label"
+    "amend <id> [--level <l>] [--mem <size>] [--deadline [+]<t>] [--description <text>] [--after <ids>]",
+    "changes a job in place: queued, any of these, keeping its place; running, only --level, --deadline and --description"
   ),
   ("rerun <id>", "submits an ended job again, as it was submitted and amended; prints the new id"),
   (
@@ -108,8 +108,8 @@ How marshal learns
   --kind <k>    the type of work, the SAME kind for the same work every time: compiler-gate, train.
                 Start a new kind, or a subcategory (gate/full, gate/one-file), only when the size
                 really differs. `marshal kinds` lists what is learned.
-  --label <t>   describes this run for people. Anything instance-specific (a ticket, a branch, a
-                file list) goes in the label, never in the kind.
+  --description <t>   describes this run for people. Anything instance-specific (a ticket, a branch, a
+                file list) goes in the description, never in the kind.
   Without --kind a job learns under its exact command and place; a kind not seen before reserves
   the default (8G) until its first runs are learned.\
 """
@@ -126,7 +126,7 @@ Options of submit and run:
   --kind <k>        the type of work, the same kind for the same work every time; with the owner
                     it is what marshal learns the job's memory and deadline from (one / level:
                     gate/full). Without it, the job learns under its exact command and place
-  --label <text>    a note for people about this run: one line of at most 80 characters
+  --description <text>    a note for people about this run: one line of at most 80 characters
   --mem <size>      the memory it reserves, exactly, such as 20G (default: learned; 8G until then)
   --exclusive       reserve the whole budget: start once nothing runs, and nothing beside it
   --external        its work runs outside its own processes (docker run, a VM): it reserves exactly
@@ -258,7 +258,7 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
   var level = ""
   var owner = ""
   var kind = ""
-  var label = ""
+  var description = ""
   var mem: long = -1
   var exclusive = false
   var external = false
@@ -288,8 +288,8 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
         kind = value(word)?
         for why in learn.kindRefusal(kind).toList do return Err(why)
         i += 1
-      "--label" ->
-        label = marshal.checkLabel(value(word)?)?
+      "--description" ->
+        description = marshal.checkDescription(value(word)?)?
         i += 1
       "--mem" ->
         val v = value(word)?
@@ -328,7 +328,7 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
       if level.isEmpty then "normal" else level,
       owner,
       kind,
-      label,
+      description,
       "",
       mem,
       exclusive,
@@ -378,7 +378,7 @@ withPlace(s: Spec, place: string) -> Spec =
     s.level,
     s.owner,
     s.kind,
-    s.label,
+    s.description,
     place,
     s.mem,
     s.exclusive,
@@ -465,7 +465,9 @@ stateClass(state: string) -> string = state match
   "ended" -> "ended"
   _ -> "queued"
 
-val ListingColumns: Vector[string] = ["ID", "LEVEL", "STATE", "KIND", "OWNER", "RESV", "MEM", "ELAPSED", "LABEL", "WHY"]
+val ListingColumns: Vector[string] = [
+  "ID", "OWNER", "KIND", "LEVEL", "STATE", "RESV", "MEM", "ELAPSED", "DESCRIPTION", "WHY"
+]
 
 // A job's row in `ls`.
 listingRow(j: JobView) -> Vector[string]
@@ -479,14 +481,14 @@ listingRow(j: JobView) -> Vector[string]
   val why = if j.state == "running" && j.borrower then "borrowing" elif j.state == "stopping" then "stopping" else j.why
   [
     j.id.toString(),
+    if j.owner.isEmpty then "-" else j.owner,
+    if j.kind.isEmpty then "-" else j.kind,
     j.level,
     state,
-    if j.kind.isEmpty then "-" else j.kind,
-    if j.owner.isEmpty then "-" else j.owner,
     marshal.roundSize(j.resv),
     if j.measured > 0 then marshal.roundSize(j.measured) else "-",
     elapsed,
-    j.label,
+    j.description,
     why
   ]
 
@@ -567,25 +569,25 @@ jobStatus(j: JobView) -> string = j.state match
 kill(args: Vector[string]) -> int
   if args.length == 1 && !args(0).startsWith("-") then return withId(args, id -> killed(Request.Kill(id)))
   var owner = ""
-  var label = ""
+  var description = ""
   var all = false
   var critical = false
   var i = 0
   while i < args.length
     val word = args(i)
     word match
-      "--owner" | "--label" ->
+      "--owner" | "--description" ->
         if i + 1 >= args.length then return complain(s"marshal: $word needs a value")
-        if word == "--owner" then owner = args(i + 1) else label = args(i + 1)
+        if word == "--owner" then owner = args(i + 1) else description = args(i + 1)
         i += 1
       "--all" -> all = true
       "--include-critical" -> critical = true
       _ -> return complain(unknownOption(word))
     i += 1
-  if !all && owner.isEmpty && label.isEmpty then return complain(
-    "marshal: kill takes a job id, --owner, --label or --all"
+  if !all && owner.isEmpty && description.isEmpty then return complain(
+    "marshal: kill takes a job id, --owner, --description or --all"
   )
-  killed(Request.KillMany(owner, label, all, critical))
+  killed(Request.KillMany(owner, description, all, critical))
 
 killed(request: Request) -> int = askDaemon(request) match
   Ok(Killed(jobs)) ->

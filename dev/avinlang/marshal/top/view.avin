@@ -178,10 +178,10 @@ val OverdueStyle: Style = AlertStyle
 // Whether a line's row is drawn on `OverdueStyle`: a job running past its deadline.
 overdue(l: Line) -> bool = l.job.state == "running" && l.job.deadlineMs > 0 && l.job.elapsedMs > l.job.deadlineMs
 
-// The most cells the LABEL column takes, the fewest (its heading), and the cells COMMAND keeps at
-// least: the LABEL column is narrowed, or left out, on a screen too narrow to leave COMMAND that.
-val LabelCap: int = 24
-val LabelMin: int = 5
+// The most cells the DESCRIPTION column takes, the fewest (its heading), and the cells COMMAND keeps at
+// least: the DESCRIPTION column is narrowed, or left out, on a screen too narrow to leave COMMAND that.
+val DescriptionCap: int = 24
+val DescriptionMin: int = 5
 val CommandMin: int = 20
 
 // The KIND column's width. A kind and its marks wider than it are cut in the kind's name, never the marks.
@@ -192,13 +192,24 @@ val LevelWidth: int = 8
 
 // The ID column's index and its fewest cells (its heading, and the ids up to 99999); a wider id widens it.
 val IdColumn: int = 0
+val OwnerColumn: int = 1
 val IdMin: int = 5
+
+// The DESCRIPTION column: as wide as the longest description drawn, measured in display cells, between its
+// heading and `DescriptionCap`, cut with an ellipsis; always drawn, empty for a job without a description, except
+// where the screen would leave COMMAND under `CommandMin` cells. The OWNER column, right after ID, is
+// the widest owner drawn (`ownerWidthOf`), between `OwnerMin` and `OwnerCap`, a column of fixed width
+// like the rest, so that on a narrow screen the columns after it go first and it stays beside ID.
+val DescriptionColumn: Column = Column("DESCRIPTION", 0, min = DescriptionMin, max = DescriptionCap, fit = true)
+val OwnerCap: int = 10
+val OwnerMin: int = 5
 
 val columns: Vector[Column] = [
   Column("ID", IdMin, 1),
+  Column("OWNER", OwnerMin),
+  Column("KIND", KindWidth),
   Column("LEVEL", LevelWidth),
   Column("STATE", 14),
-  Column("KIND", KindWidth),
   Column("CORES", 5, 1),
   Column("RESV", 6, 1),
   Column("MEM", 5, 1),
@@ -211,11 +222,11 @@ val columns: Vector[Column] = [
 
 // The columns CORES, PEAK and LEVEL sit at, and the narrowest screens that show them. A narrower
 // screen leaves CORES out first, then PEAK, then LEVEL (all are still in `ls` and the JSON), so that
-// OWNER, LABEL and COMMAND keep their room.
-val LevelColumn: int = 1
-val CoresColumn: int = 4
-val PeakColumn: int = 7
-val StartedColumn: int = 8
+// OWNER, DESCRIPTION and COMMAND keep their room.
+val LevelColumn: int = 3
+val CoresColumn: int = 5
+val PeakColumn: int = 8
+val StartedColumn: int = 9
 val CoresWidth: int = 140
 val PeakWidth: int = 130
 val LevelShownWidth: int = 90
@@ -239,13 +250,16 @@ private onScreen[T](all: Vector[T], width: int) -> Vector[T] =
 
 // The columns a screen `width` cells wide draws. Without PEAK, STARTED is 7 wide (its heading and
 // `hh:mm`), or 11 where a shown job started on another day.
-columnsFor(width: int, startedWidth: int, idWidth: int = IdMin) -> Vector[Column] =
+columnsFor(width: int, startedWidth: int, idWidth: int = IdMin, ownerWidth: int = OwnerMin) -> Vector[Column] =
   onScreen(
     columns.map(
       c -> if c.title == "STARTED" && !showsPeak(width) then Column(
         "STARTED",
         startedWidth
-      ) else if c.title == "ID" then Column("ID", maxInt(idWidth, IdMin), 1) else c
+      ) else if c.title == "ID" then Column("ID", maxInt(idWidth, IdMin), 1) else if c.title == "OWNER" then Column(
+        "OWNER",
+        ownerWidth
+      ) else c
     ),
     width
   )
@@ -253,7 +267,7 @@ columnsFor(width: int, startedWidth: int, idWidth: int = IdMin) -> Vector[Column
 // Which of `cols` fit whole in `width` cells: the columns of fixed width from the left while each
 // fits, with the blank before it; the first that does not, and every column of fixed width after it,
 // are left out, so the rightmost (the least needed) go first and none is drawn cut. The flexible and
-// fit columns (OWNER, LABEL, COMMAND) are left to the table, which narrows or leaves them out itself.
+// fit columns (OWNER, DESCRIPTION, COMMAND) are left to the table, which narrows or leaves them out itself.
 wholeColumns(cols: Vector[Column], width: int) -> Vector[bool]
   val out = Vector.newBuilder[bool]()
   var used = 0
@@ -280,6 +294,10 @@ keptOf[T](all: Vector[T], keep: Vector[bool]) -> Vector[T] = all.zip(keep).filte
 idWidthOf(rows: Vector[Vector[Span]]) -> int =
   rows.foldLeft(IdMin, (w, r) -> maxInt(w, r(IdColumn).text.charCount))
 
+// The OWNER column's width for the cells of `rows`: the widest owner drawn, between `OwnerMin` and `OwnerCap`.
+ownerWidthOf(rows: Vector[Vector[Span]]) -> int =
+  minInt(OwnerCap, rows.foldLeft(OwnerMin, (w, r) -> maxInt(w, textWidth(r(OwnerColumn).text))))
+
 // A measured size for the RSS and PEAK columns: `-` where nothing was measured.
 measuredText(bytes: long) -> string = if bytes <= 0 then "-" else marshal.roundSize(bytes)
 
@@ -298,9 +316,10 @@ allCells(l: Line, since: long, zone: time.Zone, today: string, width: int) -> Ve
   val j = l.job
   [
     Span(j.id.toString()),
+    Span(ownerText(j)),
+    Span(fittedKind(j.kind, KindWidth)),
     Span(j.level),
     styled(stateOf(l)),
-    Span(fittedKind(j.kind, KindWidth)),
     Span(if j.state == "running" && j.cores >= 0 then marshal.formatCores(j.cores) else "-"),
     Span((if j.resvFrom == "given" then "" else "~") + marshal.roundSize(j.resv)),
     Span(measuredText(if j.state == "running" then j.measured else 0)),
@@ -328,25 +347,16 @@ startedShort(j: JobInfo, zone: time.Zone, today: string) -> string
   val at = time.epochMillis(j.startedAt).atZone(zone)
   if at.format("YYYY-MM-DD") == today then at.format("hh:mm") else at.format("MM-DD hh:mm")
 
-// The LABEL column: as wide as the longest label drawn, measured in display cells, between its heading
-// and `LabelCap`, cut with an ellipsis; always drawn, empty for a job without a label, except where the
-// screen would leave COMMAND under `CommandMin` cells. The OWNER column before it is fitted the same
-// way, up to `OwnerCap`; LABEL gives way first, then OWNER.
-val LabelColumn: Column = Column("LABEL", 0, min = LabelMin, max = LabelCap, fit = true)
-val OwnerCap: int = 10
-val OwnerColumn: Column = Column("OWNER", 0, min = LabelMin, max = OwnerCap, fit = true)
+// A row of `cells` with the description put before the command, the last cell; the description
+// empty for a job without a description, which the table still draws at its heading's width.
+withDescriptionCell(cells: Vector[Span], description: string) -> Vector[Span] =
+  cells.slice(0, cells.length - 1) ++ [Span(description), cells(cells.length - 1)]
 
-// The columns `base` (the last of them COMMAND) with OWNER and LABEL put before COMMAND.
-withLabelColumn(base: Vector[Column]) -> Vector[Column] = base.slice(0, base.length - 1) ++ [
-  OwnerColumn,
-  LabelColumn,
+// The columns `base` (the last of them COMMAND) with DESCRIPTION put before COMMAND.
+withDescriptionColumn(base: Vector[Column]) -> Vector[Column] = base.slice(0, base.length - 1) ++ [
+  DescriptionColumn,
   base(base.length - 1)
 ]
-
-// A row of `cells` with the owner and the label put before the command, the last cell; the label
-// empty for a job without one, which the table still draws at its heading's width.
-withLabelCell(cells: Vector[Span], owner: string, label: string) -> Vector[Span] =
-  cells.slice(0, cells.length - 1) ++ [Span(owner), Span(label), cells(cells.length - 1)]
 
 // How long, in milliseconds, the selected row stays highlighted after the last key.
 val IdleHideMs: long = 5000
@@ -722,9 +732,9 @@ class App(val sock: string)
       // a column of fixed width is drawn whole or not at all, since a cut number reads as another;
       // the scrollbar's column is kept out of the room while the lines overflow the rows
       val listed = if shown.length > area.h - 1 && area.h > 1 && area.w >= 2 then area.w - 1 else area.w
-      val chosen = columnsFor(area.w, startedWidth, idWidthOf(full))
+      val chosen = columnsFor(area.w, startedWidth, idWidthOf(full), ownerWidthOf(full))
       val whole = wholeColumns(chosen, listed)
-      val drawing = Table(withLabelColumn(keptOf(chosen, whole)))
+      val drawing = Table(withDescriptionColumn(keptOf(chosen, whole)))
       // a bar down the right edge while the lines overflow the rows, over the lines loaded
       drawing.scrollbar = Some(Scrollbar())
       drawing.selected = table.selected
@@ -733,7 +743,7 @@ class App(val sock: string)
       drawing.drawSpans(
         g,
         area,
-        rows.zip(shown).map(p -> withLabelCell(keptOf(p.0, whole), ownerText(p.1.job), p.1.job.label))
+        rows.zip(shown).map(p -> withDescriptionCell(keptOf(p.0, whole), p.1.job.description))
       )
       table.selected = drawing.selected
       table.offset = drawing.offset
@@ -784,14 +794,14 @@ class App(val sock: string)
     logView.draw(g, inside, logLines)
     if logLines.isEmpty then g.text(inside.x, inside.y, "(nothing in the log yet)", Muted, inside)
 
-  // The fixed header of the log pane: the job's kind with its marks, then its whole state (`fullState`) and its owner beside it, its label if it has one (beside them when it fits, else on rows of its own), and its whole command line, wrapped to the
-  // pane, labels in bold and values dim, then a rule; the log scrolls below it, so none of this
+  // The fixed header of the log pane: the job's kind with its marks, then its whole state (`fullState`) and its owner beside it, its description if it has one (beside them when it fits, else on rows of its own), and its whole command line, wrapped to the
+  // pane, descriptions in bold and values dim, then a rule; the log scrolls below it, so none of this
   // can be taken for a line the job printed. At least one row is left for the log, so a command
   // too long for a short pane ends in an ellipsis. Returns the rows used (none if the pane is too
   // small to also show a log row).
   private drawLogHeader(g: Grid, box: Rect, j: JobInfo) -> int
     if box.h < 5 || box.w < 1 then return 0
-    val width = maxInt(box.w - LogLabel.charCount, 1)
+    val width = maxInt(box.w - LogHeadWidth.charCount, 1)
     val lines = wrapChars(j.argv.mkString(" "), width)
     val kind = if j.kind.isEmpty then "-" else j.kind
     // the kind's line carries, after the kind, the job's whole state and its owner: the state is
@@ -800,44 +810,44 @@ class App(val sock: string)
     // since the job list's OWNER column cuts it, and ends in an ellipsis
     val owner = ownerText(j)
     val ownerPart = OwnerWord.charCount + textWidth(owner)
-    val stateX = box.x + LogLabel.charCount + kind.charCount + LabelGap
+    val stateX = box.x + LogHeadWidth.charCount + kind.charCount + WordGap
     val stateWordEnd = stateX + StateWord.charCount
     val state = fullState(j)
-    val stateShown = fitted(state, maxInt(box.x + box.w - stateWordEnd - LabelGap - ownerPart, 1))
-    val ownerX = stateWordEnd + textWidth(stateShown) + LabelGap
+    val stateShown = fitted(state, maxInt(box.x + box.w - stateWordEnd - WordGap - ownerPart, 1))
+    val ownerX = stateWordEnd + textWidth(stateShown) + WordGap
     val ownerEnd = ownerX + ownerPart
-    // the label stands after the owner when it fits there whole; otherwise it has rows of its own
+    // the description stands after the owner when it fits there whole; otherwise it has rows of its own
     // under the kind's, wrapped to the pane, whole while there is room: one command row, the rule
-    // and one log row stay, and a label cut short ends in an ellipsis
-    val inlineX = ownerEnd + LabelGap + LabelWord.charCount
-    val inline = j.label.nonEmpty && inlineX + textWidth(j.label) <= box.x + box.w
-    val labelLines = if j.label.isEmpty || inline then [] else wrapChars(j.label, width)
-    val labelShown = labelLines.take(maxInt(box.h - 4, 1))
-    val labelClipped = labelLines.length > labelShown.length
-    // kind, the label's rows, the rule and at least one log row leave this many for the command
-    val room = maxInt(box.h - 3 - labelShown.length, 0)
+    // and one log row stay, and a description cut short ends in an ellipsis
+    val inlineX = ownerEnd + WordGap + DescriptionWord.charCount
+    val inline = j.description.nonEmpty && inlineX + textWidth(j.description) <= box.x + box.w
+    val descriptionLines = if j.description.isEmpty || inline then [] else wrapChars(j.description, width)
+    val descriptionShown = descriptionLines.take(maxInt(box.h - 4, 1))
+    val descriptionClipped = descriptionLines.length > descriptionShown.length
+    // kind, the description's rows, the rule and at least one log row leave this many for the command
+    val room = maxInt(box.h - 3 - descriptionShown.length, 0)
     val shownLines = if lines.length <= room then lines else lines.take(room)
     val clipped = lines.length > shownLines.length
     g.text(box.x, box.y, "kind", Style.plain().with(Bold), box)
-    g.text(box.x + LogLabel.charCount, box.y, kind, Muted, box)
+    g.text(box.x + LogHeadWidth.charCount, box.y, kind, Muted, box)
     g.text(stateX, box.y, StateWord.trim, Style.plain().with(Bold), box)
     g.text(stateWordEnd, box.y, stateShown, Muted, box)
     g.text(ownerX, box.y, OwnerWord.trim, Style.plain().with(Bold), box)
     g.text(ownerX + OwnerWord.charCount, box.y, owner, Muted, box)
     if inline
-      g.text(ownerEnd + LabelGap, box.y, LabelWord.trim, Style.plain().with(Bold), box)
-      g.text(inlineX, box.y, j.label, Muted, box)
-    for (text, k) in labelShown.zipWithIndex
-      val last = labelClipped && k == labelShown.length - 1
+      g.text(ownerEnd + WordGap, box.y, DescriptionWord.trim, Style.plain().with(Bold), box)
+      g.text(inlineX, box.y, j.description, Muted, box)
+    for (text, k) in descriptionShown.zipWithIndex
+      val last = descriptionClipped && k == descriptionShown.length - 1
       val t = if last && text.charCount > 1 then text.take(text.charCount - 1) + "…" elif last then "…" else text
-      if k == 0 then g.text(box.x, box.y + 1, LabelWord.trim, Style.plain().with(Bold), box)
-      g.text(box.x + LogLabel.charCount, box.y + 1 + k, t, Muted, box)
-    val top = box.y + 1 + labelShown.length
+      if k == 0 then g.text(box.x, box.y + 1, DescriptionWord.trim, Style.plain().with(Bold), box)
+      g.text(box.x + LogHeadWidth.charCount, box.y + 1 + k, t, Muted, box)
+    val top = box.y + 1 + descriptionShown.length
     for (text, k) in shownLines.zipWithIndex
       val last = clipped && k == shownLines.length - 1
       val t = if last && text.charCount > 1 then text.take(text.charCount - 1) + "…" elif last then "…" else text
       if k == 0 then g.text(box.x, top, "command", Style.plain().with(Bold), box)
-      g.text(box.x + LogLabel.charCount, top + k, t, Muted, box)
+      g.text(box.x + LogHeadWidth.charCount, top + k, t, Muted, box)
     val ruleY = top + maxInt(shownLines.length, 1)
     g.hline(box.x, ruleY, box.w, Style.fg(Cyan), clip = box)
     ruleY - box.y + 1
@@ -880,7 +890,7 @@ class App(val sock: string)
     if message.nonEmpty && room > 0
       g.textIn(x + 1, y, room, message, Style.fg(Yellow), 1, line)
 
-// The kill dialog's rows for `l`, `since` milliseconds after the snapshot: its label, when it has
+// The kill dialog's rows for `l`, `since` milliseconds after the snapshot: its description, when it has
 // one; its command, each long path cut to its last two parts (`shortPath`) so the end of a script's
 // path shows; and its state as the STATE column says it, with how long it has run for one that runs
 // (`running for 25:00`, `borrowing for 3:00`).
@@ -889,8 +899,8 @@ killDetails(l: Line, since: long) -> Vector[(string, string)]
   val (state, _) = stateOf(l)
   val runs = j.state == "running" || j.state == "stopping"
   val stateText = if runs then s"$state for ${clock(elapsedOf(l, since))}" else state
-  val label: Vector[(string, string)] = if j.label.isEmpty then [] else [("label", j.label)]
-  label ++ [("command", j.argv.map(shortPath).mkString(" ")), ("state", stateText)]
+  val description: Vector[(string, string)] = if j.description.isEmpty then [] else [("description", j.description)]
+  description ++ [("command", j.argv.map(shortPath).mkString(" ")), ("state", stateText)]
 
 // A path of more than two parts as `…/` and its last two (`…/train/train373.zsh`); any other word as
 // it is.
@@ -929,16 +939,16 @@ private logScroll() -> ScrollView
   view.rows = 10
   view
 
-// A job's state, owner and label in the log pane header stand after its kind, in that order: `state`,
-// `owner` or `label`, two spaces, the text, with `LabelGap` spaces before each word. An owner never
-// given shows `-`. A label that does not fit there whole has rows of its own under the kind's.
+// A job's state, owner and description in the log pane header stand after its kind, in that order: `state`,
+// `owner` or `description`, two spaces, the text, with `WordGap` spaces before each word. An owner never
+// given shows `-`. A description that does not fit there whole has rows of its own under the kind's.
 val StateWord: string = "state  "
 val OwnerWord: string = "owner  "
-val LabelWord: string = "label  "
-val LabelGap: int = 3
+val DescriptionWord: string = "description  "
+val WordGap: int = 3
 
-// The width of the log pane header's labels (`kind`, `command`) and the space after them.
-val LogLabel: string = "command "
+// The width of the log pane header's descriptions (`kind`, `command`) and the space after them.
+val LogHeadWidth: string = "command "
 
 // The keys the bottom line names, each with its word.
 val footerKeys: Vector[(string, string)] = [
@@ -1021,8 +1031,8 @@ drawHeader(
   val barWidth = meterWidth(g.width)
   val bracket = MeterAt + barWidth + 2
   g.text(0, 1, "mem")
-  val label = s"${marshal.roundSize(s.held)}/${marshal.roundSize(s.budget)}"
-  memBar(g, MeterAt, 1, barWidth, s.reserved, s.held, s.budget, label)
+  val caption = s"${marshal.roundSize(s.held)}/${marshal.roundSize(s.budget)}"
+  memBar(g, MeterAt, 1, barWidth, s.reserved, s.held, s.budget, caption)
   g.text(bracket + 1, 1, fittedParts(memoryParts(s), g.width - bracket - 1))
   machineText(g, 0, 2, s)
   4
@@ -1098,8 +1108,8 @@ tintRow(g: Grid, x: int, y: int, w: int, bg: Style)
 // The memory meter, `width` cells between brackets from column `x` of row `y`, drawn in bars: the
 // memory the running jobs reserve (`reserved`) in cyan, and what admission counts them holding beyond
 // it (`held`, a job's measured memory where it is more than its reservation) in blue, as shares of
-// `budget`, with `label` inside against `]`; empty for a budget of 0 (none set).
-memBar(g: Grid, x: int, y: int, width: int, reserved: long, held: long, budget: long, label: string = "")
+// `budget`, with `caption` inside against `]`; empty for a budget of 0 (none set).
+memBar(g: Grid, x: int, y: int, width: int, reserved: long, held: long, budget: long, caption: string = "")
   g.gauge(
     x,
     y,
@@ -1107,7 +1117,7 @@ memBar(g: Grid, x: int, y: int, width: int, reserved: long, held: long, budget: 
     [Segment(real(reserved), Style.fg(Cyan)), Segment(real(held - reserved), Style.fg(Blue))],
     real(budget),
     bars = true,
-    label = label
+    label = caption
   )
 
 private minInt(a: int, b: int) -> int = if a < b then a else b

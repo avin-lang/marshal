@@ -6,7 +6,7 @@ lands the green ones. It is a plain zsh script installed with the formula (the H
 
 ```
 train.zsh [--remote R] [--target B] [--build CMD] --test CMD [--on-red report|bisect]
-          [--owner NAME] [--label TEXT] [--step-deadline T] [--repo DIR] [--marshal BIN] <branch>...
+          [--owner NAME] [--description TEXT] [--step-deadline T] [--repo DIR] [--marshal BIN] <branch>...
 ```
 
 | Option | Meaning |
@@ -18,7 +18,7 @@ train.zsh [--remote R] [--target B] [--build CMD] --test CMD [--on-red report|bi
 | `--target B` | the branch to land on (default: the one the remote's HEAD names) |
 | `--on-red` | `report` (default): a red gate lands nothing; `bisect`: blame the failing branches and land the rest |
 | `--owner NAME` | the owner of the gate job (default `$USER`) |
-| `--label TEXT` | the gate job's label (default `train <target> <branches>`) |
+| `--description TEXT` | the gate job's description (default `train <target> <branches>`) |
 | `--step-deadline T` | the gate's deadline (default `12h`) |
 | `--repo DIR` | the repository (default: the current directory) |
 | `--marshal BIN` | the marshal executable (default `$MARSHAL`, else `marshal`) |
@@ -31,7 +31,7 @@ kept, 2 for a usage error.
 1. Fetches the remote and makes a throwaway worktree on the target as the remote has it.
 2. Merges each branch, as the remote has it, in the order given. A branch that does not merge is
    blamed by name; it is not gated, and with `--on-red bisect` the rest go on without it.
-3. Submits the gate as `marshal run --critical --owner <o> --kind train --label <l> --deadline <t>
+3. Submits the gate as `marshal run --critical --owner <o> --kind train --description <l> --deadline <t>
    --dir <worktree> -- sh -c "<build> && <test>"`. The command is the same on every train and its
    place maps to the repository, so marshal learns the gate's real peak memory and run time.
 4. On green, pushes the merged commit to the target, moves the repository's own target branch on to

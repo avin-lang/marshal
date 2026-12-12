@@ -13,13 +13,13 @@ Every heavy build, test or benchmark goes through marshal, under `caffeinate -di
 does not sleep under it:
 
 ```
-caffeinate -dimsu marshal run --dir ~/dev/sysl --owner sysl --kind compiler-gate --label "fix-x: parser tests" -- make test > ~/scratch/test.log 2>&1
+caffeinate -dimsu marshal run --dir ~/dev/sysl --owner sysl --kind compiler-gate --description "fix-x: parser tests" -- make test > ~/scratch/test.log 2>&1
 ```
 
 - `--dir` is where the command runs (default: the current directory). Give it explicitly: an agent's
   shell may not be where it thinks.
 - `--owner` is the project, `--kind` the type of work (the same kind for the same work every time),
-  and `--label` says what this run is, for people. See [How marshal learns](#how-marshal-learns).
+  and `--description` says what this run is, for people. See [How marshal learns](#how-marshal-learns).
 - Leave out `--mem` and `--deadline`: marshal learns them from the kind's earlier runs.
 - After `--` comes the command, word for word; nothing after `--` is an option.
 
@@ -59,13 +59,13 @@ is described by three names, each with one purpose:
 | --- | --- | --- |
 | `--owner` | the project or release the work is for; `kill --owner` and `reserve` act on it. Default: the first directory under `~/dev` (config `projects`) that the job's `--dir` is in | `sysl`, `fettle` |
 | `--kind` | the type of work, **the same kind for the same work every time**. With the owner it is what marshal learns from | `compiler-gate`, `stage2-build`, `train` |
-| `--label` | describes this one run for people. It may differ every run and is never learned from | `ip3 helpers, 4 files` |
+| `--description` | describes this one run for people. It may differ every run and is never learned from | `ip3 helpers, 4 files` |
 
 - **Start a new kind only when the size really differs.** A kind may have one subcategory level,
   `gate/full` and `gate/one-file`; a second `/` is refused. A new subcategory starts from its
   parent's highest recent peak (never less safe than the parent); after its first run it uses its
   own record. The parent's record counts its subcategories' runs too.
-- **Anything instance-specific (a ticket, a branch, a file list) goes in the label, never in the
+- **Anything instance-specific (a ticket, a branch, a file list) goes in the description, never in the
   kind.** A kind that changes every run never learns anything.
 - **Without `--kind`** a job learns under its exact command and its place: inside a git repository
   the repository and the path within the worktree (so every worktree of one repository shares it),
@@ -138,7 +138,7 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `wait --until <condition> [--timeout t] [--since t]` | waits for an event ([Waking on events](#waking-on-events)) |
 | `ls [--json] [--running] [--queued] [--ended] [--owner o] [--level l] [--kind k]` | the jobs, and why each queued one waits |
 | `status [<id>] [--json]` | the memory budget, the machine and the queue; or one job |
-| `kill <id>` / `kill --owner o` / `--label text` / `--all` `[--include-critical]` | ends a job's whole process tree, or every job selected; critical jobs only with `--include-critical` |
+| `kill <id>` / `kill --owner o` / `--description text` / `--all` `[--include-critical]` | ends a job's whole process tree, or every job selected; critical jobs only with `--include-critical` |
 | `hold <id>`, `release <id>` | keeps a queued job from starting, in its place; lets it start again |
 | `pause`, `resume` | holds the whole queue (running jobs go on), and releases it |
 | `reserve --owner o --for t`, `unreserve` | [a reservation](#reservations) for one owner's work, at most 24h |
@@ -160,7 +160,7 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `--critical`, `--urgent`, `--low` | the job's [level](#levels-borrowing-and-preemption); normal by default |
 | `--owner <name>` | the project the work is for |
 | `--kind <k>` | the type of work; with the owner, what marshal learns from |
-| `--label <text>` | a note for people about this run: one line, at most 80 characters |
+| `--description <text>` | a note for people about this run: one line, at most 80 characters |
 | `--mem <size>` | the reservation, exactly (`20G`, `512M`); still learned from |
 | `--exclusive` | reserves the whole budget: starts once nothing runs, and nothing starts beside it (benchmarks) |
 | `--external` | its work runs outside its own processes (`docker run`, a VM): it reserves exactly `--mem`, which it must give, and is never learned from |
@@ -211,8 +211,8 @@ Jobs already running when the window opens finish normally.
 
 ## Reading the queue
 
-`marshal ls` lists the jobs queued and running, then the last 10 ended: ID, LEVEL, STATE, KIND,
-OWNER, RESV (its reservation), MEM (measured now), ELAPSED, LABEL and WHY. A queued job's WHY says
+`marshal ls` lists the jobs queued and running, then the last 10 ended: ID, OWNER, KIND, LEVEL, STATE,
+RESV (its reservation), MEM (measured now), ELAPSED, DESCRIPTION and WHY. A queued job's WHY says
 why it has not started:
 
 | WHY | Meaning |
@@ -291,13 +291,13 @@ pattern that begins with `-`.
 
 `history` and `stats` read the event log (`events.v7.jsonl`) directly, so they need no daemon.
 
-- `marshal history` lists ended jobs, newest first: ID, LEVEL, OWNER, KIND, OUTCOME (`ok`, `failed`,
+- `marshal history` lists ended jobs, newest first: ID, OWNER, KIND, LEVEL, OUTCOME (`ok`, `failed`,
   `signal`, `killed`, `timeout`, `quiet`, `evicted`, `oom`, `cancelled`, `lost`), EXIT, DURATION,
-  PEAK, ENDED and LABEL. `--failed` keeps the jobs that did not exit 0; `--limit n` (20).
+  PEAK, ENDED and DESCRIPTION. `--failed` keeps the jobs that did not exit 0; `--limit n` (20).
 - `marshal stats` has one row per learning key, `owner/kind` or the command for a job without a
   kind: RUNS, OK (the share that exited 0), P50, P90 and MAX of the run times, TIMEOUTS, and PEAK
   P50 and PEAK MAX.
-- Both take `--owner`, `--kind`, `--level`, `--label <text>` (contained), `--since <t>` (`90m`,
+- Both take `--owner`, `--kind`, `--level`, `--description <text>` (contained), `--since <t>` (`90m`,
   `2h`, `3d`, `1w`, or a local date `2026-11-07`, `2026-11-07T14:30`) and `--json`.
 - `marshal kinds` lists what is learned ([How marshal learns](#how-marshal-learns)).
 
@@ -316,14 +316,14 @@ marshal: job 4991 amended:
 | --- | --- | --- |
 | `--level <l>` | yes, in its place by arrival | yes: it changes whom it is preempted and evicted before |
 | `--deadline <t>`, `--deadline +<t>` | yes | yes, if still ahead of it |
-| `--label <text>` | yes | yes |
+| `--description <text>` | yes | yes |
 | `--mem <size>` | yes | refused: it was admitted on it |
 | `--after`, `--after-ok`, `--after-any <ids>` | yes (`none` for none; not while held) | refused |
 
 Every value is checked before any is applied, so a refusal (exit 2) changes nothing. Each amend is
 logged as an `amended` event with each change's `from` and `to`. An ended job is not amended:
 `marshal rerun <id>` submits it again, with its command, directory, environment, level, owner,
-kind, label, and the memory and deadline it was given or amended to.
+kind, description, and the memory and deadline it was given or amended to.
 
 ## Waking on events
 
@@ -346,7 +346,7 @@ $ marshal events --follow critical-done
 | `any` | any event (`events` only) |
 
 Filters follow a colon, joined by commas: `kind=<k>`, `level=<l>`, `outcome=<o>` (endings only), and
-`label=<text>` (last; it takes the rest). `wait --until` prints the event that met the condition as
+`description=<text>` (last; it takes the rest). `wait --until` prints the event that met the condition as
 one JSON line and exits 0, or 124 at `--timeout`. `events` prints every logged event its filter
 passes; `--follow` goes on until killed. `--since` looks back from a job id, a time ago (`10m`), or
 `@<milliseconds>`.

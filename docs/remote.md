@@ -63,7 +63,7 @@ On `/v1/status`:
   is larger.
 - `reservation` is the owner reservation standing, `{"owner", "until", "left_s"}`, or `null`.
 
-A `Job` is `{"id", "level", "state", "owner", "kind", "label", "dir", "why", "resv_bytes",
+A `Job` is `{"id", "level", "state", "owner", "kind", "description", "dir", "why", "resv_bytes",
 "resv_from", "measured_bytes", "peak_bytes", "borrower", "preempted", "preemptions", "evictions",
 "exclusive", "external", "submitted", "started", "ended", "elapsed_s", "deadline_s", "outcome",
 "exit"}`. Every field is present, and `null` where marshal does not know it.

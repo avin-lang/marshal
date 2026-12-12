@@ -2,7 +2,7 @@
 # The merge train: gates a batch of branches together and lands them.
 #
 # usage: train.zsh [--remote R] [--target B] [--build CMD] --test CMD [--on-red report|bisect]
-#                  [--owner NAME] [--label TEXT] [--step-deadline T] [--repo DIR]
+#                  [--owner NAME] [--description TEXT] [--step-deadline T] [--repo DIR]
 #                  [--marshal BIN] <branch>...
 #
 # It merges the branches, as the remote has them, onto the target branch as the remote has it, in
@@ -24,7 +24,7 @@
 
 usage() {
     print -u2 -- "usage: train.zsh [--remote R] [--target B] [--build CMD] --test CMD [--on-red report|bisect]"
-    print -u2 -- "                 [--owner NAME] [--label TEXT] [--step-deadline T] [--repo DIR]"
+    print -u2 -- "                 [--owner NAME] [--description TEXT] [--step-deadline T] [--repo DIR]"
     print -u2 -- "                 [--marshal BIN] <branch>..."
 }
 
@@ -40,7 +40,7 @@ build=
 gatetest=
 onred=report
 owner=${USER:-train}
-label=
+description=
 deadline=12h
 repo=.
 mbin=${MARSHAL:-marshal}
@@ -49,7 +49,7 @@ branches=()
 while (( $# )); do
     case $1 in
     --help|-h) usage; exit 0 ;;
-    --remote|--target|--build|--test|--on-red|--owner|--label|--step-deadline|--repo|--marshal)
+    --remote|--target|--build|--test|--on-red|--owner|--description|--step-deadline|--repo|--marshal)
         (( $# >= 2 )) || die "$1 needs a value"
         case $1 in
         --remote) remote=$2 ;;
@@ -58,7 +58,7 @@ while (( $# )); do
         --test) gatetest=$2 ;;
         --on-red) onred=$2 ;;
         --owner) owner=$2 ;;
-        --label) label=$2 ;;
+        --description) description=$2 ;;
         --step-deadline) deadline=$2 ;;
         --repo) repo=$2 ;;
         --marshal) mbin=$2 ;;
@@ -125,7 +125,7 @@ if (( $#missing )); then
     exit 1
 fi
 
-[[ -n $label ]] || label="train $target ${(j: :)branches}"
+[[ -n $description ]] || description="train $target ${(j: :)branches}"
 
 blamed=
 headsha=
@@ -157,7 +157,7 @@ gate() {
     local cmd=$gatetest
     [[ -n $build ]] && cmd="$build && $gatetest"
     print -- "=== STEP gate"
-    "$mbin" run --critical --owner "$owner" --kind train --label "$label" --deadline "$deadline" \
+    "$mbin" run --critical --owner "$owner" --kind train --description "$description" --deadline "$deadline" \
         --dir "$tree" -- sh -c "$cmd"
 }
 
