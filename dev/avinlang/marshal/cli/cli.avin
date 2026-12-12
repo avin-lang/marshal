@@ -73,7 +73,7 @@ val Commands: Vector[(string, string)] = [
   ),
   (
     "amend <id> [options]",
-    "changes a job's settings in place: queued, it keeps its place; running, only --deadline, --label, --retries, --quiet-timeout"
+    "changes a job's settings in place: queued, it keeps its place, and --quick, --landing, --exclusive or --dev moves it to that lane; running, only --deadline, --label, --retries, --quiet-timeout"
   ),
   (
     "pause [<id>]",
@@ -211,11 +211,18 @@ Options of amend (each as submit takes it; give at least one):
   --after <ids>, --after-ok <ids>, --after-any <ids>
                     not running yet: the jobs it waits for, instead of those it waited for;
                     a queued job waits again and rejoins the queue where it was
+  --quick, --landing, --exclusive, --dev, --lane <dev|quick|landing|exclusive>
+                    not running yet: move it into that lane (--dev: none of the others), checked
+                    as submit checks the lane; it keeps its arrival, priority and urgency. Into
+                    quick, a deadline it was given over 2m needs --deadline 2m or less with it;
+                    a learned one becomes the 2m cap, and leaving quick it is learned again.
+                    Leaving exclusive drops its --quiet-load and weighs --units or its learned units
 
-A queued, held or waiting job keeps its place. A running job's --units and --mem are refused (exit
-2): it was admitted on them. Its command, directory, environment and lane (--landing, --exclusive,
---quick, --urgent) are never amended (exit 2): kill it and submit it again, or use priority --urgent.
-A job that has ended is refused with exit 1. Each amend logs an `amended` event.\
+A queued, held or waiting job keeps its place. A running job's --units, --mem and lane are refused
+(exit 2): it was admitted on them. A low job moves only to --dev (priority <id> <n> takes it out of
+low first). Its command, directory, environment and urgency (--urgent) are never amended (exit 2):
+kill it and submit it again, or use priority --urgent. A job that has ended is refused with exit 1.
+Each amend logs an `amended` event.\
 """
 
 // The options of `kill`.
@@ -686,8 +693,9 @@ amend(args: Vector[string]) -> int
     Err(e) -> complain(e)
 
 // Reads the options of `amend`, each written and checked as `submit` takes it; a `--deadline` may
-// begin with `+`, adding to the deadline the job has. An option `amend` does not take is refused
-// saying why (`amendRefusal`).
+// begin with `+`, adding to the deadline the job has. A lane is `--dev`, `--quick`, `--landing`,
+// `--exclusive` or `--lane <name>`, one an amend. An option `amend` does not take is refused saying
+// why (`amendRefusal`).
 parseAmendment(args: Vector[string]) -> Result[marshal.Amendment, string]
   var deadline: Option[long] = None
   var extend = false
@@ -698,14 +706,25 @@ parseAmendment(args: Vector[string]) -> Result[marshal.Amendment, string]
   var quiet: Option[long] = None
   val after = Buffer[long]()
   var afterMode: Option[string] = None
+  var lane: Option[string] = None
   var i = 0
   while i < args.length
     val word = args(i)
     for why in marshal.amendRefusal(word).toList do return Err(why)
     if !word.startsWith("--") then return Err(s"`$word` is not an option: amend takes one job id, then options")
+    // a lane is a flag, or `--lane <name>`; one lane an amend
+    val flag = marshal.laneOption(word)
+    if flag.isDefined
+      if lane.isDefined then return Err("give one lane: a job is in one lane at a time")
+      lane = flag
+      i += 1
+      continue
     if i + 1 >= args.length then return Err(s"`$word` needs a value")
     val value = args(i + 1)
     word match
+      "--lane" ->
+        if lane.isDefined then return Err("give one lane: a job is in one lane at a time")
+        lane = Some(marshal.laneNamed(value)?)
       "--deadline" ->
         val plus = value.startsWith("+")
         marshal.parseDeadline(if plus then value.drop(1) else value) match
@@ -740,7 +759,8 @@ parseAmendment(args: Vector[string]) -> Result[marshal.Amendment, string]
     retries,
     quiet,
     if afterMode.isDefined then Some(after.toVector.distinct) else None,
-    afterMode == Some("--after-any")
+    afterMode == Some("--after-any"),
+    lane
   )
   if marshal.emptyAmendment(a) then return Err(
     "give at least one setting to change (`marshal amend --help` lists them)"

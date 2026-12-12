@@ -1,0 +1,299 @@
+module tests
+
+// `amend <id> --quick | --landing | --exclusive | --dev | --lane <name>`, end to end through the
+// command line: a job that has not started moves into another lane and keeps its place by its
+// arrival and priority; a running or paused one is refused; a low one is refused until `priority`
+// takes it out of low; the quick cap, the exclusive lane's units and quiet load are worked out as
+// `submit` works them out; and the event, `status --json`, `ls`, `rerun` and a restart show the lane.
+import avin.threads
+import avin.time.millis
+import dev.avinlang.json.Json
+
+// Job `id` as `status --json` lists it.
+laneStatusOf(home: string, id: long) -> Json
+  val s = statusJsonOf(home)
+  val all = s("running").asVector.get ++ s("queued").asVector.get
+  all.find(j -> j("id").asLong == Some(id)).get
+
+// The lane of job `id` as `status --json` shows it.
+laneShown(home: string, id: long) -> string
+  val j = laneStatusOf(home, id)
+  if j.get("exclusive").flatMap(v -> v.asBool) == Some(true) then "exclusive" elif j.get("quick").flatMap(
+    v -> v.asBool
+  ) == Some(true) then "quick" elif j("landing").asBool == Some(true) then "landing" else "dev"
+
+// The `amended` events of job `id`, oldest first.
+laneEvents(home: string, id: long) -> Vector[Json] =
+  events(home).filter(e -> e("id").asLong == Some(id) && e("event").asString == Some("amended"))
+
+// A home whose whole budget (8 units) a running job holds, so what is submitted after it waits.
+laneHome() -> (string, long)
+  val home = newHome("{\"units\": 8}")
+  val blocker = submitted(home, "--units", "8", "--", "sleep", "60")
+  startedGroup(home, blocker)
+  (home, blocker)
+
+// A job of kind `kind` submitted with `args`, held so it stays queued whatever its lane.
+heldJob(home: string, kind: string, args: string*) -> long
+  val id = submitted(home, (["--kind", kind] ++ args.toVector ++ ["--", "true"])*)
+  assertEq(m(home, "hold", id.toString()).code, 0)
+  id
+
+@test(
+  "a held job moves through every lane-to-lane pair; each move is an amended event, and status and ls show the lane"
+)
+amendLaneEveryPair()
+  val (home, blocker) = laneHome()
+  val id = heldJob(home, "small")
+  // a walk that takes each of the twelve ordered pairs once
+  val walk = [
+    "dev", "quick", "dev", "landing", "dev", "exclusive", "quick", "landing", "quick", "exclusive", "landing",
+    "exclusive", "dev"
+  ]
+  for i in 1 ..< walk.length
+    val to = walk(i)
+    // the flags and --lane are the same thing; take each by turns
+    val r = if i % 2 == 0 then m(
+      home,
+      "amend",
+      id.toString(),
+      "--lane",
+      to
+    ) else m(home, "amend", id.toString(), "--" + to)
+    assertEq(r.code, 0)
+    assert(r.out.contains(s"lane ${walk(i - 1)} → $to"), r.out)
+    assertEq(laneShown(home, id), to)
+    val ev = laneEvents(home, id).last
+    assertEq(ev("changes")("lane")("from").asString, Some(walk(i - 1)))
+    assertEq(ev("changes")("lane")("to").asString, Some(to))
+    assertEq(ev("spec").get("quick").flatMap(v -> v.asBool).getOrElse(false), to == "quick")
+    assertEq(ev("spec").get("exclusive").flatMap(v -> v.asBool).getOrElse(false), to == "exclusive")
+    assertEq(ev("spec")("landing").asBool, Some(to == "landing"))
+    val row = m(home, "ls").out.lines.find(l -> l.startsWith(id.toString() + " ")).get
+    val mark = if to == "quick" then "small^" elif to == "landing" then "small*" elif to == "exclusive" then "small#" else "small "
+    assert(row.contains(mark), s"$to: $row")
+  assertEq(laneEvents(home, id).length, walk.length - 1)
+  assertEq(laneStatusOf(home, id)("held").asBool, Some(true))
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test(
+  "a queued job amended --quick starts at once beside a job holding the whole budget, under the quick cap, and rerun keeps the lane"
+)
+amendLaneQuickStarts()
+  val (home, blocker) = laneHome()
+  val id = submitted(home, "--kind", "small", "--", "true")
+  threads.sleep(millis(300))
+  assertEq(eventsOf(home, id), ["submitted"])
+  val r = m(home, "amend", id.toString(), "--quick")
+  assertEq(r.code, 0)
+  assert(r.out.contains("lane dev → quick") && r.out.contains("→ 2m00s"), r.out)
+  assertEq(m(home, "wait", id.toString()).code, 0)
+  assertEq(eventsOf(home, id), ["submitted", "amended", "started", "finished"])
+  val again = idIn(m(home, "rerun", id.toString()).out)
+  assertEq(m(home, "wait", again.toString()).code, 0)
+  val spec = events(home).find(e -> e("id").asLong == Some(again) && e("event").asString == Some("submitted")).get(
+    "spec"
+  )
+  assertEq(spec("quick").asBool, Some(true))
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test("a job amended into the lane it has changes nothing and is not refused")
+amendLaneSameLane()
+  val (home, blocker) = laneHome()
+  val dev = heldJob(home, "small")
+  // a quick job submitted so would start at once: this one is moved there while held
+  val quick = heldJob(home, "small")
+  assertEq(m(home, "amend", quick.toString(), "--quick").code, 0)
+  val r = m(home, "amend", dev.toString(), "--dev")
+  assertEq(r.code, 0)
+  assert(r.out.contains("nothing changed"), r.out)
+  assertEq(m(home, "amend", quick.toString(), "--lane", "quick").code, 0)
+  assertEq(laneEvents(home, dev)(0)("changes").keys, [])
+  assertEq(laneEvents(home, quick)(1)("changes").keys, [])
+  assertEq((laneShown(home, dev), laneShown(home, quick)), ("dev", "quick"))
+  // a running job amended into its own lane is no change either
+  assertEq(m(home, "amend", blocker.toString(), "--dev").code, 0)
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test("a running job and a paused one are refused a new lane with 2, and run on in theirs")
+amendLaneRunningRefused()
+  val (home, blocker) = laneHome()
+  for lane in ["--quick", "--landing", "--exclusive"]
+    refusedWith(
+      m(home, "amend", blocker.toString(), lane),
+      s"job $blocker is running in the dev lane: its slot, units charge and niceness were fixed when it started"
+    )
+  refusedWith(m(home, "amend", blocker.toString(), "--lane", "quick"), "kill it and submit it again to move it")
+  assertEq(m(home, "pause", blocker.toString()).code, 0)
+  refusedWith(m(home, "amend", blocker.toString(), "--quick"), "(paused or not)")
+  // what the same amend gives besides the lane is not made either
+  refusedWith(m(home, "amend", blocker.toString(), "--quick", "--label", "x"), "is running in the dev lane")
+  assertEq(laneEvents(home, blocker), [])
+  assertEq(laneShown(home, blocker), "dev")
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test("two lanes in one amend are refused at the command line, and an unknown one too")
+amendLaneTwoLanes()
+  val (home, blocker) = laneHome()
+  val id = heldJob(home, "small")
+  refusedWith(m(home, "amend", id.toString(), "--quick", "--landing"), "give one lane")
+  refusedWith(m(home, "amend", id.toString(), "--lane", "dev", "--quick"), "give one lane")
+  refusedWith(m(home, "amend", id.toString(), "--lane", "fast"), "a lane is dev, quick, landing, exclusive")
+  assertEq(laneEvents(home, id), [])
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test("a low job is refused every lane but development until priority takes it out of low")
+amendLaneLowJob()
+  val (home, blocker) = laneHome()
+  val id = heldJob(home, "small", "--low")
+  for lane in ["quick", "landing", "exclusive"]
+    refusedWith(
+      m(home, "amend", id.toString(), "--" + lane),
+      s"job $id is low, and a low job is not $lane: `marshal priority $id <n>` takes it out of the low band first"
+    )
+  assertEq(m(home, "amend", id.toString(), "--dev").code, 0)
+  assertEq(laneEvents(home, id)(0)("changes").keys, [])
+  assertEq(m(home, "priority", id.toString(), "0").code, 0)
+  assertEq(m(home, "amend", id.toString(), "--quick").code, 0)
+  assertEq(laneShown(home, id), "quick")
+  // its spec leaves low with the development lane, so rerun would not ask for both
+  assertEq(laneEvents(home, id).last("spec").get("low").flatMap(v -> v.asBool).getOrElse(false), false)
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test(
+  "into quick, a given deadline over 2m is refused unless --deadline within it comes along; a learned one becomes the cap and is learned again on leaving"
+)
+amendLaneQuickDeadline()
+  val (home, blocker) = laneHome()
+  val long10 = heldJob(home, "small", "--deadline", "10m")
+  refusedWith(
+    m(home, "amend", long10.toString(), "--quick"),
+    s"job $long10 was given a deadline of 10m00s, over the quick lane's 2m00s cap"
+  )
+  refusedWith(
+    m(home, "amend", long10.toString(), "--quick", "--deadline", "3m"),
+    "a quick job's deadline is at most 2m00s"
+  )
+  assertEq(laneEvents(home, long10), [])
+  assertEq(m(home, "amend", long10.toString(), "--quick", "--deadline", "90s").code, 0)
+  val a = laneStatusOf(home, long10)
+  assertEq((a("deadline_ms").asLong, a("deadline_from").asString), (Some(long(90000)), Some("amended")))
+  // an amended deadline stays as it is on leaving
+  assertEq(m(home, "amend", long10.toString(), "--dev").code, 0)
+  assertEq(laneStatusOf(home, long10)("deadline_ms").asLong, Some(long(90000)))
+  // a learned deadline becomes the cap, and leaving quick it is learned again
+  val learned = heldJob(home, "small")
+  val before = laneStatusOf(home, learned)
+  val learnedMs = before("deadline_ms").asLong.get
+  val learnedFrom = before("deadline_from").asString.get
+  assert(learnedMs > 120000, s"$learnedMs")
+  assertEq(m(home, "amend", learned.toString(), "--quick").code, 0)
+  val q = laneStatusOf(home, learned)
+  assertEq((q("deadline_ms").asLong, q("deadline_from").asString), (Some(long(120000)), Some("quick")))
+  assertEq(m(home, "amend", learned.toString(), "--landing").code, 0)
+  val l = laneStatusOf(home, learned)
+  assert(l("deadline_ms").asLong.get > 120000, l.render)
+  assert(l("deadline_from").asString != Some("quick"), l.render)
+  assertEq(m(home, "amend", learned.toString(), "--dev").code, 0)
+  val d = laneStatusOf(home, learned)
+  assertEq((d("deadline_ms").asLong, d("deadline_from").asString), (Some(learnedMs), Some(learnedFrom)))
+  // a deadline given within the cap is kept going in and coming out
+  val short = heldJob(home, "small", "--deadline", "1m")
+  assertEq(m(home, "amend", short.toString(), "--quick").code, 0)
+  val sq = laneStatusOf(home, short)
+  assertEq((sq("deadline_ms").asLong, sq("deadline_from").asString), (Some(long(60000)), Some("quick")))
+  assertEq(m(home, "amend", short.toString(), "--dev").code, 0)
+  val sd = laneStatusOf(home, short)
+  assertEq((sd("deadline_ms").asLong, sd("deadline_from").asString), (Some(long(60000)), Some("given")))
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test(
+  "into exclusive a job weighs the whole budget and its --units are refused; leaving it, it weighs --units given or what it learns, and its quiet load goes"
+)
+amendLaneExclusiveUnits()
+  val (home, blocker) = laneHome()
+  val id = heldJob(home, "small", "--units", "1")
+  assertEq(laneStatusOf(home, id)("units").asReal, Some(1.0))
+  assertEq(m(home, "amend", id.toString(), "--exclusive").code, 0)
+  assertEq(laneStatusOf(home, id)("units").asReal, Some(8.0))
+  refusedWith(m(home, "amend", id.toString(), "--units", "2"), s"job $id is exclusive: it weighs the whole unit budget")
+  // and so are units given with the move into the lane
+  val other = heldJob(home, "small")
+  refusedWith(m(home, "amend", other.toString(), "--exclusive", "--units", "2"), s"job $other is exclusive")
+  assertEq(laneShown(home, other), "dev")
+  assertEq(m(home, "amend", id.toString(), "--dev", "--units", "2").code, 0)
+  assertEq(laneStatusOf(home, id)("units").asReal, Some(2.0))
+  // leaving with no --units, it weighs what a job that gave none weighs, never the budget
+  assertEq(m(home, "amend", id.toString(), "--exclusive").code, 0)
+  assertEq(m(home, "amend", id.toString(), "--landing").code, 0)
+  assert(laneStatusOf(home, id)("units").asReal.get < 8.0, laneStatusOf(home, id).render)
+  // an exclusive job's quiet load is dropped as it leaves, said in the change
+  val calm = heldJob(home, "small", "--exclusive", "--quiet-load", "2")
+  assertEq(laneStatusOf(home, calm)("quiet_load").asReal, Some(2.0))
+  val r = m(home, "amend", calm.toString(), "--quick")
+  assertEq(r.code, 0)
+  assert(r.out.contains("quiet-load 2.0 → none") || r.out.contains("quiet-load 2 → none"), r.out)
+  assert(!laneStatusOf(home, calm).has("quiet_load"), laneStatusOf(home, calm).render)
+  val ev = laneEvents(home, calm)(0)
+  assertEq(ev("changes")("quiet_load")("from").asReal, Some(2.0))
+  assertEq(ev("spec").get("quiet_load"), None)
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test("a moved job keeps its arrival and priority: into the quick lane it queues ahead of development jobs by them")
+amendLanePlace()
+  val home = newHome("{\"units\": 8}")
+  val blocker = submitted(home, "--units", "8", "--", "sleep", "60")
+  startedGroup(home, blocker)
+  // two quick jobs fill the quick lane, so a third waits in it
+  val q1 = submitted(home, "--quick", "--", "sleep", "60")
+  val q2 = submitted(home, "--quick", "--", "sleep", "60")
+  startedGroup(home, q1)
+  startedGroup(home, q2)
+  val a = submitted(home, "--", "sleep", "60")
+  val b = submitted(home, "--", "true")
+  val c = submitted(home, "--quick", "--", "sleep", "60")
+  assertEq(m(home, "priority", b.toString(), "5").code, 0)
+  assertEq(queuedIds(home), [b, a, c])
+  assertEq(m(home, "amend", a.toString(), "--quick").code, 0)
+  // the queue's order is untouched: the move changes neither arrival nor priority
+  assertEq(queuedIds(home), [b, a, c])
+  assertEq(laneStatusOf(home, a)("priority").asInt.getOrElse(0), 0)
+  // a arrived before c, both priority 0: the quick slot freed goes to a; b waits for units
+  m(home, "kill", q1.toString())
+  startedGroup(home, a)
+  threads.sleep(millis(300))
+  assertEq(at(home, c, "started"), -1)
+  assertEq(eventsOf(home, b), ["submitted", "prioritized"])
+  for id in [blocker, q2, a, b, c] do m(home, "kill", id.toString())
+  cleanUp(home)
+
+@test("a restart keeps a moved job's lane, its deadline and its units")
+amendLaneAcrossRestart()
+  val (home, blocker) = laneHome()
+  val quick = heldJob(home, "small")
+  val ex = heldJob(home, "small", "--units", "1")
+  assertEq(m(home, "amend", quick.toString(), "--quick").code, 0)
+  assertEq(m(home, "amend", ex.toString(), "--exclusive").code, 0)
+  restarted(home)
+  assertEq((laneShown(home, quick), laneShown(home, ex)), ("quick", "exclusive"))
+  val q = laneStatusOf(home, quick)
+  assertEq(
+    (q("deadline_ms").asLong, q("deadline_from").asString, q("amended").asBool),
+    (Some(long(120000)), Some("quick"), Some(true))
+  )
+  assertEq(laneStatusOf(home, ex)("units").asReal, Some(8.0))
+  // the moved jobs run in their lanes once released
+  assertEq(m(home, "release", quick.toString()).code, 0)
+  assertEq(m(home, "wait", quick.toString()).code, 0)
+  m(home, "kill", blocker.toString())
+  assertEq(m(home, "release", ex.toString()).code, 0)
+  assertEq(m(home, "wait", ex.toString()).code, 0)
+  cleanUp(home)

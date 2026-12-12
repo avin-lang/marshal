@@ -318,7 +318,7 @@ marshal hold <id> | <filters>              keeps a queued job from starting; it 
 marshal release <id> | --group <name> | <filters>  lets a held job start again, in its place; --group releases what a filtered hold held
 marshal groups                             the groups filtered holds made that still hold jobs: name, count, ids
 marshal priority <id> <n> | --urgent | --low | --up | --down  places a queued job in its lane: higher first; --urgent: the back of the urgent band; --low: behind every job not low, started only in spare room (a number or --urgent makes it normal again); --up, --down: one place earlier or later among the queued jobs of its band (urgent, normal or low), which it does not leave, taking the priority of the job it passes
-marshal amend <id> [options]               changes a job's settings in place: queued, it keeps its place; running, only --deadline, --label, --retries, --quiet-timeout
+marshal amend <id> [options]               changes a job's settings in place: queued, it keeps its place, and --quick, --landing, --exclusive or --dev moves it to that lane; running, only --deadline, --label, --retries, --quiet-timeout
 marshal pause [<id>]                       stops a running job's processes, keeping its units, its deadline's clock stopped; with no id, holds the queue
 marshal resume [<id>]                      continues a paused job; with no id, releases the queue
 marshal polite [<fraction> | off]          while you work: admit jobs against only a fraction of the budget (default 0.75, or 3/4 and the like); a job bigger than that runs alone; off: the whole budget again. Running jobs go on; config.json's polite_schedule switches it on by the clock
@@ -354,7 +354,7 @@ same usage to standard error and exits 2. After `--` nothing is an option, so `m
 | `--mem <size>` | Memory it needs: `29G`, `512M` (powers of 1024). Default: the learned peak of the same work (see [Memory](#memory)); until that is trusted, the most any of its runs reached, else its class's share of the budget, never 0. `--mem 0` reserves nothing and learns nothing. |
 | `--external` | Its work runs outside its own processes: `docker run`, a VM, or a command run as another account through `sudo` (see [Work outside the job's processes](#work-outside-the-jobs-processes)). It needs `--mem`, and is refused without it; it reserves exactly that and holds it whatever its process tree measures; its measured peak is never learned from, so its command's later jobs are not taught a near-zero peak. `ls` and `top` show its RESV with `@` before it (`@29G`), `status --json` gives `"external": true`, and `rerun` keeps it. A command whose first word (or the first after `sudo`) is `docker` with `run`, `compose`, `build` or `buildx`, or `docker-compose`, submitted without it gets a warning on stderr and is submitted all the same. |
 | `--landing` | The landing lane: starts before every development job, whatever units the others hold, at normal priority, once its memory fits beside what runs; until then nothing else starts, so the running jobs drain for it. Once it runs, it is charged against the unit budget as any job is (what it weighs, or what it is measured using where that is more, and raised after `raise_after`), so the development jobs after it wait for the units it leaves. One landing job runs at a time. One whose memory alone exceeds the budget starts when nothing else runs. |
-| `--quick` | The quick lane, for a short job such as the tests of a small package: it starts at once, outside the unit budget, rather than queue for units behind long builds. At most 2 quick jobs run at a time; a third waits in the quick lane, ahead of development jobs, and `ls` shows it `queued (quick lane full)`. Its memory still counts: it starts only when its reservation (`--mem`, or its command's learned peak) fits in the budget's free memory, and holds it while it runs, so a development job may wait for it; until then it waits `queued (no memory)` and development jobs leave that memory to it. It is niced like a development job, never passes a landing job (one that drains the machine holds the quick lane too) nor an exclusive one, and its deadline is at most 2 minutes: 2m by default, a shorter `--deadline` kept, a longer one refused. Past it, it is stopped as any job past its deadline (`timeout`). `ls` and `top` mark its kind with `^`, `top` says `quick` for it running and `quick: 1/2` in the header; `status` names the lane while a quick job runs, and `status --json` has `quick` (running) and `quick_slots`, and `"quick":true` on the job. `rerun` keeps it; `run-type` and `train` take `--quick` too (a type's own deadline over the cap gives way to the cap). Not with `--landing`. When a job submitted without `--quick` is of a kind whose recent successful runs took under 2 minutes at p90 (at least 3 runs learned), `submit`, `run` and `run-type` print a one-line hint on stderr suggesting `--quick`; nothing moves the job into the lane but the option. |
+| `--quick` | The quick lane, for a short job such as the tests of a small package: it starts at once, outside the unit budget, rather than queue for units behind long builds. At most 2 quick jobs run at a time; a third waits in the quick lane, ahead of development jobs, and `ls` shows it `queued (quick lane full)`. Its memory still counts: it starts only when its reservation (`--mem`, or its command's learned peak) fits in the budget's free memory, and holds it while it runs, so a development job may wait for it; until then it waits `queued (no memory)` and development jobs leave that memory to it. It is niced like a development job, never passes a landing job (one that drains the machine holds the quick lane too) nor an exclusive one, and its deadline is at most 2 minutes: 2m by default, a shorter `--deadline` kept, a longer one refused. Past it, it is stopped as any job past its deadline (`timeout`). `ls` and `top` mark its kind with `^`, `top` says `quick` for it running and `quick: 1/2` in the header; `status` names the lane while a quick job runs, and `status --json` has `quick` (running) and `quick_slots`, and `"quick":true` on the job. `rerun` keeps it; `run-type` and `train` take `--quick` too (a type's own deadline over the cap gives way to the cap). Not with `--landing`. When a job submitted without `--quick` is of a kind whose recent successful runs took under 2 minutes at p90 (at least 3 runs learned), `submit`, `run` and `run-type` print a one-line hint on stderr suggesting `--quick`; nothing moves the job into the lane but the option, or `marshal amend <id> --quick` while it has not started (§ Amending a job). |
 | `--exclusive` | The job owns the machine, for a benchmark. It starts only when no other marshal job runs, in any lane (development, quick, landing) and take-slot holds nothing; while it runs, nothing else starts, a landing job included. It never pauses or kills a running job: it waits for them, `queued (emptying)`, behind any job queued ahead of it that still waits (`queued (behind N)`). Every job queued after it waits for it, `queued (exclusive N)`, so no stream of short jobs can keep the machine from emptying — except a landing job: one queued before the exclusive job starts goes first, so a benchmark never holds up a release train. It weighs the whole unit budget (`--units` is ignored), is not niced, and keeps its `--deadline`. After its header line, its log begins with a line `marshal exclusive: load 1.52 1.4 1.31; busiest outside marshal: WindowServer 412 12.3%, mds 88 5%` (the load averages, and the 5 busiest processes that are not marshal's or the job's own), and gets another every 30 s, so a result can tell whether anything disturbed it. `ls` and `top` mark its kind with `#`, `top` says `exclusive` for it running, `status` says `exclusive job N owns the machine`, and `status --json` has `exclusive` (the running one's id) and `"exclusive":true` on the job. Two exclusive jobs run one after the other; `rerun` keeps it. Not with `--landing` or `--quick`. |
 | `--quiet-load <n>` | With `--exclusive`: also wait, before starting, until the 1-minute load average has stayed below `n` for a whole minute — work outside marshal it cannot stop but can wait out. The load is read every second; a reading at or above `n` starts the minute again. Where the load cannot be read, it does not hold the job. `--quiet-load auto` is a quarter of the processors (`sysctl hw.ncpu`), at least 1: 4.5 on an 18-core Mac, whose desktop alone keeps the load near 2–3. While marshal's own jobs run it reserves the machine as any exclusive job does, whatever the load: it is `queued (emptying)` and nothing queued after it starts, so marshal's own load cannot keep it waiting. Once nothing of marshal's runs and the load still holds it, it is `settling`: it keeps the machine, `ls` shows `settling (load 7.9 ≥ 4)` while the load is at or above `n` and `settling (load 3.5 < 4 for 20.0s)` while the minute runs, with the wait for the load in ELAPSED, `status --json` lists it under `settling` with `"state": "settling"`, `settling_ms` and `load_overdue`, and `status` counts it apart (`0 running, 2 queued, 1 settling`). A settling job is neither running nor queued: no deadline, ETA or learned duration counts its wait. It never starts before the load settles. Past `load_wait` (`config.json`, 15 minutes, counted from when it began settling) it is overdue: `load_overdue` is true, `ls` adds `overdue`, `top` draws its row red, and its log gets one line, `marshal exclusive: overdue: waited 15m00s for the load to fall below 2; the load is 2.13; still waiting`, then the busiest processes outside marshal. It still waits; quiet the machine or kill it. A settling job keeps all of this across `marshal restart`. |
 | `--urgent` | Queues it in its lane's urgent band: ahead of every job not urgent, behind the urgent jobs already queued, and ahead of a development job the machine drains for after `drain_after`: it starts at once if it fits, and otherwise takes the drain over (see Bounded waiting). It runs un-niced, as a landing job does; it still weighs its learned units, or its kind's default without `--units`. `ls` and `top` mark its kind with `!` (`test!`), after the lane's mark when it has one (`test^!` quick, `test*!` landing); the mark stays while it runs and after it ends, and `priority <id> --urgent` adds it too. |
@@ -509,6 +509,7 @@ $ marshal amend 5003 --units 2 --label "train 210" --after 5001
 | `--label <text>`, `--retries <n>`, `--quiet-timeout <t>` | yes | yes |
 | `--units <n>`, `--mem <size>` | yes | refused (exit 2): it was admitted on them |
 | `--after`, `--after-ok`, `--after-any <ids>` | yes | refused (exit 2) |
+| `--quick`, `--landing`, `--exclusive`, `--dev`, `--lane <name>` | yes | refused (exit 2): kill it and submit it again |
 
 Each value is written and checked as `submit` takes it, and refused as `submit` would refuse it
 (exit 2). `--deadline t` is measured from the job's start, its pauses left out; `--deadline +t`
@@ -519,15 +520,43 @@ again then. `--units` is a ceiling as `submit`'s is; `--after` replaces the jobs
 is refused for an unknown id, the job itself, or a wait that would come back to it. A queued job
 given a new `--after` waits again and rejoins the queue where it was; a held job stays held.
 
-Never amended (exit 2): the command, directory, environment, kind, owner and lane (`--landing`,
-`--exclusive`, `--quick`, `--urgent`): kill the job and submit it again, or, for urgency, use
-`marshal priority <id> --urgent`. A job that has ended is refused with exit 1. Anyone who may `kill`
-a job may amend it.
+**Changing a job's lane.** `--quick`, `--landing`, `--exclusive` or `--dev` (the development lane:
+none of the others) moves a job that has not started into that lane; `--lane
+<dev|quick|landing|exclusive>` is the same. One lane an amend: two are refused. The lane it already
+has changes nothing, as any value it already has. It keeps its arrival, priority and urgent band
+and takes its place in the new lane's queue by them. A running or paused job is refused (exit 2):
+its slot, units charge and niceness were fixed when it started; kill it and submit it again. The
+move is checked as `submit` checks a job of that lane:
+
+- A low job is only a development job: moving it elsewhere is refused until `marshal priority <id>
+  <n>` takes it out of the low band.
+- Into `--quick`, a deadline it was given (at submit, by a job type, or by an earlier amend) over
+  the 2m cap is refused unless the same amend gives `--deadline` of 2m or less; a learned deadline
+  becomes the cap. Leaving the quick lane, a deadline the cap gave is learned again, as `submit`
+  learns one; a given or amended deadline stays.
+- Into `--exclusive`, the job weighs the whole unit budget. Leaving it, it weighs `--units` given
+  with the move, or what a job that gave no units weighs (its command's learned units or its
+  kind's default), and its `--quiet-load`, a condition of the exclusive lane alone, is dropped.
+- `--landing` with `--quick`, `--exclusive` with either, and the rest of `submit`'s refusals hold.
+
+```
+$ marshal amend 5007 --quick
+marshal: job 5007 amended:
+  lane dev → quick
+  deadline 14m → 2m
+```
+
+Never amended (exit 2): the command, directory, environment, kind, owner and urgency (`--urgent`):
+kill the job and submit it again, or, for urgency, use `marshal priority <id> --urgent`. A job that
+has ended is refused with exit 1. Anyone who may `kill` a job may amend it.
 
 Each amend logs an `amended` event (`marshal events amended`, `wait --until amended`) with
 `changes`, each setting's `from` and `to`, and `spec`, the job as amended, which `rerun` submits.
-`ls`, `top` and `status --json` show the new values; `status --json` marks the job `"amended":
-true` and gives `retries`. `history` says `ok (amended)`. A run whose deadline was amended shows
+A new lane is `"lane":{"from":"dev","to":"quick"}` in `changes` (and `quiet_load`, where leaving the
+exclusive lane dropped one). `ls`, `top` and `status --json` show the new values (a new lane in the
+kind's `^`, `*` or `#` and in the job's `quick` and `exclusive`); `status --json` marks the job `"amended":
+true` and gives `retries`. A lane change alone teaches as the run would have: only an amended
+deadline keeps a run from teaching one. `history` says `ok (amended)`. A run whose deadline was amended shows
 `amend` for its deadline in FROM and teaches no deadline: neither its duration nor, if it is stopped,
 an overrun; its memory and cores are still learned when it ran clean. A `marshal restart` keeps
 every amended value, of queued and running jobs alike.
