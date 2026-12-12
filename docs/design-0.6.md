@@ -149,6 +149,11 @@ can only refuse what accounting allows, never the reverse. `unknown` pressure (a
 fails) counts as `normal` for this rule but is shown in `status` and `top`; a guard that cannot read
 the machine never holds the queue on a guess, as in 0.5. Defaults: `memFloor` 2G, `killFloor` 1G.
 
+macOS raises its `warn` pressure level readily, so before the rule is wired in (item 1) the level is
+sampled on the owner's machine over a working day. If `warn` holds for more than a small fraction of
+the time while free memory is ample, the live check uses `critical` and the available-memory sum
+alone on macOS, and the record says so.
+
 ### 3.4 Cases
 
 - **Larger than the machine.** `--mem` above the budget is refused at submit (exit 2). A learned
@@ -382,7 +387,7 @@ Kinds and job types are dropped. The firm recommendation and its reasons are bel
 | `submit`, `run` | keep | the core |
 | `--critical` | **new** | the top level (merge trains, patch releases) |
 | `--urgent`, `--low` | keep, as levels | `--low` no longer ages into normal |
-| `--landing` | change: alias of `--critical`, warns; removed in 0.7 | scripts and CLAUDE.md files use it today |
+| `--landing` | drop: refused (exit 2) with `--landing is gone: use --critical` | owner, 2026-12-12: no alias; the CLAUDE.md lines are updated with the release |
 | `--quick`, `--quick-anyway` | drop: accepted, ignored, warns | a short job fits by memory like any other; the lane admitted by guessed duration outside the budget |
 | `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
 | `--quiet-load` | drop: refused | waiting on load outside marshal blocks every job behind it, for a reason marshal cannot control |
@@ -549,6 +554,17 @@ in parallel.
     train turned green and red, bisect included, and nothing torn down on a failed push.
 12. **take-slot adaptation.** Measured take-slot runs, units written from learned cores, `land.lock`
     for critical. Tests: the existing take-slot tests reworked against memory.
-13. **Release 0.6.0** (director): one full gate on the release tree, the Homebrew formula with
+13. **`tui`: works just about anywhere** (in `avin-lang/tui`, which `top` uses). Colour from
+    `$TERM`, `$COLORTERM` and `NO_COLOR`, stepping down to none, nothing shown by colour alone; ASCII
+    borders and marks when the locale is not UTF-8; a plain-letter key for every action and no Esc
+    lag inside tmux; usable at 80×24 and below; no-TTY start refuses cleanly; the terminal restored
+    on Ctrl-C, a dropped ssh session or a crash. Tests: pty sessions under `TERM=xterm`, `screen`,
+    `dumb` and `LANG=C`.
+14. **`tui`: efficient like ncurses.** Its renderer already draws by difference (remembered screen,
+    shortest cursor moves, minimal SGR, an identical frame is no bytes). Add scrolling by
+    scroll-region or insert/delete line when rows shift (ncurses' hash scrolling), and synchronized
+    output (DEC mode 2026) around each frame. Tests count the bytes of a frame: a list scrolled by
+    one row costs about one row.
+15. **Release 0.6.0** (director): one full gate on the release tree, the Homebrew formula with
     `train.zsh`, the `brew upgrade` and `marshal restart` from a live 0.5 daemon, then the CLAUDE.md
     lines.
