@@ -472,6 +472,9 @@ Kinds and job types are dropped. The firm recommendation and its reasons are bel
 
 ## 10. Open points for the owner
 
+**Approved by the owner 2026-12-12 ("yes, go ahead"): every recommendation below is accepted, with
+`--landing` refused rather than aliased (section 8) and the two `tui` items in the plan (section 11).**
+
 1. **Do requeued jobs keep their place?** Recommend **yes**: same seq, with `noBorrow`. A
    preempted job did nothing wrong. Sending it to the back would punish it twice, and it starts only
    when it is not borrowing anyway.
