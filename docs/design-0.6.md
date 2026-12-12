@@ -70,7 +70,7 @@ clock, and the e2e ones against a real daemon.
   refused starts on units while memory sat free, and learned units from over-read samples.
 - *Aging that reorders classes.* `drain_after` and `low_promote_after` turned waiting time into
   priority, so the order depended on a clock rather than the levels.
-- *A second priority system.* `reserve --owner` and the quick lane each bypassed the order by their
+- *A second priority system.* The quick lane, and 0.5's `reserve --owner` (which stopped every other job), each bypassed the order by their
   own rule; the quick lane admitted by a guessed duration outside the budget.
 - *Pause as a way to make room.* SIGSTOP frees processors, not memory, and stopped the deadline's
   clock, so a paused job held its reservation indefinitely.
@@ -173,6 +173,16 @@ alone on macOS, and the record says so.
 - **Low jobs.** Low jobs borrow like any level. They are first among victims and first in eviction,
   run at nice 19 (Linux: `cpu.weight` 1), and never age into normal. A low job may wait forever on a
   busy machine. That is its meaning, as with Slurm's scavenger QOS.
+- **Reservations (owner, 2026-12-12).** `marshal reserve --owner o --for t` declares a window for
+  one owner's work, such as a release. While it stands, every job of another owner that *starts*
+  starts as a borrower: preemptible, marked so from its start, and shown as borrowing in `ls` and
+  `top`. The reserving owner's jobs then preempt those borrowers as they would any other. So the
+  machine stays busy in the gaps between a release's jobs, and a release job never waits on another
+  owner's job. Jobs already running when the window opens are not borrowers and finish normally.
+  Precedent: Slurm reservations, made preemptible rather than exclusive. **Outside a reservation, no
+  job that started normally is ever killed to make room.** Only jobs that began as borrowers are
+  preemptible. The owner does not want work that has taken time on the machine killed (the reason
+  open point 6 is decided no).
 - **Exclusive.** `--exclusive` reserves the whole budget and starts only when nothing runs; while
   it runs nothing starts. It is ordered like any job of its level, so a normal exclusive job waits
   behind urgent work and ahead of later normal work.
@@ -471,7 +481,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `pause` / `resume` with no id | keep | holds or releases the whole queue, for maintenance |
 | `pause <id>` / `resume <id>` | drop | SIGSTOP frees no memory; preemption is the honest form |
 | `polite` | keep | now scales only the memory budget; `polite_schedule` kept |
-| `reserve`, `unreserve` | drop | a second priority system; release work is `--urgent`, trains `--critical` |
+| `reserve`, `unreserve` | keep, changed | while a reservation stands, other owners' jobs start only as preemptible borrowers (3.4), instead of not at all |
 | `tail`, `grep` | keep | |
 | `status` | keep | drops units; adds pressure, available, containment mode, nominations |
 | `history`, `stats` | keep | `--level` added, `--kind` filters by the new kind; `stats` groups by learning key (owner/kind, or the command when there is no kind) |
@@ -514,7 +524,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 - **Running jobs** are adopted as non-borrowers with their pgid and recorded groups. On Linux they
   are not in a cgroup, so they are measured and killed in process-group mode until they end. A
   paused job gets SIGCONT at the handover.
-- **The owner reservation** is dropped, with a line in `daemon.log`. Polite stays, applied to memory.
+- **The owner reservation** is kept and read as is: from 0.6 on, other owners' jobs start under it as borrowers. Polite stays, applied to memory.
 - **`memory.json` v6** is renamed `memory.json.v6`, not read. Its keys are kind-prefixed and
   normalised signatures that cannot be mapped to exact keys. v7 is rebuilt at once from
   `events.jsonl`, whose ending events record `cmd`, `dir`, `peak_rss`, `run_ms` and `peak_cores`,
@@ -553,10 +563,10 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
    step-wise path: a client-side `marshal hosts` that reads each host's read-only `/v1/status` and
    picks one, with the job then submitted there over ssh. That is one queue per machine, chosen by
    the client.
-6. **Should critical preempt low jobs that are not its borrowers?** Decision 2 limits preemption to
-   borrowers, and the design follows it. Recommend **allowing it for low only**, as Slurm's
-   scavenger QOS does: a probe started on an idle machine can then never hold a merge train for its
-   whole deadline. One rule in `minimalVictims`, behind a config key.
+6. **Should critical preempt low jobs that are not its borrowers?** **Decided no (owner,
+   2026-12-12):** "i don't like the idea of killing off work that has taken time on my mac". Only a
+   job that started as a borrower is ever preempted. A release that must not wait uses `reserve`
+   (3.4).
 7. **Repository identity as "directory" in the key (4.1).** Recommend **yes**. Without it every
    fresh worktree is never-seen and gets the default.
 8. **A cap on concurrent jobs for throughput** (not safety). Recommend **none in 0.6**. Watch
@@ -600,11 +610,14 @@ in parallel.
 6. **Deadlines.** The formula of section 5, the after-timeout widening, and the kill sequence with
    sample and grace through the platform. Tests: each branch of the formula; SIGTERM then SIGKILL
    timing on a job that ignores TERM; `quiet` the same.
-7. **Daemon wiring and state.** Replace lanes, bands, backfill, drain, units, pause-by-id, retries,
-   owner reservations and priorities with the core. Add preempt/requeue/evict/oom actions and
-   events, the new `state.json`, and reading 0.5's `state.json` (section 9). Tests: e2e on macOS
-   and Linux for preemption, eviction under `MARSHAL_TEST_PRESSURE`, restart across 0.5 state, and
-   I10 (kill the client, the job survives).
+7. **Daemon wiring and state.** Replace lanes, bands, backfill, drain, units, pause-by-id, retries
+   and priorities with the core. Keep the owner reservation, as 3.4 redefines it: the core takes the
+   standing reservation as an input, and another owner's job starts under it as a borrower. Add
+   preempt/requeue/evict/oom actions and events, the new `state.json`, and reading 0.5's
+   `state.json` (section 9). Tests: e2e on macOS and Linux for preemption, eviction under
+   `MARSHAL_TEST_PRESSURE`, restart across 0.5 state, I10 (kill the client, the job survives), and
+   a reservation (another owner's job runs as a borrower and is preempted by the reserving owner's
+   job; a job running before the window opened is never preempted).
 8. **CLI and protocol surface.** Every row of section 8, the removed-flag messages and aliases, the
    `ls`/`status`/`history`/`stats` columns and WHY texts, config key warnings, and rewrites of
    `protocol.md` and the README. Also `marshal kinds [--owner o]`, the "new kind" line on
