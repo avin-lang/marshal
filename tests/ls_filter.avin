@@ -12,7 +12,7 @@ lsJob(
     state: string = "running",
     kind: string = "build",
     owner: string = "",
-    landing: bool = false,
+    critical: bool = false,
     quick: bool = false,
     exclusive: bool = false,
     held: bool = false,
@@ -26,7 +26,7 @@ lsJob(
   kind,
   1,
   0,
-  landing,
+  critical,
   "/w",
   cmd,
   state,
@@ -55,9 +55,9 @@ val lsJobs: Vector[JobInfo] = [
   lsJob(5, "waiting", owner = "avin"),
   lsJob(6, "retrying"),
   lsJob(7, "settling", quick = true, kind = "test"),
-  lsJob(8, "done", outcome = Some(Outcome.Exited(0)), owner = "sysl", landing = true),
+  lsJob(8, "done", outcome = Some(Outcome.Exited(0)), owner = "sysl", critical = true),
   lsJob(9, "done", outcome = Some(Outcome.Cancelled), exclusive = true),
-  lsJob(10, landing = true, kind = "test", owner = "sysl"),
+  lsJob(10, critical = true, kind = "test", owner = "sysl"),
   lsJob(11, "queued", exclusive = true)
 ]
 
@@ -87,11 +87,15 @@ lsOwnerFilter()
   assertEq(lsIds(ListFilter(owner = Some("sys"))), Vector[long]())
   assertEq(lsIds(ListFilter(owner = Some("SYSL"))), Vector[long]())
 
-@test("--lane lists the jobs of that lane, dev being the jobs in no other")
+@test(
+  "--lane lists the jobs of that lane, dev being the jobs in no other, critical ones among them; --critical lists those"
+)
 lsLaneFilter()
-  assertEq(lsIds(ListFilter(lane = Some("dev"))), [long(1), 2, 3, 4, 5, 6])
+  assertEq(lsIds(ListFilter(lane = Some("dev"))), [long(1), 2, 3, 4, 5, 6, 8, 10])
   assertEq(lsIds(ListFilter(lane = Some("quick"))), [long(7)])
-  assertEq(lsIds(ListFilter(lane = Some("landing"))), [long(8), 10])
+  assertEq(lsIds(ListFilter(critical = true)), [long(8), 10])
+  assertEq(lsIds(ListFilter(lane = Some("dev"), critical = true)), [long(8), 10])
+  assertEq(lsIds(ListFilter(lane = Some("quick"), critical = true)), Vector[long]())
   assertEq(lsIds(ListFilter(lane = Some("exclusive"))), [long(9), 11])
 
 @test("--kind lists the jobs of that kind, whatever marks its KIND cell carries")
@@ -104,13 +108,13 @@ lsKindFilter()
 @test("a job is listed when it passes every filter given")
 lsFiltersCombine()
   assertEq(lsIds(ListFilter(running = true, owner = Some("sysl"))), [long(1), 10])
-  assertEq(lsIds(ListFilter(running = true, owner = Some("sysl"), lane = Some("landing"))), [long(10)])
+  assertEq(lsIds(ListFilter(running = true, owner = Some("sysl"), critical = true)), [long(10)])
   assertEq(lsIds(ListFilter(running = true, queued = true, kind = Some("test"))), [long(1), 4, 7, 10])
   assertEq(
-    lsIds(ListFilter(ended = true, owner = Some("sysl"), kind = Some("build"), lane = Some("landing"))),
+    lsIds(ListFilter(ended = true, owner = Some("sysl"), kind = Some("build"), critical = true)),
     [long(8)]
   )
-  assertEq(lsIds(ListFilter(queued = true, lane = Some("landing"))), Vector[long]())
+  assertEq(lsIds(ListFilter(queued = true, critical = true)), Vector[long]())
 
 @test("ls reads its filters in any order, beside --compact or -c or without")
 lsOptionsRead()
@@ -123,7 +127,7 @@ lsOptionsRead()
     cli.listOptions(["--owner", "sysl", "-c", "--kind", "test", "--lane", "quick", "--running"]),
     Ok((true, ListFilter(running = true, owner = Some("sysl"), lane = Some("quick"), kind = Some("test"))))
   )
-  for lane in ["dev", "quick", "landing", "exclusive"] do
+  for lane in ["dev", "quick", "exclusive"] do
     assertEq(cli.listOptions(["--lane", lane]), Ok((false, ListFilter(lane = Some(lane)))))
 
 @test("a filter given twice keeps its last value, and a value may look like an option")
@@ -140,7 +144,12 @@ lsOptionsRefused()
     assertEq(cli.listOptions(["--running", option]), Err(s"marshal: ls: `$option` needs a value"))
   assertEq(
     cli.listOptions(["--lane", "fast"]),
-    Err("marshal: ls: `--lane fast`: a lane is dev, quick, landing, exclusive")
+    Err("marshal: ls: `--lane fast`: a lane is dev, quick, exclusive")
+  )
+  // the lane of marshal 0.4 is refused by the filter that replaced it, in one line
+  assertEq(
+    cli.listOptions(["--running", "--lane", "landing"]),
+    Err("marshal: ls: the landing lane is gone: use `marshal ls --critical`")
   )
   assertEq(cli.listOptions(["--lane", "Quick"]).isErr, true)
   for word in ["--wide", "--all", "7", "--label"] do
@@ -154,10 +163,19 @@ lsOptionsRefused()
 lsHelpNamesFilters()
   assert(cli.usage.contains("marshal ls [--compact | -c] [filters]"), cli.usage)
   val help = cli.commandHelp("ls").get
-  for flag in ["--running", "--queued", "--ended", "--owner <name>", "--lane <lane>", "--kind <kind>", "--compact"] do
+  for flag in [
+    "--running",
+    "--queued",
+    "--ended",
+    "--owner <name>",
+    "--lane <lane>",
+    "--kind <kind>",
+    "--critical",
+    "--compact"
+  ] do
     assert(help.contains(flag), flag)
   assert(help.contains("not a terminal"), help)
-  assert(cli.usage.contains("--lane <dev|quick|landing|exclusive>"), cli.usage)
+  assert(cli.usage.contains("--lane <dev|quick|exclusive>, --kind <kind>, --critical"), cli.usage)
 
 val lsLongLabel: string = "posix4-p10-yalist-conformance-run-after-the-rebase"
 

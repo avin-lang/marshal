@@ -311,7 +311,7 @@ class Job(
       spec.kind,
       spec.units,
       spec.memory,
-      spec.landing,
+      spec.critical,
       spec.dir,
       spec.cmd,
       if settles then "settling" else state,
@@ -432,8 +432,8 @@ class Daemon(
   var unwritten = 0
   // While a restart hands over, nothing starts and requests wait for its outcome.
   var restarting = false
-  // The restarts asked to wait until no landing or exclusive job runs: each one's reply and the
-  // program its client named. While any waits, no landing or exclusive job starts.
+  // The restarts asked to wait until no critical or exclusive job runs: each one's reply and the
+  // program its client named. While any waits, no critical or exclusive job starts.
   val restartWaits = Buffer[(Channel[Reply], Option[string])]()
   var termed = false
   // While the queue is held, nothing new starts in either lane.
@@ -475,7 +475,7 @@ class Daemon(
     if watchers.nonEmpty then json.parse(line).ok.foreach(ev -> publish(ev))
 
   history(spec: JobSpec) -> Vector[long] =
-    histories.get(marshal.historyKey(spec.kind, spec.landing)).map(b -> b.toVector).getOrElse([])
+    histories.get(marshal.historyKey(spec.kind, spec.critical)).map(b -> b.toVector).getOrElse([])
 
   // The peaks of the jobs of `key`, oldest first.
   peaksOf(key: string) -> Vector[long] = peaks.get(key).map(b -> b.toVector).getOrElse([])
@@ -492,7 +492,7 @@ class Daemon(
 
   // The keys of `s`'s chain (learning.avin), most particular first.
   chainOf(s: JobSpec) -> Vector[marshal.ChainKey] =
-    marshal.chainKeys(s.kind, s.landing, s.cmd, s.dir, projectFor(s.dir))
+    marshal.chainKeys(s.kind, s.critical, s.cmd, s.dir, projectFor(s.dir))
 
   // What `table` holds under each key of `s`'s chain, with the key's source.
   chainIn(table: MutableMap[string, Buffer[long]], s: JobSpec) -> Vector[(Vector[long], string)] =
@@ -515,7 +515,7 @@ class Daemon(
     val learning = memoryLearning()
     val chain = chainIn(peaks, s)
     val h = marshal.memoryHistory(learning, chain)
-    val unlearned = marshal.unlearnedMemory(chain, s.kind, s.landing, config.budget.memory)
+    val unlearned = marshal.unlearnedMemory(chain, s.kind, s.critical, config.budget.memory)
     val r = marshal.reservationFor(learning, s.memory, s.memoryGiven, h.peaks, config.budget.memory, unlearned)
     // a given memory is a ceiling once the command's own runs teach a lower peak (`memoryCeiling`),
     // unless it was given exactly; an external job's tree is not where its work runs, so it keeps it
@@ -561,7 +561,7 @@ class Daemon(
   // Gives `job` how long it is expected to run: what its command's runs teach, or its kind's.
   estimate(job: Job)
     val s = job.spec
-    val e = marshal.expectationFor(config.learning, s.kind, s.landing, history(s), commandDuration(s), job.deadlineMs)
+    val e = marshal.expectationFor(config.learning, s.kind, s.critical, history(s), commandDuration(s), job.deadlineMs)
     job.expectedMs = e.ms
     job.durationLearned = e.learned
     job.durationFrom = e.from
@@ -571,7 +571,7 @@ class Daemon(
   // that, from its expectation and where that came from (eta.avin's `etaBasis`).
   reckonEta(job: Job)
     val s = job.spec
-    val kindProject = marshal.kindProjectKey(s.kind, s.landing, projectFor(s.dir))
+    val kindProject = marshal.kindProjectKey(s.kind, s.critical, projectFor(s.dir))
     job.etaBasis = marshal.etaBasis(
       job.expectedMs,
       job.durationFrom,
@@ -592,7 +592,7 @@ class Daemon(
   // stopped since its work last succeeded ran, by the most particular key that remembers one; a
   // learned one is enforced with config.json's `deadline_margin` (`enforcedDeadline`).
   learnedDeadline(s: JobSpec) -> marshal.LearnedDeadline =
-    marshal.enforcedDeadline(config.learning, s.kind, s.landing, chainIn(durations, s), overrunOf(s))
+    marshal.enforcedDeadline(config.learning, s.kind, s.critical, chainIn(durations, s), overrunOf(s))
 
   // How long a run of `s`'s work ran before its deadline stopped it since the work last succeeded,
   // by the most particular key that remembers one; 0 for none.
@@ -646,7 +646,7 @@ class Daemon(
       marshal.askedUnits(s),
       s.exclusive || s.quick,
       learned,
-      marshal.unknownUnits(s.kind, s.landing, config.budget.units),
+      marshal.unknownUnits(s.kind, s.critical, config.budget.units),
       s.unitsExact,
       marshal.unitsCeiling(ownCoresFor(s).levels, config.budget.units, config.learning.minRuns)
     )
@@ -664,7 +664,7 @@ class Daemon(
   // used: "" otherwise, and for a job whose units are not weighed as others are. A job that weighs
   // fewer than it gave is told what it weighs.
   unitsHint(s: JobSpec) -> string
-    if !s.unitsGiven || s.exclusive || s.quick || s.landing then return ""
+    if !s.unitsGiven || s.exclusive || s.quick || s.critical then return ""
     if s.unitsAsked > 0 then return marshal.cappedHint(s.unitsAsked, s.units)
     // advice reads the command's own runs however few: its directory's once there are any
     val own = chainIn(cores, s).filter(c -> c.1 == marshal.FromDir || c.1 == marshal.FromCmd).map(c -> c.0)
@@ -769,10 +769,10 @@ class Daemon(
       record("raised", j)
 
   // Tells take-slot what a running job weighs now, under its mutex, so take-slot's runs see a raise
-  // as marshal's scheduler does. A landing job holds the landing lock rather than units, and a quick
+  // as marshal's scheduler does. A critical job holds take-slot's land lock rather than units, and a quick
   // one holds none of the units take-slot shares, so neither is registered again.
   registerUnits(j: Job)
-    if j.spec.landing || j.spec.quick || j.pid <= 0 then return
+    if j.spec.critical || j.spec.quick || j.pid <= 0 then return
     for ts in slots.toList
       ts.lock()
       ts.register(j.pid, j.spec.units)
@@ -802,7 +802,7 @@ class Daemon(
 
   // Whether `j` runs alone under `b`: a development or quick job bigger than a polite budget.
   alone(j: Job, b: marshal.Budget) -> bool =
-    marshal.isPolite(b) && !j.spec.exclusive && !j.spec.landing && (j.spec.units > b.units || j.reserved > b.memory)
+    marshal.isPolite(b) && !j.spec.exclusive && !j.spec.critical && (j.spec.units > b.units || j.reserved > b.memory)
 
   // The running job `j` as the scheduler weighs it at `t` against `b`: its deadline is counted from
   // its start, the time it has spent paused added, since a pause stops its deadline's clock.
@@ -811,7 +811,7 @@ class Daemon(
       j.id,
       chargeOf(j),
       holds(j),
-      j.spec.landing,
+      j.spec.critical,
       j.startedMs,
       j.expectedMs,
       j.spec.quick,
@@ -830,7 +830,7 @@ class Daemon(
       j.id,
       j.spec.units,
       j.reserved,
-      j.spec.landing,
+      j.spec.critical,
       j.expectedMs,
       j.arrived,
       j.spec.quick,
@@ -934,6 +934,7 @@ class Daemon(
     if stopping || draining then return Failed("the daemon is stopping and takes no new jobs")
     for why in marshal.exclusiveRefusal(given).toList do return Failed(why)
     for why in marshal.lowRefusal(given).toList do return Failed(why)
+    for why in marshal.priorityRefusal(given).toList do return Failed(why)
     if given.memExact && !given.memoryGiven && given.memory <= 0 then return Failed(marshal.MemExactWithoutMem)
     // an exclusive job is the only one running, so it weighs the whole budget; one that gave no
     // units weighs what its command's runs teach, and one that gave more than they teach weighs
@@ -944,8 +945,8 @@ class Daemon(
       sized.quarters,
       sized.asked
     )
-    // a landing job, and an exclusive one, of any memory can start: when nothing else runs
-    marshal.neverFits(config.budget, spec.units, spec.memory, spec.landing || spec.exclusive) match
+    // a critical job, and an exclusive one, of any memory can start: when nothing else runs
+    marshal.neverFits(config.budget, spec.units, spec.memory, spec.critical || spec.exclusive) match
       Some(why) -> return Failed(why)
       None -> ()
     marshal.externalRefusal(spec.external, spec.memoryGiven || spec.memory > 0) match
@@ -1026,7 +1027,7 @@ class Daemon(
         // what it asked for, weighed again from what its command's runs teach now
         marshal.askedUnits(spec),
         spec.memory,
-        spec.landing,
+        spec.critical,
         spec.dir,
         spec.deadlineMs,
         spec.cmd,
@@ -1245,8 +1246,8 @@ class Daemon(
   // newest first, so a selected job that waits for another selected one is killed itself rather than
   // cancelled for the other's failure; each ends with the `killed` event a `kill` of it gives. A
   // running job is stopped as `kill` stops it (a paused one is continued first); one already being
-  // stopped (killed or past its deadline, its exit not yet seen) is not named again. A landing job it
-  // names is left alone unless `sel` includes landing jobs, and counted. With `dryRun` nothing is
+  // stopped (killed or past its deadline, its exit not yet seen) is not named again. A critical job it
+  // names is left alone unless `sel` includes critical jobs, and counted. With `dryRun` nothing is
   // stopped: the reply lists what would be.
   killMany(sel: marshal.KillSelector) -> Reply
     if stopping then return Failed("the daemon is stopping")
@@ -1255,7 +1256,7 @@ class Daemon(
     for job in jobs.values.toVector.sortBy(j -> j.id)
       val beingStopped = job.state == "running" && (job.killed || job.timedOut)
       if !marshal.killNames(sel, job.state, job.owner, job.spec.label, beingStopped) then continue
-      if marshal.killsLanding(sel, job.spec.landing) then named += job else skipped += 1
+      if marshal.killsCritical(sel, job.spec.critical) then named += job else skipped += 1
     val runs = named.toVector.map(j -> (j.id, j.state == "running")).toMap
     if !sel.dryRun
       for job in named.toVector.filter(j -> !runs(j.id)).reverse
@@ -1268,7 +1269,7 @@ class Daemon(
         j.id,
         marshal.stoppedWord(runs(j.id), sel.dryRun),
         j.spec.label,
-        j.spec.landing,
+        j.spec.critical,
         j.spec.exclusive
       )
     )
@@ -1448,8 +1449,8 @@ class Daemon(
   // Holds (`on`) or releases every job `sel` names (holdmany.avin), in this one step: whether the
   // queue drains for a job is read once, before any is held. A hold puts the jobs in the group `sel`
   // names, or a new one named after its filters; a release names jobs only by `sel`, so one released
-  // since or ended is no longer among them. A landing job it would name is left alone unless `sel`
-  // includes landing jobs, and counted. Each job gets the `held` or `released` event its hold by id
+  // since or ended is no longer among them. A critical job it would name is left alone unless `sel`
+  // includes critical jobs, and counted. Each job gets the `held` or `released` event its hold by id
   // gives.
   holdMany(sel: marshal.HoldSelector, on: bool) -> Reply
     if on && draining then return Failed("the daemon is stopping")
@@ -1466,14 +1467,14 @@ class Daemon(
     var skipped = 0
     val named = Buffer[Job]()
     for job in jobs.values.toVector.sortBy(j -> j.id)
-      val any = sel.includeLanding || !job.spec.landing
+      val any = sel.includeCritical || !job.spec.critical
       val names = marshal.holdNames(
         marshal.HoldSelector(sel.exclusive, sel.draining, sel.kind, sel.label, sel.group, true),
         on,
         job.state,
         job.held,
         job.spec.exclusive,
-        job.spec.landing,
+        job.spec.critical,
         job.spec.kind,
         job.spec.label,
         drains.contains(job.id),
@@ -1493,9 +1494,12 @@ class Daemon(
   // Places the queued job `id`, which may start it at once: a number takes it out of the urgent
   // band and places it by priority; `Urgent` moves it to the back of the band, even from within it;
   // `LowBand` moves a development job into the low band (low.avin), out of the urgent band. A number
-  // or `Urgent` takes it out of the low band. `OneUp` and `OneDown` move it one place among the
-  // queued jobs of its lane and band, held ones counted (`moveOne`): in this one step, and never out
-  // of its band; a job with no such job before (after) it is refused.
+  // or `Urgent` takes it out of the low band. `Critical` makes a development job critical, and a
+  // number, `Urgent` or `LowBand` makes a critical job the normal, urgent or low job it names: either
+  // way it is sized, reserved and given a deadline as `submit` gives a job of that priority
+  // (`setCritical`), and where that is refused the job stays as it was. `OneUp` and `OneDown` move it
+  // one place among the queued jobs of its lane and band, held ones counted (`moveOne`): in this one
+  // step, and never out of its band; a job with no such job before (after) it is refused.
   prioritize(id: long, p: marshal.Priority) -> Reply
     val job = queued(id, if p == marshal.OneUp || p == marshal.OneDown then "is moved" else "is given a priority") match
       Ok(j) -> j
@@ -1505,7 +1509,7 @@ class Daemon(
         val seats = queue.toVector.map(
           j -> marshal.Seat(
             j.id,
-            if j.spec.landing then marshal.LandingLane elif j.spec.quick then marshal.QuickLane else marshal.DevelopmentLane,
+            if j.spec.critical then marshal.CriticalQueue elif j.spec.quick then marshal.QuickLane else marshal.DevelopmentLane,
             j.urgentAt,
             j.low,
             j.priority,
@@ -1521,23 +1525,54 @@ class Daemon(
             j.urgentAt = s.urgent
             j.placed = s.placed
       marshal.Level(n) ->
+        val was = (job.priority, job.urgentAt, job.low)
         job.priority = n
         job.urgentAt = 0
         job.low = false
+        for why in setCritical(job, false).toList do return notPlaced(job, was, why)
+      marshal.Critical ->
+        for why in marshal.criticalMoveRefusal(id, marshal.laneOf(job.spec)).toList do return Failed(why)
+        val was = (job.priority, job.urgentAt, job.low)
+        job.urgentAt = 0
+        job.low = false
+        for why in setCritical(job, true).toList do return notPlaced(job, was, why)
       marshal.Urgent ->
+        val was = (job.priority, job.urgentAt, job.low)
         job.urgentAt = 0
         job.low = false
         job.urgentAt = urgentMark()
+        for why in setCritical(job, false).toList do return notPlaced(job, was, why)
       marshal.LowBand ->
-        if job.spec.landing || job.spec.exclusive || job.spec.quick then return Failed(
-          s"job $id is ${if job.spec.landing then "a landing" elif job.spec.exclusive then "an exclusive" else "a quick"} job: only a development job is low"
+        if job.spec.exclusive || job.spec.quick then return Failed(
+          s"job $id is ${if job.spec.exclusive then "an exclusive" else "a quick"} job: only a development job is low"
         )
+        val was = (job.priority, job.urgentAt, job.low)
         job.urgentAt = 0
         job.low = true
+        for why in setCritical(job, false).toList do return notPlaced(job, was, why)
     order()
     record("prioritized", job)
     schedule()
     Done
+
+  // Makes the queued `job` critical (`on`) or not, through `amend`, so that it is sized, reserved
+  // and given a deadline as `submit` gives a job of that priority, and an `amended` event says what
+  // changed. Why it cannot be, or None where it is so now. The job's band is set before, so the
+  // amendment sizes it in its new band.
+  setCritical(job: Job, on: bool) -> Option[string]
+    if job.spec.critical == on then return None
+    amend(job.id, marshal.Amendment(), Some(on)) match
+      Failed(why) -> Some(why)
+      Over(why) -> Some(why)
+      _ -> None
+
+  // The refusal `why` of a priority, the job's priority, urgent mark and low band put back as `was`.
+  notPlaced(job: Job, was: (int, long, bool), why: string) -> Reply
+    job.priority = was.0
+    job.urgentAt = was.1
+    job.low = was.2
+    order()
+    Failed(why)
 
   // Changes the settings of job `id` in place (amend.avin). A job that has not started keeps its
   // place in the queue, and its new values are checked as `submit` checks them; moved into another
@@ -1545,7 +1580,10 @@ class Daemon(
   // `submit` gives a job of that lane. A running job may change only its deadline, label, retries
   // and quiet timeout. A job that has ended is refused with
   // `Over`. Logs `amended`, with each setting's old and new values and the spec as it now is.
-  amend(id: long, a: marshal.Amendment) -> Reply
+  // `critical` says whether the job is to be critical afterwards (None: as it is), which `priority`
+  // decides and no amendment of a client's does: the job is then sized again as for a new lane, and
+  // the queue is not scheduled here but by `priority`, after its `prioritized` event.
+  amend(id: long, a: marshal.Amendment, critical: Option[bool] = None) -> Reply
     val job = jobs.get(id) match
       Some(j) -> j
       None -> return if 1 <= id < nextId then Over(s"job $id has already ended: only a job that has not ended is amended") else Failed(
@@ -1566,9 +1604,12 @@ class Daemon(
     // a new lane, where it differs from the one the job has: only a job that has not started moves
     val from = marshal.laneOf(job.spec)
     val lane = a.lane.filter(l -> l != from)
+    val becomes = critical.getOrElse(job.spec.critical)
+    val moved = lane.isDefined || becomes != job.spec.critical
     for l in lane.toList
       for why in marshal.runningLaneRefusal(id, runs, from).toList do return Failed(why)
       for why in marshal.lowLaneRefusal(id, job.low, l).toList do return Failed(why)
+      for why in marshal.criticalLaneRefusal(id, job.spec.critical, l).toList do return Failed(why)
       if l == marshal.QuickLaneName && a.deadlineMs.isEmpty
         for why in marshal.quickEntryRefusal(id, marshal.givenDeadline(job.spec)).toList do return Failed(why)
       if l == marshal.QuickLaneName && !a.quickAnyway
@@ -1592,7 +1633,7 @@ class Daemon(
         s"job $id cannot wait for job $through, which waits for job $id itself"
       )
     // the spec as amended, sized and checked as `submit` sizes and checks a new one
-    val given = marshal.amendedSpec(job.spec, a, deadline)
+    val given = marshal.amendedAs(job.spec, a, deadline, becomes)
     for why in marshal.exclusiveRefusal(given).toList do return Failed(why)
     for why in marshal.lowRefusal(given).toList do return Failed(why)
     val sized = sizing(given)
@@ -1601,7 +1642,7 @@ class Daemon(
       config.budget.units
     ) else marshal.withSizing(given, sized.quarters, sized.asked)
     if !runs
-      marshal.neverFits(config.budget, spec.units, spec.memory, spec.landing || spec.exclusive) match
+      marshal.neverFits(config.budget, spec.units, spec.memory, spec.critical || spec.exclusive) match
         Some(why) -> return Failed(why)
         None -> ()
       marshal.externalRefusal(spec.external, spec.memoryGiven || spec.memory > 0) match
@@ -1615,7 +1656,7 @@ class Daemon(
       job.deadlineMs = ms
       job.deadlineFrom = marshal.AmendedFrom
       if runs then armDeadline(job) else estimate(job)
-    if lane.isDefined
+    if moved
       // a deadline the lane gave (the quick cap) or learning gave is worked out again as `submit`
       // works it out for the new lane, and its job type's own gives way to the quick cap; one given
       // or amended stays
@@ -1633,10 +1674,10 @@ class Daemon(
               job.deadlineMs = d.ms
               job.deadlineFrom = d.from
       estimate(job)
-    if a.units.isDefined || lane.isDefined
+    if a.units.isDefined || moved
       job.unitsLearned = sized.learned && !spec.exclusive
       job.unitsFrom = unitsFromOf(spec, sized)
-    if a.memory.isDefined || lane.isDefined then reserve(job)
+    if a.memory.isDefined || moved then reserve(job)
     if a.label.isDefined then job.owner = ownerOf(spec)
     // a quiet timeout amended on a running job is counted from now, as on `resume`
     if runs && a.quietMs.isDefined then job.quiet = marshal.quietStart(marshal.fileBytes(job.log), now())
@@ -1657,7 +1698,8 @@ class Daemon(
       job.after = deps
       reconsider(job)
     order()
-    schedule()
+    // `priority` schedules the queue itself once it has logged `prioritized`
+    if critical.isEmpty then schedule()
     val text = if changes.isEmpty then "  nothing changed: each setting already had that value" else marshal.changesText(changes)
     Amended(text, if a.units.isDefined then unitsHint(spec) else "")
 
@@ -1714,14 +1756,14 @@ class Daemon(
   // The queued jobs the scheduler weighs: those neither held nor kept waiting by a reservation.
   eligible() -> Vector[Job] = queue.filter(j -> !j.held && !reservedOutNow(j) && !restartHolds(j)).toVector
 
-  // Whether a restart protects `job` while it runs: a landing job and an exclusive job, the jobs
+  // Whether a restart protects `job` while it runs: a critical job and an exclusive job, the jobs
   // whose loss costs most, a merge's gate and a run the whole machine was emptied for.
-  protects(job: Job) -> bool = job.spec.landing || job.spec.exclusive
+  protects(job: Job) -> bool = job.spec.critical || job.spec.exclusive
 
   // The running jobs a restart is refused for, unless forced.
   protectedRunning() -> Vector[Job] = running.filter(j -> protects(j)).toVector
 
-  // Whether the queued `job` is kept from starting by a restart that waits: one more landing or
+  // Whether the queued `job` is kept from starting by a restart that waits: one more critical or
   // exclusive job running would keep the restart waiting longer.
   restartHolds(job: Job) -> bool = restartWaits.nonEmpty && protects(job)
 
@@ -1740,7 +1782,7 @@ class Daemon(
       val job = jobs(id)
       // a job that could not be started schedules again, which may have started this one
       if job.state != "queued" then continue
-      if job.spec.landing && !slots.forall(ts -> ts.takeLanding()) then continue
+      if job.spec.critical && !slots.forall(ts -> ts.takeLand()) then continue
       queue.remove(queue.indexOf(job))
       job.spareRoom = spare.contains(id)
       start(job, ahead)
@@ -1763,8 +1805,8 @@ class Daemon(
       if job.settling && job.settlingSince.isEmpty then job.settlingSince = Some(t)
 
   // While a development job waits, take-slot sees a ticket of the first one's arrival, so its
-  // later runs wait behind it as they wait behind each other. While a landing job drains the
-  // machine, the ticket is the landing job's, ahead of every take-slot waiter (`outside`).
+  // later runs wait behind it as they wait behind each other. While a critical job drains the
+  // machine, the ticket is the critical job's, ahead of every take-slot waiter (`outside`).
   keepTicket(ts: TakeSlot, outside: Outside)
     val head = if blocked()
       None
@@ -1783,9 +1825,9 @@ class Daemon(
   // `started` event say.
   start(job: Job, ahead: Option[long] = None)
     val spec = job.spec
-    // a landing job, an exclusive one (a benchmark, alone on the machine) and an urgent one are not
+    // a critical job, an exclusive one (a benchmark, alone on the machine) and an urgent one are not
     // niced, backfilled or not
-    val level = marshal.niceFor(spec.landing, spec.exclusive, job.urgentAt > 0, job.low)
+    val level = marshal.niceFor(spec.critical, spec.exclusive, job.urgentAt > 0, job.low)
     val program = if level == 0 then Command(spec.cmd(0), spec.cmd.drop(1)*) else Command(
       "nice",
       (["-n", level.toString()] ++ spec.cmd)*
@@ -1829,14 +1871,14 @@ class Daemon(
         // Waited for by pid from here on, so the daemon can hand it to its next image.
         child.detach()
         val pid = job.pid
-        // a quick job, like a landing one, holds none of the units take-slot shares
+        // a quick job, like a critical one, holds none of the units take-slot shares
         slots.foreach(
-          ts -> if spec.landing then ts.landed(pid) else ts.register(pid, if spec.quick then 0 else spec.units)
+          ts -> if spec.critical then ts.landed(pid) else ts.register(pid, if spec.quick then 0 else spec.units)
         )
         record("started", job, [("pgid", Json.num(job.pgid)), ("pid", Json.num(job.pid))] ++ backfilledField(ahead))
         watch(job)
       Err(e) ->
-        if spec.landing then slots.foreach(ts -> ts.releaseLanding(0))
+        if spec.critical then slots.foreach(ts -> ts.releaseLand(0))
         val why = s"marshal: could not start `${spec.cmd(0)}` in ${spec.dir}: ${e.message}\n"
         val _ = fs.appendText(job.log, why)
         record("started", job, [("pgid", Json.num(0))])
@@ -1989,7 +2031,7 @@ class Daemon(
     // a run whose deadline was amended teaches no duration, which deadlines are learned from; its
     // memory and cores were learned as it left the machine, when it ran clean
     if event == "finished" && outcome == Outcome.Exited(0) && marshal.teachesDeadline(job.deadlineFrom)
-      val key = marshal.historyKey(job.spec.kind, job.spec.landing)
+      val key = marshal.historyKey(job.spec.kind, job.spec.critical)
       histories.get(key) match
         Some(b) -> b += info.elapsedMs
         None ->
@@ -2020,7 +2062,7 @@ class Daemon(
       end
     )
     val pid = job.pid
-    if pid > 0 then slots.foreach(ts -> if job.spec.landing then ts.releaseLanding(pid) else ts.unregister(pid))
+    if pid > 0 then slots.foreach(ts -> if job.spec.critical then ts.releaseLand(pid) else ts.unregister(pid))
 
   // Measures the running jobs' process trees, and the processor use of the whole machine from its
   // tick counters, on a thread of its own, one measurement at a time.
@@ -2347,7 +2389,7 @@ class Daemon(
       Why.MemoryPressure(pressure.cause)
     ) else None
     // a job held, or kept waiting by a reservation, says so whatever the guards say; and so does a
-    // landing or exclusive job a waiting restart keeps from starting
+    // critical or exclusive job a waiting restart keeps from starting
     val kept = (w: (long, int, Why)) -> w.2 == Why.Held || w.2 == Why.QueueHeld || reservedOut.contains(w.0)
     whys.map(w ->
       if kept(w) then w elif restartHolds(jobs(w.0)) then (w.0, w.1, Why.RestartWaits) else guard match
@@ -2359,14 +2401,14 @@ class Daemon(
   startsIn(t: long, outside: Outside, whys: Vector[(long, int, Why)]) -> Map[long, marshal.StartEta]
     val runningNow = running.map(j ->
       val left = marshal.etaLeft(j.info(t))
-      marshal.EtaRunning(chargeOf(j), holds(j), j.spec.landing, j.spec.quick, left.ms, left.late || left.guess)).toVector
+      marshal.EtaRunning(chargeOf(j), holds(j), j.spec.critical, j.spec.quick, left.ms, left.late || left.guess)).toVector
     val queuedNow = whys.map(w ->
       val j = jobs(w.0)
       marshal.EtaQueued(
         j.id,
         j.spec.units,
         j.reserved,
-        j.spec.landing,
+        j.spec.critical,
         j.spec.quick,
         w.1,
         w.2,
@@ -2490,8 +2532,8 @@ class Daemon(
       config.budget.memory,
       running.length,
       queue.filter(j -> !j.settling).length,
-      running.find(j -> j.spec.landing).map(j -> j.id),
-      slots.flatMap(ts -> outside.map(o -> TakeSlotUse(ts.dir, o.units, o.waiting.length, o.landing))),
+      running.find(j -> j.spec.critical).map(j -> j.id),
+      slots.flatMap(ts -> outside.map(o -> TakeSlotUse(ts.dir, o.units, o.waiting.length, o.land))),
       running.map(j -> j.resident.now).sum,
       machineMemory,
       queueHeld,
@@ -2602,10 +2644,10 @@ class Daemon(
   // carried out, so their connections close unanswered and their clients ask the new image. When
   // the program cannot be run, the daemon goes on as it was and says why.
   //
-  // While a landing or exclusive job runs the restart is refused, naming each, unless `force`: a job
+  // While a critical or exclusive job runs the restart is refused, naming each, unless `force`: a job
   // that ends in the instant between the daemon's last look and its new program is recorded `lost`,
   // and a new program that cannot start loses every running job. With `wait` the request is kept
-  // instead and carried out once none of them runs (`restartWaited`), and no other landing or
+  // instead and carried out once none of them runs (`restartWaited`), and no other critical or
   // exclusive job starts until then.
   restart(reply: Channel[Reply], client: Option[string], force: bool, wait: bool)
     if stopping || draining
@@ -2613,7 +2655,7 @@ class Daemon(
       return
     val busy = protectedRunning()
     if busy.nonEmpty && !force
-      val names = busy.map(j -> (j.id, j.spec.landing))
+      val names = busy.map(j -> (j.id, j.spec.critical))
       if !wait
         give(reply, Failed(marshal.restartRefusal(names)))
         return
@@ -2666,7 +2708,7 @@ class Daemon(
       stop(true, false, None)
     schedule()
 
-  // Carries out the restarts that waited, now that no landing or exclusive job runs: the daemon
+  // Carries out the restarts that waited, now that no critical or exclusive job runs: the daemon
   // becomes the program the last of them named. Still here afterwards, it could not, and each is
   // told why.
   restartWaited()
@@ -2675,7 +2717,7 @@ class Daemon(
     val (last, program) = waits.last
     restart(last, program, true, false)
     for (r, _) in waits.dropRight(1) do give(r, Failed("the daemon did not restart: see its log"))
-    // the landing and exclusive jobs the wait kept back start again
+    // the critical and exclusive jobs the wait kept back start again
     schedule()
 
   // Settles each running job: one that has ended is reaped and recorded here; one whose waiting

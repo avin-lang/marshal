@@ -4,8 +4,8 @@ module dev.avinlang.marshal
 //
 // A job's deadline is learned from the most particular runs there are of it, by learning.avin's key
 // chain: its command in its directory, its command anywhere, its command made alike in its
-// project, then its kind in its project. Every key holds the kind, with `+landing` for a landing
-// job (`historyKey`): a landing run of the same command does more than a development one. The last
+// project, then its kind in its project. Every key holds the kind, with `+critical` for a critical
+// job (`historyKey`): a critical run of the same command does more than a development one. The last
 // key holds the runs of other commands, work of another size, so it may lengthen a job's deadline
 // past its kind's default and never stops it sooner than the default would. Only runs
 // that exited 0 are history: a failure that stops early, a timeout or a kill says nothing about how
@@ -31,12 +31,17 @@ val DefaultDeadlineMarginPct: long = 150
 
 val defaultLearning: Learning = Learning(20, 3, 2, 5 * Minute)
 
-historyKey(kind: string, landing: bool) -> string = if landing then kind + "+landing" else kind
+historyKey(kind: string, critical: bool) -> string = if critical then kind + CriticalKeyMark else kind
 
-// The deadline of a kind nothing has been learned of: a landing run 120 minutes, a build 20, a test
+// What follows the kind in a critical job's key, and what marshal 0.4 wrote there instead
+// (memory.avin's `currentKey` reads it).
+val CriticalKeyMark: string = "+critical"
+val LegacyKeyMark: string = "+landing"
+
+// The deadline of a kind nothing has been learned of: a critical run 120 minutes, a build 20, a test
 // 45, anything else 30.
-defaultDeadlineMs(kind: string, landing: bool) -> long
-  if landing then 120 * Minute
+defaultDeadlineMs(kind: string, critical: bool) -> long
+  if critical then 120 * Minute
   elif kind == "build" then 20 * Minute
   elif kind == "test" then 45 * Minute
   else 30 * Minute
@@ -78,9 +83,9 @@ private taught(learning: Learning, runs: Vector[long]) -> long
 
 // The deadline of a job of this kind, given its kind's history (oldest first): what the kind's
 // recent runs teach, or its default while it has too few.
-deadlineMs(learning: Learning, kind: string, landing: bool, history: Vector[long]) -> long
+deadlineMs(learning: Learning, kind: string, critical: bool, history: Vector[long]) -> long
   val runs = recent(learning, history)
-  if runs.length < learning.minRuns then defaultDeadlineMs(kind, landing) else taught(learning, runs)
+  if runs.length < learning.minRuns then defaultDeadlineMs(kind, critical) else taught(learning, runs)
 
 // A job's deadline and what it was learned from: one of learning.avin's sources (`cmd+dir`, `cmd`,
 // `norm+project`, `kind+project`), `none` (the kind's default) or `overrun` (a run of its work its
@@ -97,13 +102,13 @@ data LearnedDeadline(ms: long, from: string)
 jobDeadline(
     learning: Learning,
     kind: string,
-    landing: bool,
+    critical: bool,
     chain: Vector[(Vector[long], string)],
     overrunMs: long
 ) -> LearnedDeadline
   val (ms, from) = chain.find(c -> recent(learning, c.0).length >= learning.minRuns) match
     Some((runs, source)) -> (taught(learning, recent(learning, runs)), source)
-    None -> (defaultDeadlineMs(kind, landing), "none")
+    None -> (defaultDeadlineMs(kind, critical), "none")
   val past = percentOf(overrunMs, learning.marginPct)
   if overrunMs > 0 && past > ms then LearnedDeadline(past, "overrun") else LearnedDeadline(ms, from)
 
@@ -119,21 +124,21 @@ enforcedMs(learning: Learning, learnedMs: long) -> long = percentOf(learnedMs, l
 enforcedDeadline(
     learning: Learning,
     kind: string,
-    landing: bool,
+    critical: bool,
     chain: Vector[(Vector[long], string)],
     overrunMs: long
 ) -> LearnedDeadline
-  val d = jobDeadline(learning, kind, landing, chain, overrunMs)
+  val d = jobDeadline(learning, kind, critical, chain, overrunMs)
   if d.from == "none" then return d
   val enforced = LearnedDeadline(enforcedMs(learning, d.ms), d.from)
-  val unlearned = defaultDeadlineMs(kind, landing)
+  val unlearned = defaultDeadlineMs(kind, critical)
   if d.from == FromKindProject && enforced.ms < unlearned then LearnedDeadline(unlearned, "none") else enforced
 
 // How long a job of this kind is expected to run: the median of its history, or half its default
 // deadline while too little is known. The scheduler's backfill reads it.
-expectedMs(learning: Learning, kind: string, landing: bool, history: Vector[long]) -> long
+expectedMs(learning: Learning, kind: string, critical: bool, history: Vector[long]) -> long
   val runs = recent(learning, history)
-  if runs.length < learning.minRuns then defaultDeadlineMs(kind, landing) / 2 else median(runs)
+  if runs.length < learning.minRuns then defaultDeadlineMs(kind, critical) / 2 else median(runs)
 
 // Whether `expectedMs` is learned from the history rather than guessed from the default deadline.
 durationLearned(

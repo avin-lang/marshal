@@ -52,7 +52,7 @@ gjob(
     state: string = "running",
     outcome: Option[Outcome] = None,
     units: int = 1,
-    landing: bool = false,
+    critical: bool = false,
     cmd: Vector[string] = ["make", "-j4"],
     elapsed: long = 2 * minuteMs,
     deadline: long = 30 * minuteMs,
@@ -85,7 +85,7 @@ gjob(
     kind,
     if quarters > 0 then quarters else marshal.wholeUnits(units),
     memory,
-    landing,
+    critical,
     "/w",
     cmd,
     state,
@@ -118,7 +118,7 @@ gjob(
     loadOverdue = overdue
   )
 
-// A busy daemon: a landing job, a paused one, take-slot holding units with runs waiting, the queue
+// A busy daemon: a critical job, a paused one, take-slot holding units with runs waiting, the queue
 // held, every reason to wait, jobs waiting for others or to retry, and every way a job ends.
 busy() -> Overview
   val running = [
@@ -126,7 +126,7 @@ busy() -> Overview
       21,
       kind = "test",
       units = 2,
-      landing = true,
+      critical = true,
       cmd = ["sysl", "test", "compiler", "--timeout", "1800"],
       elapsed = 25 * minuteMs,
       memory = 4 * G,
@@ -170,7 +170,7 @@ busy() -> Overview
       Why.NoUnits
     ),
     QueuedJob(gjob(31, state = "queued", memory = 8 * G, owner = "avin", startsIn = 75 * minuteMs), 2, Why.NoMemory),
-    QueuedJob(gjob(32, kind = "test", state = "queued", landing = true), 3, Why.LaneBusy),
+    QueuedJob(gjob(32, kind = "test", state = "queued", critical = true), 3, Why.CriticalBusy),
     QueuedJob(gjob(33, state = "queued"), 4, Why.Draining),
     QueuedJob(gjob(34, state = "queued"), 5, Why.ForTakeSlot),
     QueuedJob(gjob(35, state = "queued"), 6, Why.Behind(30)),
@@ -250,7 +250,7 @@ goldenMeters()
     assert(top.meterWidth(w) <= 120, s"$w")
     assert(top.meterWidth(w) >= (if w / 3 < 10 then 10 elif w / 3 > 40 then 40 else w / 3), s"$w")
 
-@test("golden: a busy daemon, with landing, take-slot, a paused job, the queue held and every state")
+@test("golden: a busy daemon, with critical, take-slot, a paused job, the queue held and every state")
 goldenBusy()
   for (w, h) in [(160, 30), (120, 30), (100, 28), (89, 28), (70, 24), (40, 14)]
     golden(s"busy-$w", drawn(viewing(busy()), w, h))
@@ -399,9 +399,9 @@ goldenUrgentMarks()
       quick = true,
       urgent = true
     ),
-    gjob(53, kind = "test", landing = true, urgent = true, cmd = ["sysl", "test", "compiler"]),
+    gjob(53, kind = "test", critical = true, urgent = true, cmd = ["sysl", "test", "compiler"]),
     gjob(54, kind = "funl-test", urgent = true, cmd = ["sbt", "test"]),
-    gjob(55, kind = "build", landing = false, cmd = ["make"])
+    gjob(55, kind = "build", critical = false, cmd = ["make"])
   ]
   val queued = [
     QueuedJob(gjob(56, kind = "test", state = "queued", urgent = true), 1, Why.NoUnits),
@@ -556,36 +556,36 @@ goldenDiskLevels()
     )
     golden(s"disk-level-$level", drawn(viewing(at), 120, 6))
 
-// A daemon running only a landing job of `units`, with take-slot's use if any.
-landingOnly(units: int, takeSlot: Option[TakeSlotUse]) -> Overview =
+// A daemon running only a critical job of `units`, with take-slot's use if any.
+criticalOnly(units: int, takeSlot: Option[TakeSlotUse]) -> Overview =
   Overview(
     Usage(0, 48, 0, 16 * G, 1, 0, Some(7), takeSlot),
     60000,
-    [gjob(7, kind = "test", units = units, landing = true)],
+    [gjob(7, kind = "test", units = units, critical = true)],
     [],
     []
   )
 
 @test(
-  "golden: the units line adds the landing job's units, outside the budget, and drops them whole where they do not fit"
+  "golden: the units line adds the critical job's units, outside the budget, and drops them whole where they do not fit"
 )
-goldenLandingUnits()
-  val alone = landingOnly(1, None)
-  // `0/12]   landing 1` ends at column 29 of a 29-cell screen, and is dropped from a 28-cell one
-  for w in [100, 29, 28, 24]
-    golden(s"landing-units-$w", drawn(viewing(alone), w, 10))
-  val beside = landingOnly(3, Some(TakeSlotUse("/s/.git", 16, 0, false)))
-  // `0+4/12] take-slot   landing 3` ends at column 43 of a 43-cell screen, and is dropped from a
-  // 42-cell one
-  for w in [120, 43, 42, 40]
-    golden(s"landing-units-takeslot-$w", drawn(viewing(beside), w, 10))
+goldenCriticalUnits()
+  val alone = criticalOnly(1, None)
+  // `0/12]   critical 1` ends at column 30 of a 30-cell screen, and is dropped from a 29-cell one
+  for w in [100, 30, 29, 24]
+    golden(s"critical-units-$w", drawn(viewing(alone), w, 10))
+  val beside = criticalOnly(3, Some(TakeSlotUse("/s/.git", 16, 0, false)))
+  // `0+4/12] take-slot   critical 3` ends at column 45 of a 45-cell screen, and is dropped from a
+  // 44-cell one
+  for w in [120, 45, 44, 40]
+    golden(s"critical-units-takeslot-$w", drawn(viewing(beside), w, 10))
   golden(
-    "landing-units-takeslot-waiting",
-    drawn(viewing(landingOnly(2, Some(TakeSlotUse("/s/.git", 16, 3, false)))), 100, 10)
+    "critical-units-takeslot-waiting",
+    drawn(viewing(criticalOnly(2, Some(TakeSlotUse("/s/.git", 16, 3, false)))), 100, 10)
   )
-  // the lane held by take-slot, or by a landing job not among the running ones: nothing is added
+  // take-slot holding its land lock, or a critical job not among the running ones: nothing is added
   golden(
-    "landing-units-lane-takeslot",
+    "critical-units-land-lock-takeslot",
     drawn(
       viewing(Overview(Usage(0, 48, 0, 16 * G, 0, 0, None, Some(TakeSlotUse("/s", 8, 0, true))), 0, [], [], [])),
       100,
@@ -593,16 +593,16 @@ goldenLandingUnits()
     )
   )
   golden(
-    "landing-units-not-running",
+    "critical-units-not-running",
     drawn(viewing(Overview(Usage(0, 48, 0, 16 * G, 0, 1, Some(9), None), 0, [], [], [])), 100, 10)
   )
   val row = drawn(viewing(alone), 100, 10).rowText(1)
-  assert(row.contains(" 0/12]   landing 1"), row)
-  assert(drawn(viewing(alone), 29, 10).rowText(1).endsWith("0/12]   landing 1"))
-  assert(!drawn(viewing(alone), 28, 10).rowText(1).contains("landing"))
-  val takeSlot = drawn(viewing(beside), 43, 10).rowText(1)
-  assert(takeSlot.endsWith("0+4/12] take-slot   landing 3"), takeSlot)
-  assert(!drawn(viewing(beside), 42, 10).rowText(1).contains("landing"))
+  assert(row.contains(" 0/12]   critical 1"), row)
+  assert(drawn(viewing(alone), 30, 10).rowText(1).endsWith("0/12]   critical 1"))
+  assert(!drawn(viewing(alone), 29, 10).rowText(1).contains("critical"))
+  val takeSlot = drawn(viewing(beside), 45, 10).rowText(1)
+  assert(takeSlot.endsWith("0+4/12] take-slot   critical 3"), takeSlot)
+  assert(!drawn(viewing(beside), 44, 10).rowText(1).contains("critical"))
 
 // A daemon running 3.25 units of 12, with a job queued to run alone and one held behind it: polite at
 // `polite` (None for not), and set by the schedule until `until`.
@@ -623,7 +623,7 @@ goldenPolite()
   golden("polite-on", drawn(viewing(politeDaemon(Some(marshal.PoliteUse(0.75, 36, 42 * G)))), 120, 12))
   golden("polite-schedule", drawn(viewing(politeDaemon(Some(marshal.PoliteUse(0.75, 36, 42 * G, "16:05")))), 120, 12))
   val on = drawn(viewing(politeDaemon(Some(marshal.PoliteUse(0.75, 36, 42 * G)))), 120, 12)
-  assert(on.rowText(0).contains("  polite ¾   landing: free"), on.rowText(0))
+  assert(on.rowText(0).contains("  polite ¾   critical: none"), on.rowText(0))
   assert(on.rowText(1).contains("3.25/9 of 12]"), on.rowText(1))
   assert(on.rowText(2).contains("12G/42G of 56G]"), on.rowText(2))
   assert(!drawn(viewing(politeDaemon(None)), 120, 12).rowText(0).contains("polite"))
@@ -681,5 +681,5 @@ reservedDaemon() -> Overview
 goldenOwnerReserve()
   val g = drawn(viewing(reservedDaemon()), 120, 12)
   golden("owner-reserve", g)
-  assert(g.rowText(0).contains("  reserved for rel0120 (2h05m left)   landing: free"), g.rowText(0))
+  assert(g.rowText(0).contains("  reserved for rel0120 (2h05m left)   critical: none"), g.rowText(0))
   assert(g.rowText(7).contains("#1 reserved"), g.rowText(7))

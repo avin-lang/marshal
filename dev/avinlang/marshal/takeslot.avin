@@ -7,7 +7,8 @@ module dev.avinlang.marshal
 //                               take-slot admits only the earliest live one, and only when it fits
 //   slot-units.mutex/pid        the mutex every reader of the two directories holds, made by mkdir
 //   build.lock … build5.lock    the old four-slot script's slots: a live holder counts as 4 units
-//   land.lock/pid               the landing lane, made by mkdir
+//   land.lock/pid               the land lock, made by mkdir: one run of take-slot.zsh that lands, or one
+//                               critical job of marshal, holds it at a time
 //
 // Every one of them names a pid, and one whose process has died is stale and removed by whoever
 // meets it, as take-slot does. marshal writes the same files for its own jobs, so take-slot counts
@@ -130,11 +131,11 @@ class TakeSlot(val dir: string, val me: long)
         // take-slot removes a ticket of a dead pid; a name it cannot read it never made
         Some(_) -> val _ = fs.remove(file)
         None -> ()
-    Outside(units, tickets.toVector, landingHeld(ours))
+    Outside(units, tickets.toVector, landHeld(ours))
 
-  // Whether a process other than one of `ours` holds the landing lock. A lock with no pid yet is
+  // Whether a process other than one of `ours` holds the land lock. A lock with no pid yet is
   // being taken; one whose holder has died is removed.
-  landingHeld(ours: Vector[long]) -> bool
+  landHeld(ours: Vector[long]) -> bool
     if !fs.isDir(landLock()) then return false
     val holder = fs.readText(landLock() + "/pid").getOrElse("").trim
     if holder.isEmpty then return true
@@ -153,19 +154,19 @@ class TakeSlot(val dir: string, val me: long)
   unregister(pid: long)
     val _ = fs.remove(held() + "/" + pid.toString())
 
-  // Makes the landing lock, removing a stale one first; false while a live run holds it.
-  takeLanding() -> bool
+  // Makes the land lock, removing a stale one first; false while a live run holds it.
+  takeLand() -> bool
     if fs.createDir(landLock()).isOk then return true
-    if landingHeld([]) then return false
+    if landHeld([]) then return false
     fs.createDir(landLock()).isOk
 
-  // Names the landing job `pid` as the lock's holder.
+  // Names the critical job `pid` as the lock's holder.
   landed(pid: long)
     val _ = writeAtomic(landLock() + "/pid", pid.toString() + "\n") // a lock with no pid is read as being taken
 
-  // Removes the landing lock when `pid` holds it, or when it has no holder (`pid` 0: a job that
+  // Removes the land lock when `pid` holds it, or when it has no holder (`pid` 0: a job that
   // could not be started).
-  releaseLanding(pid: long)
+  releaseLand(pid: long)
     val holder = pidIn(landLock() + "/pid")
     if holder == Some(pid) || (pid == 0 && holder.isEmpty)
       val _ = fs.remove(landLock() + "/pid")
@@ -185,7 +186,7 @@ class TakeSlot(val dir: string, val me: long)
     val _ = fs.remove(waiting() + "/" + name)
 
   // Removes what an earlier daemon `daemon` left: its tickets (marked as marshal's, so a take-slot
-  // run that has since been given the same pid keeps its own), and the registrations and landing
+  // run that has since been given the same pid keeps its own), and the registrations and land
   // lock of the jobs it left open (`pids`). Call with the mutex held.
   forget(daemon: long, pids: Vector[long])
     for name in fs.listDir(waiting()).getOrElse([])
@@ -197,4 +198,4 @@ class TakeSlot(val dir: string, val me: long)
         _ -> ()
     for pid in pids
       unregister(pid)
-      releaseLanding(pid)
+      releaseLand(pid)

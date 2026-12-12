@@ -118,7 +118,7 @@ startedShort(j: JobInfo, zone: time.Zone, today: string) -> string
 whyText(w: Why) -> string
 whyText(NoUnits) = "no units"
 whyText(NoMemory) = "no memory"
-whyText(LaneBusy) = "lane busy"
+whyText(CriticalBusy) = "critical busy"
 whyText(Draining) = "draining"
 whyText(ForTakeSlot) = "take-slot"
 whyText(Behind(id)) = s"behind $id"
@@ -203,16 +203,17 @@ needText(why: Why, need: Option[Need], atText: string) -> string
 
 // A job's whole state in words, as the log pane's header in `top` says it: its state, and for a queued
 // or settling job the reason it waits in full (`stateWithWhy` with its `waitText`), and for a job not
-// running yet how long it has waited (`waitedFor`); then what band and lane it is in, which the KIND
-// column marks: `queued (behind 7278), waited 12m03s; urgent`, `running; landing`.
+// running yet how long it has waited (`waitedFor`); then what lane it is in and what priority it has,
+// which the KIND column marks: `queued (behind 7278), waited 12m03s; urgent`, `running; critical`.
+// A critical job says that alone, whatever band a daemon of marshal 0.4 left it in.
 fullState(j: JobInfo) -> string
   val state = stateWithWhy(j, []) + waitedFor(j)
   val marks = Buffer[string]()
-  if j.landing then marks += "landing"
   if j.quick then marks += "quick"
   if j.exclusive then marks += "exclusive"
-  if j.urgent then marks += "urgent"
-  if j.low then marks += "low"
+  if j.critical then marks += "critical"
+  elif j.urgent then marks += "urgent"
+  elif j.low then marks += "low"
   if marks.isEmpty then state else state + "; " + marks.mkString(", ")
 
 // The listing `ls` prints: a header, then one row per job. A LABEL column stands before COMMAND, and
@@ -276,17 +277,18 @@ sourceWord(from: string) -> string = from match
 // Who a job is for, as a listing shows it: `-` for none.
 ownerText(j: JobInfo) -> string = if j.owner.isEmpty then "-" else j.owner
 
-// A job's kind as a listing shows it, marked with its lane: `*` after a landing job's, `^` after a
-// quick job's, `#` after an exclusive job's, and `!` after that for a job in the urgent band
-// (`test^!`, `test*!`, `bench#!`), or `~` for a low job (`probe~`).
-laneKind(j: JobInfo) -> string = kindMarked(j.kind, j.landing, j.quick, j.urgent, j.exclusive, j.low)
+// A job's kind as a listing shows it, marked with its lane, `^` after a quick job's and `#` after an
+// exclusive job's, and after that with its priority: `*` for a critical job, `!` for one in the
+// urgent band, `~` for a low one (`test^!`, `train*`, `bench#!`, `probe~`). A normal development job
+// has no mark.
+laneKind(j: JobInfo) -> string = kindMarked(j.kind, j.critical, j.quick, j.urgent, j.exclusive, j.low)
 
 // A job's kind and marks fitted to a column `width` cells wide: unchanged when they fit; otherwise the
 // kind's name is cut and ends in `…`, and every mark follows whole (`avin-g…*`, `funl-t…!`, `te…^!`).
 // Only where the marks and the ellipsis alone are wider than the column are the marks cut, from the right.
 fittedKind(j: JobInfo, width: int) -> string = fittedMarked(
   j.kind,
-  j.landing,
+  j.critical,
   j.quick,
   j.urgent,
   width,
@@ -296,25 +298,33 @@ fittedKind(j: JobInfo, width: int) -> string = fittedMarked(
 
 fittedMarked(
     kind: string,
-    landing: bool,
+    critical: bool,
     quick: bool,
     urgent: bool,
     width: int,
     exclusive: bool = false,
     low: bool = false
 ) -> string
-  val marks = kindMarked("", landing, quick, urgent, exclusive, low)
+  val marks = kindMarked("", critical, quick, urgent, exclusive, low)
   val whole = kind + marks
   if whole.charCount <= width then return whole
   val room = width - marks.charCount - 1
   if room < 0 then return ("…" + marks).take(if width < 0 then 0 else width)
   kind.take(room) + "…" + marks
 
-// A kind with its marks: the lane's (`*` landing, `^` quick, `#` exclusive; a job is in one), then
-// `!` for urgent or `~` for low (a job is at most one of them, and a low job is in no lane of its own).
-kindMarked(kind: string, landing: bool, quick: bool, urgent: bool, exclusive: bool = false, low: bool = false) -> string
-  val lane = if landing then "*" elif quick then "^" elif exclusive then "#" else ""
-  kind + lane + (if urgent then "!" elif low then "~" else "")
+// A kind with its marks: the lane's (`^` quick, `#` exclusive; a development job has none), then its
+// priority's: `*` for critical, `!` for urgent or `~` for low (a job has one priority, and a critical
+// or a low job is a development job).
+kindMarked(
+    kind: string,
+    critical: bool,
+    quick: bool,
+    urgent: bool,
+    exclusive: bool = false,
+    low: bool = false
+) -> string
+  val lane = if quick then "^" elif exclusive then "#" else ""
+  kind + lane + (if critical then "*" elif urgent then "!" elif low then "~" else "")
 
 // The line `status` prints. The quick lane is named only while a quick job runs, and an exclusive job
 // only while it runs. While marshal is polite, the units and memory are shown against the polite
@@ -331,17 +341,17 @@ usageLine(u: Usage) -> string
     Some(p) -> s"${formatUnits(u.units)}/${formatUnits(p.units)} of ${formatUnits(u.unitBudget)}"
     None -> s"${formatUnits(u.units)}/${formatUnits(u.unitBudget)}"
   val polite = u.polite.map(p -> ", " + politeText(p)).getOrElse("")
-  val lane = u.landing.map(id -> s"job $id").getOrElse("free")
+  val critical = u.critical.map(id -> s"critical job $id").getOrElse("no critical job")
   val outside = u.takeSlot.map(
     t -> s"; take-slot holds ${formatUnits(t.units)} units, ${t.waiting} waiting" + (
-      if t.landing then ", the landing lane" else ""
+      if t.land then ", its land lock" else ""
     )
   ).getOrElse("")
   val held = if u.queueHeld then "; the queue is held: nothing new starts" else ""
   val quick = if u.quick > 0 then s", quick lane ${u.quick}/$QuickSlots" else ""
   val exclusive = u.exclusive.map(id -> s"; exclusive job $id owns the machine: nothing else starts").getOrElse("")
   val settling = if u.settling > 0 then s", ${u.settling} settling" else ""
-  s"units $units, memory $memory$polite, ${u.running} running, ${u.queued} queued$settling, landing lane $lane$quick$outside$exclusive$held${reserveLine(u.reserve)}${machineText(u)}"
+  s"units $units, memory $memory$polite, ${u.running} running, ${u.queued} queued$settling, $critical$quick$outside$exclusive$held${reserveLine(u.reserve)}${machineText(u)}"
 
 // What `status` and `ls` say of a reservation that stands: `; reserved for rel0120 (2h left): only its
 // jobs and quick jobs start`; nothing while marshal is not reserved.

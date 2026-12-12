@@ -3,8 +3,8 @@
 marshal runs the heavy commands of building, testing, benchmarking and releasing on one machine
 without them fighting over it. Each command is a **job** with a weight in **units** (about a core
 each) and an amount of **memory**; one daemon per user starts jobs while they fit a budget (a unit per
-logical core and the machine's memory less 8G by default), keeps the rest in a first-come queue, gives the
-**landing lane** to the one job everyone is waiting for, and stops any job that runs far past how
+logical core and the machine's memory less 8G by default), keeps the rest in a first-come queue, puts the
+one **critical** job everyone is waiting for ahead of all the others, and stops any job that runs far past how
 long its command normally takes. It **learns** each command's cores, memory and duration from its
 runs, so most jobs need no sizing at all.
 
@@ -76,7 +76,7 @@ is one line of the budget in use; `marshal top` is the live view, for people.
 | The job truly needs exactly n cores whatever it was measured using | `--units <n> --units-exact` | Keeps n even where runs used fewer. Refused without `--units`. |
 | Exploratory or probe work: a bisect, a survey, a soak, anything that may wait | `--low` | Queues behind every job not low and starts only in spare room, when it fits and is expected to end before any waiting job could start; never drains the machine, runs at nice 19, and becomes a normal job after 4 hours of waiting (`low_promote_after`). The considerate default for work nobody is waiting on. |
 | A short check: one package's tests, a lint, a probe | `--quick` | Starts at once in the quick lane (2 slots), outside the unit budget, rather than queueing behind long builds. Its deadline is at most 2 minutes. |
-| The gate of a merge train: the one run everyone is waiting on | `--landing` (or `marshal train`, which uses the landing lane itself) | Starts before every development job; drains the machine until its memory fits. One at a time. |
+| The gate of a merge train: the one run everyone is waiting on | `--critical` (or `marshal train`, which is critical itself) | Starts before every development job; drains the machine until its memory fits. One at a time. |
 | A release's critical path | `--urgent` | Joins the urgent band, ahead of every job not urgent, and runs un-niced. Not for ordinary work: it delays everyone else. |
 | A benchmark or any timing run | `--exclusive --quiet-load auto` | Owns the machine: waits for the running jobs to end and the outside load to settle, and nothing else starts while it runs. Never `marshal pause` the queue for a benchmark. See [Benchmarks](#benchmarks). |
 | Work that must not overlap another job (two runs in one worktree, build then test) | `--after <id>` (`--after-any <id>` to run however it ended) | Waits until those jobs have ended; `--after`/`--after-ok` cancels it (exit 126) if one failed. |
@@ -84,7 +84,7 @@ is one line of the budget in use; `marshal top` is the live view, for people.
 | A flaky step worth retrying | `--retries <n> [--retry-delay <t>]` | Reruns it on a nonzero exit, a signal or a deadline. |
 | Work done outside the job's own processes: `docker run`, a VM, `sudo -u` another account | `--external --mem <size>` | marshal cannot measure it; it reserves exactly `--mem` and learns nothing. |
 | A job submitted on another session's behalf | `--owner <name>` | Otherwise the owner is the project its `--dir` is in, or its label. |
-| A queued job should go sooner or later | `marshal priority <id> <n>` (higher first), `marshal priority <id> --urgent`, `marshal priority <id> --low` (into the low band; a number or `--urgent` takes it out), or `marshal priority <id> --up` / `--down` (one place, within its band); in `top`, `u`, `w`, `n`, `+` and `-` on the selected job | Orders marshal's own queue; a held job (`marshal hold`) keeps its place. |
+| A queued job should go sooner or later | `marshal priority <id> <n>` (higher first), `marshal priority <id> --critical` (ahead of everything), `marshal priority <id> --urgent`, `marshal priority <id> --low` (into the low band; a number or `--urgent` takes it out), or `marshal priority <id> --up` / `--down` (one place, within its band); in `top`, `u`, `w`, `n`, `+` and `-` on the selected job | Orders marshal's own queue; a held job (`marshal hold`) keeps its place. |
 | You are working at the machine | `marshal polite` (or config.json's `polite_schedule`) | Admits jobs against three quarters of the budget; `marshal polite off` gives it all back. |
 | A release needs the machine for its own jobs | `marshal reserve --owner rel0120 --for 3h`, every release job submitted `--owner rel0120`; `marshal unreserve` when done | Only that owner's jobs (and quick ones) start; others keep submitting and wait in place, `reserved for rel0120`. It ends by itself at `--for`; no per-job holds. |
 | The queue is stuck behind an exclusive job (a benchmark) or a drain | `marshal hold --exclusive` (or `--draining`), later `marshal release --group <name>` | Holds them as one group, printed with the release command; they keep their place, and the time held is not counted as waiting. |
@@ -117,13 +117,13 @@ when it fits and is expected to end before that job could start, judged by the d
 taught (its deadline when nothing is learned of it). It never drains the machine and holds nothing
 back: one that cannot start waits `queued (low: no spare room)`. KIND marks it `~` (`test~`),
 `status --json` says `"low": true`, and it runs at nice 19. It is refused with `--urgent`,
-`--landing`, `--exclusive` and `--quick`. After `low_promote_after` (config.json, `4h`) of waiting it
+`--critical`, `--exclusive` and `--quick`. After `low_promote_after` (config.json, `4h`) of waiting it
 becomes a normal job, said in its log and by a `promoted` event; a running low job is never stopped.
 
 **Deadlines, in short.** After 3 successful runs a command's deadline is learned (twice the median,
 or 1.5 times the longest, and 10% more, at least 5 minutes), and enforced at 1.5 times that (`deadline_margin`), so
 a run somewhat slower than any so far still finishes. Before that it is 20 minutes for a build, 45 for a
-test, 30 for anything else and 120 for a landing job — so a new command known to take longer needs
+test, 30 for anything else and 120 for a critical job — so a new command known to take longer needs
 `--deadline`. Time queued never counts against it.
 
 ### Benchmarks
@@ -151,7 +151,7 @@ While it waits it moves through these states in `ls`:
 
 After its header line, its log begins with `marshal exclusive: load 1.52 1.4 1.31; busiest outside
 marshal: WindowServer 412 12.3%, …`, and gets another such line every 30 s, so a result can say whether anything disturbed
-it. A landing job queued before the benchmark starts still goes first.
+it. A critical job queued before the benchmark starts still goes first.
 
 **Unblocking the queue.** A waiting benchmark holds back every job queued after it. When that work
 matters more now, hold the benchmarks rather than killing them, and put them back later as one:
@@ -187,8 +187,8 @@ drain bound). See [Holding many jobs at once](#holding-many-jobs-at-once).
   only a job you started.
 - **Killing the `marshal run` client to stop a job.** The job goes on; use `marshal kill <id>`.
 - **Reading a whole log.** Use `marshal grep <id> <pattern>` and `marshal tail <id> -n 30`.
-- **Using `--urgent` or `--landing` for ordinary work.** They are for a release's critical path and a
-  train's gate; anything else in those lanes delays everyone.
+- **Using `--urgent` or `--critical` for ordinary work.** They are for a release's critical path and a
+  train's gate; anything else at those priorities delays everyone.
 - **Renaming a recurring script each time** (`gate2.zsh`, `gate3.zsh`). Each new name starts with
   nothing learned: no memory reservation, the default units and deadline.
 - **Giving a stale `--mem`.** A given value never follows the work; a learned one does.
@@ -232,15 +232,15 @@ when the top you are running is another version it adds it in yellow with a hint
 
 `marshal ls` lists the running and queued jobs and the recently ended ones, with the columns ID,
 STATE, KIND, UNITS, USED, RESV, STARTED, ELAPSED, ETA, OWNER, FROM, LABEL and COMMAND. KIND is marked
-`*` for a landing job, `^` a quick one, `#` an exclusive one, then `!` an urgent one (`test^!`) or
-`~` a low one (`test~`).
+with the job's lane, `^` a quick job and `#` an exclusive one, then with its priority: `*` a critical
+job (`train*`), `!` an urgent one (`test^!`) or `~` a low one (`test~`).
 A queued job's STATE says why it waits, as `queued (<reason>)`, in full: a job short of units or
 memory says what it needs, what is free, and the running job whose end is expected to let it start,
 with when on the local clock — `queued (needs 3 units, 1 free; waits for 7263, ~16:30)`,
 `queued (draining: needs 30G, 24G free; waits for 7263, ~16:30)`. The time is the job's expected
 start as the ETA column reckons it, `~16:30?` where that is a guess (a job it waits for is past its
 estimate, and is reckoned to go on as its ETA says); a wait on a job past its estimate with no ETA
-says no time. A draining job, landing ones included, always says what it waits for: the running job,
+says no time. A draining job, critical ones included, always says what it waits for: the running job,
 else `waits for take-slot`, else that no running job's end frees enough. `status <id>` says the
 same, and `status --json` gives it as `wait_text`, with the running job as `waits_on`. `ls --compact`
 and `top`'s table keep the short words (`no units`, `draining on 7263`) so a line fits; `top`'s log pane
@@ -269,8 +269,9 @@ printed even where none does:
 | `--queued` | jobs that have not started: queued, settling, held, waiting for others or to retry |
 | `--ended` | the recently ended jobs |
 | `--owner <name>` | the jobs whose OWNER, as `ls` shows it (`-` for none), is `name` |
-| `--lane <lane>` | the jobs in that lane: `dev`, `quick`, `landing` or `exclusive` |
+| `--lane <lane>` | the jobs in that lane: `dev`, `quick` or `exclusive` (a critical job is a `dev` job) |
 | `--kind <kind>` | the jobs of that kind, written without the marks KIND shows after it |
+| `--critical` | the critical jobs (`*` in KIND) |
 
 More than one of `--running`, `--queued` and `--ended` lists their union (`marshal ls --running
 --queued --owner sysl`). An option `ls` does not take, a missing value or a lane that is none is
@@ -282,10 +283,10 @@ so they work against any daemon.
 | `queued (needs 3 units, 1 free; …)` / `queued (needs 30G, 24G free; …)` (`ls -c`, `top`: `no units` / `no memory`) | the budget is full | wait; ask for fewer `--units` or a smaller `--mem` only if the job truly needs less |
 | `queued (low: no spare room)` (`top`: `low`) | a `--low` job: it does not fit, or would not end before a waiting job could start | wait; it holds nothing back |
 | `queued (behind N)` | it would fit, but would delay job N at the head of the queue | wait |
-| `queued (restart waiting)` | a landing or exclusive job, while a `marshal restart --wait` waits for the running landing or exclusive job to end | wait; it starts once the daemon has restarted |
-| `queued (draining: needs …; waits for <id>)` | it has waited past `drain_after`, or is the urgent job that took a drain over, or is a landing job whose memory does not fit: nothing else starts until it has | wait |
+| `queued (restart waiting)` | a critical or exclusive job, while a `marshal restart --wait` waits for the running critical or exclusive job to end | wait; it starts once the daemon has restarted |
+| `queued (draining: needs …; waits for <id>)` | it has waited past `drain_after`, or is the urgent job that took a drain over, or is a critical job whose memory does not fit: nothing else starts until it has | wait |
 | `queued (draining for N)` | the machine is emptying so job N can start | wait; it is bounded by `drain_after` |
-| `queued (lane busy)` | another landing job holds the landing lane | wait |
+| `queued (critical busy)` | it is a critical job, and another critical job runs: one at a time | wait |
 | `queued (take-slot)` | take-slot.zsh holds the units, or a take-slot run waits ahead of it | wait |
 | `queued (quick lane full)` (`top`: `quick full`) | both quick slots are taken | wait; it goes ahead of development jobs |
 | `queued (starting)` | the daemon is starting it now | nothing |
@@ -337,15 +338,15 @@ marshal run-type <type> [parameters]       runs a job type's steps as one job an
 marshal train [parameters] <branch...>     run-type train: merges the branches, builds and tests them, lands them when green
 marshal wait <id> | --until <cond> [--timeout <t>] [--since <t>]  waits for the job (--timeout also with an id), prints one result line, exits with its status (at once for a job that has already ended); or waits for an event (--since only here), prints it, exits 0; 124 on timeout
 marshal events [--follow] [--since <t>] [<filter>]  the logged events as JSON lines; --follow goes on streaming them until killed
-marshal ls [--compact | -c] [filters]      jobs queued, running and recently ended, after a line naming the reservation while one stands; a queued job's state says why it waits: queued (draining); on a terminal COMMAND, then LABEL, is cut with … to fit its width, and a pipe or a file gets every row whole; filters, all of which a job passes to be listed: --running, --queued, --ended (their union), --owner <name>, --lane <dev|quick|landing|exclusive>, --kind <kind> (marshal ls --help); --compact: one line a job, no wider than the terminal ($COLUMNS, else 80, where output is not one): COMMAND is cut with …, then LABEL, then columns go (FROM, RESV, USED, OWNER, ETA, UNITS, STARTED, ELAPSED, KIND)
+marshal ls [--compact | -c] [filters]      jobs queued, running and recently ended, after a line naming the reservation while one stands; a queued job's state says why it waits: queued (draining); on a terminal COMMAND, then LABEL, is cut with … to fit its width, and a pipe or a file gets every row whole; filters, all of which a job passes to be listed: --running, --queued, --ended (their union), --owner <name>, --lane <dev|quick|exclusive>, --kind <kind>, --critical (marshal ls --help); --compact: one line a job, no wider than the terminal ($COLUMNS, else 80, where output is not one): COMMAND is cut with …, then LABEL, then columns go (FROM, RESV, USED, OWNER, ETA, UNITS, STARTED, ELAPSED, KIND)
 marshal kill <id> | <selector>             stops the job's whole process tree (a queued or waiting job is cancelled); --owner <name>, --label <text> or --all stops every job selected (marshal kill --help)
 marshal rerun <id> [--quick-anyway]        submits an ended job again: its command, directory, environment, kind, label and resources; prints the new id. A quick job marshal has learned will not finish in 2m is refused (exit 2) unless --quick-anyway
 marshal clean [--older-than <t>] [--keep <n>] [--dry-run]  removes the logs of ended jobs (never a job that is not over), stale run directories and unused compiled steps; prints what went and the bytes freed; --dry-run only lists them
 marshal hold <id> | <filters>              keeps a queued job from starting; it keeps its place; --exclusive, --draining, --kind <k>, --label <glob> hold every queued job selected, as a group (marshal hold --help)
 marshal release <id> | --group <name> | <filters>  lets a held job start again, in its place; --group releases what a filtered hold held
 marshal groups                             the groups filtered holds made that still hold jobs: name, count, ids
-marshal priority <id> <n> | --urgent | --low | --up | --down  places a queued job in its lane: higher first; --urgent: the back of the urgent band; --low: behind every job not low, started only in spare room (a number or --urgent makes it normal again); --up, --down: one place earlier or later among the queued jobs of its band (urgent, normal or low), which it does not leave, taking the priority of the job it passes
-marshal amend <id> [options]               changes a job's settings in place: queued, it keeps its place, and --quick, --landing, --exclusive or --dev moves it to that lane; running, only --deadline, --label, --retries, --quiet-timeout
+marshal priority <id> <n> | --critical | --urgent | --low | --up | --down  places a queued job in its lane: higher first; --critical: ahead of every job, and the machine drains for it (a development job only); --urgent: the back of the urgent band; --low: behind every job not low, started only in spare room (a number makes it normal again); --up, --down: one place earlier or later among the queued jobs of its band (critical, urgent, normal or low), which it does not leave, taking the priority of the job it passes
+marshal amend <id> [options]               changes a job's settings in place: queued, it keeps its place, and --quick, --exclusive or --dev moves it to that lane; running, only --deadline, --label, --retries, --quiet-timeout
 marshal pause [<id>]                       stops a running job's processes, keeping its units, its deadline's clock stopped; with no id, holds the queue
 marshal resume [<id>]                      continues a paused job; with no id, releases the queue
 marshal polite [<fraction> | off]          while you work: admit jobs against only a fraction of the budget (default 0.75, or 3/4 and the like); a job bigger than that runs alone; off: the whole budget again. Running jobs go on; config.json's polite_schedule switches it on by the clock
@@ -358,7 +359,7 @@ marshal history [options]                  ended jobs from the event log, newest
 marshal stats [options]                    per kind from the event log: count, success rate, p50/p90/max duration, timeouts, deadline, peak memory
 marshal top                                a live view of the budget, the jobs and their logs; h lists its keys
 marshal stop [--wait | --force]            stops the daemon; refused while jobs run unless it may wait for them or kill them
-marshal restart [--wait | --force]         the daemon becomes the marshal installed now, keeping its jobs running and queued; refused while a landing or exclusive job runs unless it may wait for them to end or restart anyway
+marshal restart [--wait | --force]         the daemon becomes the marshal installed now, keeping its jobs running and queued; refused while a critical or exclusive job runs unless it may wait for them to end or restart anyway
 marshal remote token | rotate              the read-only remote API's bearer token (made if there is none), or a new one replacing it at once; config.json's remote turns the API on (marshal remote --help)
 marshal version                            marshal's version, and the running daemon's
 marshal daemon                             runs the daemon in the foreground
@@ -374,18 +375,18 @@ same usage to standard error and exits 2. After `--` nothing is an option, so `m
 | Option | Meaning |
 | --- | --- |
 | `--kind <k>` | What the job is, for learning its deadline. Default: `test` when a word of the command is `test`, otherwise `build`. |
-| `--units <n>` | Its weight, a number above 0 in steps of 0.25 (`0.5`, `1.25`, `4`); anything else is refused. Default: the cores recent clean runs of the same work used, rounded up to a quarter (`~` in UNITS; see [How marshal learns](#how-marshal-learns)), and until a key is trusted a share of the budget by class: a quarter for a gate, train, release or landing job, a sixth for a test, a ninth for a build, 1 unit for anything else. While it runs it is charged what it uses where that is more, and raised to it after `raise_after`. A given value is a ceiling: once the command has `learn_min_runs` (3) measured runs, the job weighs the fewer of it and what they teach (`8→~1.5` in UNITS, `units_capped` in `status --json`, and a line on stderr). A given value it keeps that is far from what recent runs used gets a one-line hint on stderr. |
+| `--units <n>` | Its weight, a number above 0 in steps of 0.25 (`0.5`, `1.25`, `4`); anything else is refused. Default: the cores recent clean runs of the same work used, rounded up to a quarter (`~` in UNITS; see [How marshal learns](#how-marshal-learns)), and until a key is trusted a share of the budget by class: a quarter for a gate, train, release or critical job, a sixth for a test, a ninth for a build, 1 unit for anything else. While it runs it is charged what it uses where that is more, and raised to it after `raise_after`. A given value is a ceiling: once the command has `learn_min_runs` (3) measured runs, the job weighs the fewer of it and what they teach (`8→~1.5` in UNITS, `units_capped` in `status --json`, and a line on stderr). A given value it keeps that is far from what recent runs used gets a one-line hint on stderr. |
 | `--units-exact` | With `--units`: weigh exactly the units given, even where the command's runs used fewer. Refused without `--units`. |
-| `--low` | The low band, for exploratory or probe work: behind every job not low, started only in spare room (see Low jobs, in short), never draining, at nice 19, `~` in KIND, `"low": true` in `status --json`; normal after `low_promote_after`. `priority <id> --low` moves a queued development job into the band. Not with `--urgent`, `--landing`, `--exclusive` or `--quick`; `run-type` and `train` take it too. |
+| `--low` | The low band, for exploratory or probe work: behind every job not low, started only in spare room (see Low jobs, in short), never draining, at nice 19, `~` in KIND, `"low": true` in `status --json`; normal after `low_promote_after`. `priority <id> --low` moves a queued development job into the band. Not with `--urgent`, `--critical`, `--exclusive` or `--quick`; `run-type` and `train` take it too. |
 | `--mem-exact` | With `--mem`: reserve exactly the size given, even where the command's runs peaked lower. Refused without `--mem`. |
 | `--mem <size>` | Memory it needs: `29G`, `512M` (powers of 1024). Default: the learned peak of the same work (see [Memory](#memory)); until that is trusted, the most any of its runs reached, else its class's share of the budget, never 0. `--mem 0` reserves nothing and learns nothing. |
 | `--external` | Its work runs outside its own processes: `docker run`, a VM, or a command run as another account through `sudo` (see [Work outside the job's processes](#work-outside-the-jobs-processes)). It needs `--mem`, and is refused without it; it reserves exactly that and holds it whatever its process tree measures; its measured peak is never learned from, so its command's later jobs are not taught a near-zero peak. `ls` and `top` show its RESV with `@` before it (`@29G`), `status --json` gives `"external": true`, and `rerun` keeps it. A command whose first word (or the first after `sudo`) is `docker` with `run`, `compose`, `build` or `buildx`, or `docker-compose`, submitted without it gets a warning on stderr and is submitted all the same. |
-| `--landing` | The landing lane: starts before every development job, whatever units the others hold, at normal priority, once its memory fits beside what runs; until then nothing else starts, so the running jobs drain for it. Once it runs, it is charged against the unit budget as any job is (what it weighs, or what it is measured using where that is more, and raised after `raise_after`), so the development jobs after it wait for the units it leaves. One landing job runs at a time. One whose memory alone exceeds the budget starts when nothing else runs. |
-| `--quick` | The quick lane, for a short job such as the tests of a small package: it starts at once, outside the unit budget, rather than queue for units behind long builds. At most 2 quick jobs run at a time; a third waits in the quick lane, ahead of development jobs, and `ls` shows it `queued (quick lane full)`. Its memory still counts: it starts only when its reservation (`--mem`, or its command's learned peak) fits in the budget's free memory, and holds it while it runs, so a development job may wait for it; until then it waits `queued (no memory)` and development jobs leave that memory to it. It is niced like a development job, never passes a landing job (one that drains the machine holds the quick lane too) nor an exclusive one, and its deadline is at most 2 minutes: 2m by default, a shorter `--deadline` kept, a longer one refused. Past it, it is stopped as any job past its deadline (`timeout`). `ls` and `top` mark its kind with `^`, `top` says `quick` for it running and `quick: 1/2` in the header; `status` names the lane while a quick job runs, and `status --json` has `quick` (running) and `quick_slots`, and `"quick":true` on the job. `rerun` keeps it; `run-type` and `train` take `--quick` too (a type's own deadline over the cap gives way to the cap). Not with `--landing`. **Only a command that fits gets in**: `--quick` is refused (exit 2, naming what was learned) for a command marshal has learned will not finish within the cap, which is when a run of it was stopped by its deadline after 2 minutes or more and it has not finished cleanly since (a quick run stopped at the cap is one; one stopped at a shorter `--deadline` is not), or when the most particular of its own keys (`cmd+dir`, `cmd`, `norm+project`) with at least `learn_min_runs` clean runs has a median over 2 minutes among its last `learn_window` (20). A command marshal knows nothing of is admitted, and so is one whose runs fit; one clean run outside the quick lane forgets the stopped run. `submit`, `run`, `run-type`, `train`, `rerun` and `amend` refuse alike. `--quick-anyway` is `--quick` whatever was learned (the cap still stops the job); the job keeps it, so its `rerun` insists too, and `rerun <id> --quick-anyway` insists for a quick job that did not. When a job submitted without `--quick` is of a kind whose recent successful runs took under 2 minutes at p90 (at least 3 runs learned), `submit`, `run` and `run-type` print a one-line hint on stderr suggesting `--quick`; nothing moves the job into the lane but the option, or `marshal amend <id> --quick` while it has not started (§ Amending a job). |
+| `--critical` | The highest priority, for a merge train's gate or a release: a development job that starts before every other job, whatever units the others hold, un-niced, once its memory fits beside what runs; until then nothing else starts, so the running jobs drain for it. Once it runs, it is charged against the unit budget as any job is (what it weighs, or what it is measured using where that is more, and raised after `raise_after`), so the development jobs after it wait for the units it leaves. One critical job runs at a time. One whose memory alone exceeds the budget starts when nothing else runs. `ls` and `top` mark its kind with `*` (`train*`), `status --json` says `"critical":true` on the job, and `marshal priority <id> --critical` makes a queued development job critical (a number, `--urgent` or `--low` takes it out again). Not with `--urgent`, `--low`, `--quick` or `--exclusive`. |
+| `--quick` | The quick lane, for a short job such as the tests of a small package: it starts at once, outside the unit budget, rather than queue for units behind long builds. At most 2 quick jobs run at a time; a third waits in the quick lane, ahead of development jobs, and `ls` shows it `queued (quick lane full)`. Its memory still counts: it starts only when its reservation (`--mem`, or its command's learned peak) fits in the budget's free memory, and holds it while it runs, so a development job may wait for it; until then it waits `queued (no memory)` and development jobs leave that memory to it. It is niced like a development job, never passes a critical job (one that drains the machine holds the quick lane too) nor an exclusive one, and its deadline is at most 2 minutes: 2m by default, a shorter `--deadline` kept, a longer one refused. Past it, it is stopped as any job past its deadline (`timeout`). `ls` and `top` mark its kind with `^`, `top` says `quick` for it running and `quick: 1/2` in the header; `status` names the lane while a quick job runs, and `status --json` has `quick` (running) and `quick_slots`, and `"quick":true` on the job. `rerun` keeps it; `run-type` and `train` take `--quick` too (a type's own deadline over the cap gives way to the cap). Not with `--critical`. **Only a command that fits gets in**: `--quick` is refused (exit 2, naming what was learned) for a command marshal has learned will not finish within the cap, which is when a run of it was stopped by its deadline after 2 minutes or more and it has not finished cleanly since (a quick run stopped at the cap is one; one stopped at a shorter `--deadline` is not), or when the most particular of its own keys (`cmd+dir`, `cmd`, `norm+project`) with at least `learn_min_runs` clean runs has a median over 2 minutes among its last `learn_window` (20). A command marshal knows nothing of is admitted, and so is one whose runs fit; one clean run outside the quick lane forgets the stopped run. `submit`, `run`, `run-type`, `train`, `rerun` and `amend` refuse alike. `--quick-anyway` is `--quick` whatever was learned (the cap still stops the job); the job keeps it, so its `rerun` insists too, and `rerun <id> --quick-anyway` insists for a quick job that did not. When a job submitted without `--quick` is of a kind whose recent successful runs took under 2 minutes at p90 (at least 3 runs learned), `submit`, `run` and `run-type` print a one-line hint on stderr suggesting `--quick`; nothing moves the job into the lane but the option, or `marshal amend <id> --quick` while it has not started (§ Amending a job). |
 | `--quick-anyway` | `--quick`, admitted though marshal has learned the command will not finish within the 2 minute cap (see `--quick`). The cap, the 2 slots and every other rule of the lane hold. |
-| `--exclusive` | The job owns the machine, for a benchmark. It starts only when no other marshal job runs, in any lane (development, quick, landing) and take-slot holds nothing; while it runs, nothing else starts, a landing job included. It never pauses or kills a running job: it waits for them, `queued (emptying)`, behind any job queued ahead of it that still waits (`queued (behind N)`). Every job queued after it waits for it, `queued (exclusive N)`, so no stream of short jobs can keep the machine from emptying — except a landing job: one queued before the exclusive job starts goes first, so a benchmark never holds up a release train. It weighs the whole unit budget (`--units` is ignored), is not niced, and keeps its `--deadline`. After its header line, its log begins with a line `marshal exclusive: load 1.52 1.4 1.31; busiest outside marshal: WindowServer 412 12.3%, mds 88 5%` (the load averages, and the 5 busiest processes that are not marshal's or the job's own), and gets another every 30 s, so a result can tell whether anything disturbed it. `ls` and `top` mark its kind with `#`, `top` says `exclusive` for it running, `status` says `exclusive job N owns the machine`, and `status --json` has `exclusive` (the running one's id) and `"exclusive":true` on the job. Two exclusive jobs run one after the other; `rerun` keeps it. Not with `--landing` or `--quick`. |
+| `--exclusive` | The job owns the machine, for a benchmark. It starts only when no other marshal job runs, in any lane, critical jobs included, and take-slot holds nothing; while it runs, nothing else starts, a critical job included. It never pauses or kills a running job: it waits for them, `queued (emptying)`, behind any job queued ahead of it that still waits (`queued (behind N)`). Every job queued after it waits for it, `queued (exclusive N)`, so no stream of short jobs can keep the machine from emptying — except a critical job: one queued before the exclusive job starts goes first, so a benchmark never holds up a release train. It weighs the whole unit budget (`--units` is ignored), is not niced, and keeps its `--deadline`. After its header line, its log begins with a line `marshal exclusive: load 1.52 1.4 1.31; busiest outside marshal: WindowServer 412 12.3%, mds 88 5%` (the load averages, and the 5 busiest processes that are not marshal's or the job's own), and gets another every 30 s, so a result can tell whether anything disturbed it. `ls` and `top` mark its kind with `#`, `top` says `exclusive` for it running, `status` says `exclusive job N owns the machine`, and `status --json` has `exclusive` (the running one's id) and `"exclusive":true` on the job. Two exclusive jobs run one after the other; `rerun` keeps it. Not with `--critical` or `--quick`. |
 | `--quiet-load <n>` | With `--exclusive`: also wait, before starting, until the 1-minute load average has stayed below `n` for a whole minute — work outside marshal it cannot stop but can wait out. The load is read every second; a reading at or above `n` starts the minute again. Where the load cannot be read, it does not hold the job. `--quiet-load auto` is a quarter of the processors (`sysctl hw.ncpu`), at least 1: 4.5 on an 18-core Mac, whose desktop alone keeps the load near 2–3. While marshal's own jobs run it reserves the machine as any exclusive job does, whatever the load: it is `queued (emptying)` and nothing queued after it starts, so marshal's own load cannot keep it waiting. Once nothing of marshal's runs and the load still holds it, it is `settling`: it keeps the machine, `ls` shows `settling (load 7.9 ≥ 4)` while the load is at or above `n` and `settling (load 3.5 < 4 for 20.0s)` while the minute runs, with the wait for the load in ELAPSED, `status --json` lists it under `settling` with `"state": "settling"`, `settling_ms` and `load_overdue`, and `status` counts it apart (`0 running, 2 queued, 1 settling`). A settling job is neither running nor queued: no deadline, ETA or learned duration counts its wait. It never starts before the load settles. Past `load_wait` (`config.json`, 15 minutes, counted from when it began settling) it is overdue: `load_overdue` is true, `ls` adds `overdue`, `top` draws its row red, and its log gets one line, `marshal exclusive: overdue: waited 15m00s for the load to fall below 2; the load is 2.13; still waiting`, then the busiest processes outside marshal. It still waits; quiet the machine or kill it. A settling job keeps all of this across `marshal restart`. |
-| `--urgent` | Queues it in its lane's urgent band: ahead of every job not urgent, behind the urgent jobs already queued, and ahead of a development job the machine drains for after `drain_after`: it starts at once if it fits, and otherwise takes the drain over (see Bounded waiting). It runs un-niced, as a landing job does; it still weighs its learned units, or its kind's default without `--units`. `ls` and `top` mark its kind with `!` (`test!`), after the lane's mark when it has one (`test^!` quick, `test*!` landing); the mark stays while it runs and after it ends, and `priority <id> --urgent` adds it too. |
+| `--urgent` | Queues it in its lane's urgent band: ahead of every job not urgent, behind the urgent jobs already queued, and ahead of a development job the machine drains for after `drain_after`: it starts at once if it fits, and otherwise takes the drain over (see Bounded waiting). It runs un-niced, as a critical job does; it still weighs its learned units, or its kind's default without `--units`. `ls` and `top` mark its kind with `!` (`test!`), after the lane's mark when it has one (`test^!` quick). Not with `--critical`; the mark stays while it runs and after it ends, and `priority <id> --urgent` adds it too. |
 | `--dir <d>` | Where it runs, relative to the current directory. Default: the current directory. |
 | `--deadline <t>` | Stops it after `t`: a number of minutes, or `90s`, `30m`, `2h`. Default: learned from its command's runs, or its kind's (see [Deadlines](#deadlines)). |
 | `--quiet-timeout <t>` | Stops it once its log has had no new output for `t`, written as `--deadline` writes one: a hung job ends then rather than at its deadline. It is sampled and stopped as a deadline stops it, but its outcome is `quiet`: `wait` says `killed after 10m00s without output (quiet timeout)`, its log ends with that line, the event is `quiet`, and `ls` and `history` show `quiet`. Time paused does not count, and the quiet clock starts again on `resume` and on `marshal restart`. `status --json` gives it as `quiet_ms`; `rerun` keeps it; `run-type` and `train` take it too. Default: none. |
@@ -403,7 +404,7 @@ type gives, kept exactly; alone it keeps the type's), and `--submit`, which prin
 waiting. A type's parameters may not use those names.
 
 A job runs with the caller's environment, plus `MARSHAL_JOB` (its id) and `MARSHAL_HOME`, in a
-process group of its own, under `nice -n 15` (`nice -n 19` for a low job) unless it is a landing, exclusive or urgent job (one in
+process group of its own, under `nice -n 15` (`nice -n 19` for a low job) unless it is a critical, exclusive or urgent job (one in
 the urgent band as it starts, by `--urgent` or `priority --urgent`, whether it starts in its turn or
 ahead of a draining job), which runs un-niced, with its standard output
 and error in `~/.marshal/jobs/<id>.log`. When its main process ends, what is left of its process tree
@@ -480,9 +481,9 @@ standard error.
 | `--failed` | `history` only: jobs that did not exit 0, whatever the cause. |
 | `--limit <n>` | `history` only: at most `n` jobs. Default 20. |
 
-`history` has the columns ID, KIND (marked as in `ls`: `*` a landing job, `^` a quick one, `#` an exclusive one, `!` an urgent one), OUTCOME (`ok`, `failed`, `signal`,
+`history` has the columns ID, KIND (marked as in `ls`: `*` a critical job, `^` a quick one, `#` an exclusive one, `!` an urgent one), OUTCOME (`ok`, `failed`, `signal`,
 `killed`, `timeout`, `quiet`, `cancelled`, `lost`), EXIT (the status `wait` exits with), DURATION and ENDED
-(the end, to the second, in the caller's local time zone like STARTED; `--json` carries `ended_at` as milliseconds). `stats` has one row per kind (a kind's landing runs are their own row, `kind+landing`, as for
+(the end, to the second, in the caller's local time zone like STARTED; `--json` carries `ended_at` as milliseconds). `stats` has one row per kind (a kind's critical runs are their own row, `kind+critical`, as for
 learning deadlines): COUNT, OK (the share that exited 0), P50, P90 and MAX of the run times,
 TIMEOUTS, DEADLINE (what the next job of the kind would get while its command has too few runs of its
 own, learned from every successful run of the kind in the log whatever the filters) and PEAK P50 / PEAK MAX of the memory the jobs' process trees held, `-`
@@ -537,7 +538,7 @@ $ marshal amend 5003 --units 2 --label "train 210" --after 5001
 | `--label <text>`, `--retries <n>`, `--quiet-timeout <t>` | yes | yes |
 | `--units <n>`, `--mem <size>` | yes | refused (exit 2): it was admitted on them |
 | `--after`, `--after-ok`, `--after-any <ids>` | yes | refused (exit 2) |
-| `--quick`, `--quick-anyway`, `--landing`, `--exclusive`, `--dev`, `--lane <name>` | yes | refused (exit 2): kill it and submit it again |
+| `--quick`, `--quick-anyway`, `--exclusive`, `--dev`, `--lane <name>` | yes | refused (exit 2): kill it and submit it again |
 
 Each value is written and checked as `submit` takes it, and refused as `submit` would refuse it
 (exit 2). `--deadline t` is measured from the job's start, its pauses left out; `--deadline +t`
@@ -548,9 +549,11 @@ again then. `--units` is a ceiling as `submit`'s is; `--after` replaces the jobs
 is refused for an unknown id, the job itself, or a wait that would come back to it. A queued job
 given a new `--after` waits again and rejoins the queue where it was; a held job stays held.
 
-**Changing a job's lane.** `--quick`, `--landing`, `--exclusive` or `--dev` (the development lane:
+**Changing a job's lane.** `--quick`, `--exclusive` or `--dev` (the development lane:
 none of the others) moves a job that has not started into that lane; `--lane
-<dev|quick|landing|exclusive>` is the same. One lane an amend: two are refused. The lane it already
+<dev|quick|exclusive>` is the same. A job's priority is not a lane and `amend` does not change it:
+`marshal priority <id> --critical` (or `--urgent`, `--low`, a number) does, and a critical job, which
+is a development job, moves into no other lane until `priority` has made it a normal one. One lane an amend: two are refused. The lane it already
 has changes nothing, as any value it already has. It keeps its arrival, priority and urgent band
 and takes its place in the new lane's queue by them. A running or paused job is refused (exit 2):
 its slot, units charge and niceness were fixed when it started; kill it and submit it again. The
@@ -570,7 +573,7 @@ move is checked as `submit` checks a job of that lane:
 - Into `--exclusive`, the job weighs the whole unit budget. Leaving it, it weighs `--units` given
   with the move, or what a job that gave no units weighs (its command's learned units or its
   kind's default), and its `--quiet-load`, a condition of the exclusive lane alone, is dropped.
-- `--landing` with `--quick`, `--exclusive` with either, and the rest of `submit`'s refusals hold.
+- `--quick` with `--exclusive`, and the rest of `submit`'s refusals, hold.
 
 ```
 $ marshal amend 5007 --quick
@@ -603,7 +606,7 @@ step, by owner or label, without touching another session's:
 $ marshal kill --owner sysl
 6512 killed  sysl fix-parser: tests
 6520 cancelled  sysl fix-lexer: tests
-marshal: 2 jobs stopped (1 landing skipped: --include-landing stops them too)
+marshal: 2 jobs stopped (1 critical skipped: --include-critical stops them too)
 $ marshal kill --owner sysl --label "fix-parser" --queued
 ```
 
@@ -613,7 +616,7 @@ $ marshal kill --owner sysl --label "fix-parser" --queued
 | `--label <text>` | the jobs whose label contains `text`, upper and lower case alike (unlike `history --label`) |
 | `--queued`, `--running` | narrow either to the jobs that have not started (queued, held, waiting for others, waiting to retry) or to the running ones (a paused job runs); neither means both |
 | `--all` | every job: it lists them and asks `y/N` on a terminal; without a terminal it is refused (exit 2) unless `--yes` is given |
-| `--include-landing` | also the landing jobs, which are skipped otherwise (the count skipped is printed) |
+| `--include-critical` | also the critical jobs, which are skipped otherwise (the count skipped is printed) |
 
 `--owner` and `--label` together select the jobs that match both. `--all` takes neither, and a bare
 `--queued` selects nothing, so a selector is `--owner`, `--label` or `--all`. An id beside a selector
@@ -644,12 +647,12 @@ marshal: released 7753,7760
 
 | Option | Selects |
 | --- | --- |
-| `--exclusive` | exclusive jobs (benchmarks); never a landing job |
+| `--exclusive` | exclusive jobs (benchmarks); never a critical job |
 | `--draining` | what the queue drains for now: the job a drain is for (`queued (draining…)`), and an exclusive job, or one that runs alone, that the queue waits behind (`emptying`, `settling`, `polite: runs alone`) |
 | `--kind <k>` | jobs of kind `k`, exactly |
 | `--label <glob>` | jobs whose given label matches the glob as a whole, upper and lower case alike: `*` any run of characters, `?` one (quote it for the shell) |
 | `--group <name>` | on `hold`, the group's name (one word, at most 80 characters; by default the filters and a number, such as `exclusive-1` or `kind=bench+label=nbody*-2`); on `release`, the group to let go |
-| `--include-landing` | also landing jobs, which are skipped otherwise (the count skipped is printed) |
+| `--include-critical` | also critical jobs, which are skipped otherwise (the count skipped is printed) |
 
 A running job is never held. A job already held is left as it was, in its group. A filter that
 matches nothing says so and exits 0; `--draining` with no drain says `the queue drains for no job
@@ -686,7 +689,7 @@ $ marshal events --follow failed
 | `job=<id>[,<id>...]` | every one of those jobs has ended, its last attempt included; at once if all have (`wait` only) |
 | `ended` | a job ended, however (an attempt that is retried too) |
 | `failed` | a job ended any way but `ok` |
-| `landing-done` | a landing-lane job ended |
+| `critical-done` | a critical job ended |
 | `started`, `submitted` | a job started, or was submitted |
 | `ready` | a job that waited for others (`--after`) joined the queue |
 | `retry` | a job that failed is to run again (`--retries`) |
@@ -697,7 +700,7 @@ $ marshal events --follow failed
 | `any` | any event (`events` only) |
 
 Every condition but `idle` and `job=` takes filters after a colon, joined by commas: `kind=<k>`, and
-for `ended`, `failed`, `landing-done` and `any` `outcome=<ok|failed|timeout|quiet|killed|cancelled|lost>`, as in
+for `ended`, `failed`, `critical-done` and `any` `outcome=<ok|failed|timeout|quiet|killed|cancelled|lost>`, as in
 `ended:kind=avin-gate,outcome=failed`. `label=<text>` keeps the jobs whose label contains `text`; it is
 written last and takes the rest of the filter, commas included (`ended:kind=test,label=train 209`).
 The outcome of a job that exited 0 is `ok`; of one that exited
@@ -734,11 +737,23 @@ ends: nothing polls.
   its units and memory fit beside what runs. The queue is first come, first served; a later job
   may start ahead of a head that does not fit only when it fits now and is expected to end before
   the head could start, so it never delays the head.
-- **Lanes.** Each lane has its own queue. The **landing** lane always goes first, whatever units
-  the others hold, one job at a time, and while its job runs that job's units count against the
-  budget as any running job's do; the **quick** lane runs up to 2 short jobs outside the unit budget; the
-  **development** lane is everything else. An **exclusive** job stands apart from all three and owns
-  the machine while it runs.
+- **Lanes.** A lane says *how* a job runs, and each has its own queue: the **quick** lane runs up
+  to 2 short jobs outside the unit budget; the **development** lane is everything else. An
+  **exclusive** job stands apart from both and owns the machine while it runs.
+- **One priority scale.** A priority says *when* a job starts, and a job has one of four:
+
+  | priority | option | what it means |
+  |---|---|---|
+  | low | `--low` | only in spare room, behind everything |
+  | normal | (none) | queue order |
+  | urgent | `--urgent` | ahead of every normal job |
+  | critical | `--critical` | ahead of everything, and the machine drains for it |
+
+  A **critical** job is a development job that always goes first, whatever units the others hold,
+  one at a time, and while it runs its units count against the budget as any running job's do. It
+  is what marshal 0.4 called the landing lane: `--landing` and its other spellings are refused with
+  a line naming `--critical`. `marshal priority <id> --critical | --urgent | --low | <n>` moves a
+  queued job along the scale.
 - **Bounded waiting.** Priorities let later jobs start ahead of earlier ones, so a big job could
   wait for ever while small ones keep taking the units as they free. Once a development job has
   waited `drain_after` (10 minutes by default; `config.json`) since it queued, it goes ahead of
@@ -747,7 +762,7 @@ ends: nothing polls.
   first urgent job that does not takes the drain over (`queued (draining)`), the job past the bound
   waiting `queued (draining for <urgent id>)` among the jobs not urgent; two urgent jobs drain in
   the band's order. Once no urgent job waits, the drain is the job past the bound's again, in the
-  same look. A landing job keeps its lane, and its own drain, ahead of the urgent band; a running
+  same look. A critical job keeps its place, and its own drain, ahead of the urgent band; a running
   exclusive job holds an urgent one as it holds every job, and an urgent job queues ahead of an
   exclusive one that waits for the machine to empty.
   The drained job is expected to start once enough running jobs have ended, each counted by the
@@ -765,18 +780,18 @@ ends: nothing polls.
   they said. The room a job took as spare stays taken until that job has really ended, however far
   past its estimate it is: it is never given to a second job while the first still runs. Should the
   drained job come to wait for a job in spare room after all (it uses more than it weighs, or a
-  landing job took the room), that job's end, which may be its whole deadline away, gives nobody
+  critical job took the room), that job's end, which may be its whole deadline away, gives nobody
   time to backfill in. And once a drain has gone on longer than `drain_after` again (the job has
   waited more than twice the bound), nothing backfills at all: the drained job waits only for the jobs
   running by then, and the units they free stay free for it. A
   job overtaking a blocked head before any drain is counted the same way: a guessed short job does
   not overtake. `status --json` gives every job's `expected_ms` and `duration_learned`, and the drained
   job's `expected_start_at`. `ls` shows the drained job
-  `queued (draining)` and the jobs it holds back `queued (draining for <id>)`. Landing and quick
+  `queued (draining)` and the jobs it holds back `queued (draining for <id>)`. Critical and quick
   jobs go on beside it. Time queued never counts against a job's deadline, which runs from its
   start.
 - **Holding and ordering the queue.** `marshal pause` holds the whole queue: running jobs go on,
-  and nothing new starts in any lane, landing jobs included, until `marshal resume`. `marshal
+  and nothing new starts in any lane, critical jobs included, until `marshal resume`. `marshal
   hold <id>` keeps one queued job from starting; it keeps its place and the jobs behind it start as
   if it were not there, until `marshal release <id>`. `marshal priority <id> <n>` places a queued
   job in its lane's queue: higher priorities first, every job starting at 0, equal ones by arrival.
@@ -784,8 +799,8 @@ ends: nothing polls.
   job there, and `priority <id> --urgent` moves a queued one there. The band goes ahead of every job
   not urgent, whatever its priority, and is first come, first served: a job joins it at the back,
   behind every urgent job already queued, held ones included. A number given to an urgent job takes
-  it out of the band. A development job never passes the landing lane this way: landing jobs have a
-  queue of their own, which always goes first, with its own urgent band. Priority orders marshal's
+  it out of the band. An urgent job never passes a critical one this way: critical jobs have a
+  queue of their own, which always goes first. Priority orders marshal's
   own jobs; take-slot's waiters keep their places by arrival. `ls` shows a held job as `held`, and
   `status` and `top` say when the queue is held. A held queue, held jobs, priorities and the urgent
   band survive `marshal restart`. `kill` cancels a held job like any queued one.
@@ -799,7 +814,7 @@ ends: nothing polls.
 - **Disk guard.** Every 3 seconds the daemon measures the free space (`df`) of each volume holding
   marshal's home or the directory of a job that runs or waits, and keeps the least. While that is
   under `disk_min` (`config.json`, `"20G"` by default; `"0"` turns the guard off) no new job starts
-  in any lane, the landing lane included: the queued ones wait `queued (disk low: 14G free)` (`top`:
+  in any lane, critical jobs included: the queued ones wait `queued (disk low: 14G free)` (`top`:
   `disk low`), and the running ones go on, since stopping a build halfway frees nothing it has
   written. Nothing is ever killed. Once the space is back the queue moves again by itself. The
   daemon's log says when the guard holds the queue and when it lets go. A measurement that cannot
@@ -840,7 +855,7 @@ ends: nothing polls.
   `marshal polite off` gives the whole budget back at once. Each prints the state it leaves, such as
   `polite ¾: 9 of 12 units, 42G of 56G memory`. The units are rounded down to a quarter and the
   memory to a mebibyte. Every lane counts against the polite budget: a quick job's units are counted
-  beside the development and landing jobs' while it runs, and a landing job waits for
+  beside the development and critical jobs' while it runs, and a critical job waits for
   its units to fit as it waits for its memory, draining the machine meanwhile. **A job bigger than
   the polite budget runs alone**, single file: it is neither refused nor starved; it waits until
   nothing else of marshal's runs (`ls`: `queued (polite: runs alone)`), holds back the jobs queued
@@ -891,8 +906,8 @@ ends: nothing polls.
   `restart` prints the version before and after; `version` prints this marshal's and the
   daemon's, and neither starts a daemon.
 
-  **`restart` is refused while a landing or an exclusive job runs**, so nobody has to look at
-  `marshal ls` first: it exits 2 and says `job 41 (landing) is running, and a restart can lose a
+  **`restart` is refused while a critical or an exclusive job runs**, so nobody has to look at
+  `marshal ls` first: it exits 2 and says `job 41 (critical) is running, and a restart can lose a
   running job: …`, naming each such job, and the daemon goes on untouched. What a restart can do to
   a running job is small but real. A job that ends in the instant between the daemon's last look
   and its new program is recorded `lost` (exit 125) although it ran to its end; and a new program
@@ -900,18 +915,18 @@ ends: nothing polls.
   then `lost`. Nothing else about a running job changes: its processes, its deadline, what it has
   used and what it holds are as the paragraph above says, a job that runs steps (`run-type`,
   `train`) goes on to its next step, and nothing starts during the handover, so no job starts
-  beside a landing or exclusive one. Development and quick jobs take that small risk, and a
-  restart goes ahead while only they run; a landing job (a merge's gate) and an exclusive one (the
+  beside a critical or exclusive one. Development and quick jobs take that small risk, and a
+  restart goes ahead while only they run; a critical job (a merge's gate) and an exclusive one (the
   machine was emptied for it) are the costly ones to run again, so those are protected. Jobs still
   queued, held, waiting or settling never refuse a restart.
 
-  `marshal restart --wait` restarts as soon as no landing or exclusive job runs, at once when none
-  does. It prints `waiting for job 41 (landing) to end; …` and stays until the daemon has
-  restarted. Meanwhile no other landing or exclusive job starts, so the wait is no longer than the
+  `marshal restart --wait` restarts as soon as no critical or exclusive job runs, at once when none
+  does. It prints `waiting for job 41 (critical) to end; …` and stays until the daemon has
+  restarted. Meanwhile no other critical or exclusive job starts, so the wait is no longer than the
   ones running now: a queued one shows `queued (restart waiting)` and starts right after the
   restart, and every other job starts as usual. The request stands once made, as `stop --wait`
   does, also when the command is interrupted; it ends when the daemon restarts or stops (the
-  command is then told `the daemon is stopping`, exit 2). A paused landing job counts as running.
+  command is then told `the daemon is stopping`, exit 2). A paused critical job counts as running.
   `marshal restart --force` restarts now, whatever runs, and carries out any restart that waits.
 
 ### Work outside the job's processes
@@ -957,7 +972,7 @@ A job's **project** is the repository its `--dir` is in, a git worktree counting
 repository (through its git directory's `commondir`), so `~/dev/avin-lang/avin-train-al` is in
 `~/dev/avin-lang/avin`; a directory outside git is a project of its own, and a worktree torn down
 since its job ran is the repository beside it whose name its own begins with (`sysl-rel-0115` beside
-`sysl`). Callers pass nothing new. Every key holds the kind, and a landing job learns apart from
+`sysl`). Callers pass nothing new. Every key holds the kind, and a critical job learns apart from
 development ones. A kind alone is never a key (`build` covers a one-file build and a release gate),
 and neither is a label or an owner.
 
@@ -981,7 +996,7 @@ clean runs of the first trusted key held, rounded up to a mebibyte. Work no key 
 never reserves 0: it reserves the most any of its keys holds among their last 10 runs, trusted or
 not (`max` in FROM: a fresh script of a repository whose tests have reached 22G reserves 22G), and
 work nothing has been seen of reserves its class's share of the memory budget, as its units do: a
-quarter for a gate, train, release or landing job, a sixth for a test, a ninth for a build, 1G
+quarter for a gate, train, release or critical job, a sixth for a test, a ninth for a build, 1G
 otherwise (`def`). Because only the last 3 runs count, a reservation follows the work: a
 run that peaks higher raises the next reservation at once (and the reservations of jobs still
 queued), and once a command needs less, its reservation comes down within 3 runs. `status --json`
@@ -1039,9 +1054,9 @@ A job that gives no `--units` weighs what the first trusted key's runs teach: th
 percentile** of what the **last 10** clean runs held, rounded up to a quarter, at least 0.25 and at
 most the budget (a run recorded before `held_cores` was teaches its peak), so one run busier than the
 rest no longer sets the units of every run after it. Work no key is trusted for weighs a cautious
-**default by class**: a quarter of the budget for a gate, a train, a release or a landing job (its
-kind, or a dash- or underscore-separated word of it, is `gate`, `train`, `release` or `landing`, or
-it runs in the landing lane), a sixth for a test, a ninth for a build, and 1 unit for anything else,
+**default by class**: a quarter of the budget for a gate, a train or a release (its
+kind, or a dash- or underscore-separated word of it, is `gate`, `train` or `release`) and for a
+critical job, a sixth for a test, a ninth for a build, and 1 unit for anything else,
 never under 1 unit. Memory is still learned from peaks: a job over its share of processors only
 slows the niced jobs beside it, while one over its memory can take the machine into swap. A given
 `--units` is a **ceiling**, and a job type's `units` counts as given: once the command itself (in its
@@ -1115,7 +1130,7 @@ A job's deadline is learned from the last 20 successful runs of the first key of
 least 3 of them (its command in its directory, its command anywhere, its command made alike in its
 project, its kind in its project): twice their median or 1.5 times the longest of them, whichever
 is later, and a tenth more (rounded up to the millisecond), never under 5 minutes (the floor gets no tenth). A kind alone is never learned from. Until a key has 3 runs it is 20
-minutes for a build, 45 for a test, 30 for anything else and 120 for a landing job. Its kind in its
+minutes for a build, 45 for a test, 30 for anything else and 120 for a critical job. Its kind in its
 project is the runs of other commands, work of another size, so that key never stops a job sooner
 than its kind's default would: where the deadline it teaches, as enforced (below), is under the
 default, the job has the default (`deadline_from` `none`), and where it is later the job has that.
@@ -1136,8 +1151,8 @@ that long; the daemon looks at the log once a second, so the stop comes up to a 
 ### memory.json
 
 After every job that ends, the daemon writes what it has learned to `memory.json` in marshal's home:
-`{"version": 6, "peaks": {...}, "cores": {...}, "durations": {...}}`, each key a kind (`+landing`
-for the landing lane), a line feed and a command's signature, with a line feed and a directory
+`{"version": 6, "peaks": {...}, "cores": {...}, "durations": {...}}`, each key a kind (`+critical`
+for a critical job), a line feed and a command's signature, with a line feed and a directory
 after it for runs in that directory; or a kind, a line feed, `~` and a command made alike, a line
 feed and a project; or a kind, a line feed, `@`, a line feed and a project. Each holds that key's
 last 20 memory peaks in bytes (`peaks`),
@@ -1196,7 +1211,7 @@ starting, saying which. A change takes effect when the daemon next starts (`mars
 | `projects` | `~/dev` | the absolute directory projects live in, whose first level names a job's owner |
 | `nofile` | the hard limit, or `kern.maxfilesperproc` | the soft limit on open files every job inherits, held to the hard limit |
 | `polite_schedule` | none | the windows of the week marshal is polite in (see Polite mode) |
-| `take_slot` | none | take-slot.zsh's lock directory, whose budget and landing lane marshal shares; `$MARSHAL_TAKE_SLOT_DIR` overrides it (empty for none) |
+| `take_slot` | none | take-slot.zsh's lock directory, whose budget and land lock marshal shares; `$MARSHAL_TAKE_SLOT_DIR` overrides it (empty for none) |
 | `keep_logs` | `"30d"` | how long an ended job's log and run directory are kept; `"never"` keeps them for ever |
 | `keep_jobs` | `1000` | at most this many ended jobs keep their files, the newest; `"never"` for no limit |
 | `keep_events` | `"365d"` | how long an ended job's events stay in `events.jsonl` |
@@ -1258,7 +1273,7 @@ been seen.
 | `/v1/jobs/<id>` | one `Job`, or `404 {"error":"no such job"}` |
 | `/v1/jobs/<id>/log?from=<offset>&max=<bytes>` | `{"from", "next", "done", "text"}`: the log's bytes from `from` (`max` 65536 unless given, at most 1 MiB); poll again with `from=next`; `done` is true once the job has ended and `next` is the log's end; `404 {"error":"log removed"}` for a job that started whose log file has been deleted (a job not started yet answers 200 with empty text), `404 {"error":"no such job"}` for an unknown id |
 
-A `Job` is `{"id", "label", "kind", "dir", "state", "detail", "landing", "units", "mem_bytes",
+A `Job` is `{"id", "label", "kind", "dir", "state", "detail", "critical", "units", "mem_bytes",
 "submitted", "started", "ended", "elapsed_s", "deadline_s", "exit"}`, every field present, `null`
 where marshal does not know it. `state` is `queued`, `running`, `exited`, `killed` or `timeout`;
 `detail` is marshal's own word where the state does not say it all (`held`, `waiting`, `retrying`,
@@ -1273,16 +1288,16 @@ arrive within 5 seconds.
 ## status --json
 
 `marshal status` prints one line: `units 0/12, memory 0/56G, 0 running, 2 queued, 1 settling,
-landing lane free; take-slot holds 0 units, 0 waiting; cpu 1 (jobs 0), disk 156G free, open files
+no critical job; take-slot holds 0 units, 0 waiting; cpu 1 (jobs 0), disk 156G free, open files
 245760`. `marshal status --json` prints one JSON object, for scripts:
 
 - the budget: `units`, `unit_budget` (numbers of units, `1.25` among them), `mem` (what the running
   jobs reserve, declared or learned), `mem_budget`, `rss` (the physical footprint of what the running
   jobs hold, in bytes), `mem_held` (what admission counts them holding: each job's reservation or its
   `peak_rss` in this run, whichever is more), `machine_mem` (the machine's memory, 0 if unknown);
-- the lanes: `landing` (the landing job's id or null), `quick` (quick jobs running) and
+- the lanes and the critical job: `critical` (the running critical job's id or null), `quick` (quick jobs running) and
   `quick_slots`, `exclusive` (the running exclusive job's id or null), `take_slot` (`dir`, `units`,
-  `waiting`, `landing`, or null when none is shared), `queue_held`, `polite` (`fraction`, `units`,
+  `waiting`, `land`, or null when none is shared), `queue_held`, `polite` (`fraction`, `units`,
   `memory`, or null), `reserve` (`owner`, `until` in milliseconds since 1970, `left_ms`, or null
   while marshal is not reserved);
 - the machine: `cpu` and `job_cpu` (cores, once measured), `disk_free` (bytes, once measured),
@@ -1307,7 +1322,7 @@ same reason follows `queued` in the words of [Reading the queue](#reading-the-qu
 
 The train merges branches onto a target branch, as the remote has them, in a worktree of its own;
 runs a build command and a test command there; and, when both pass, pushes the merged commit to the
-target and tears each branch down. It runs as one job of kind `train` in the landing lane. A
+target and tears each branch down. It runs as one critical job of kind `train`. A
 throwaway repository shows the whole of it:
 
 ```
@@ -1399,7 +1414,7 @@ once and cached). It gets its parameters as arguments (`${name}`) and as variabl
 
 ## Sharing the machine with take-slot.zsh
 
-marshal can share one unit budget and one landing lane with `take-slot.zsh`, a lock-directory script
+marshal can share one unit budget and one critical job at a time with `take-slot.zsh`, a lock-directory script
 some projects use for the same purpose, through take-slot's own lock directory and with no change to
 take-slot. It is off unless configured: `take_slot` in `config.json` names the directory, and
 `$MARSHAL_TAKE_SLOT_DIR` overrides it (empty for none).
@@ -1412,16 +1427,16 @@ take-slot. It is off unless configured: `take_slot` in `config.json` names the d
 - **take-slot counts marshal's jobs.** A development job is written as `slot-units/<its pid>`
   holding its units, under take-slot's `slot-units.mutex`, and removed when it ends. While a job
   waits, the daemon keeps a ticket of the first waiting job's arrival in `slot-waiting`, so
-  take-slot's later runs wait behind it as they wait behind each other. While a landing job waits
-  for memory, the ticket is the landing job's, ahead of every take-slot waiter, so take-slot admits
+  take-slot's later runs wait behind it as they wait behind each other. While a critical job waits
+  for memory, the ticket is the critical job's, ahead of every take-slot waiter, so take-slot admits
   none of them until it has started.
-- **One landing lane.** A `--landing` job takes `land.lock` as take-slot does and holds it until it
-  ends; while a take-slot landing holds it, marshal's landing job waits.
+- **One critical job.** A `--critical` job takes `land.lock` as a run of take-slot that lands does,
+  and holds it until it ends; while a take-slot run holds it, marshal's critical job waits.
 - Files whose process has died are removed by whichever side meets them; a daemon that starts after
   one died removes what that one left (its ticket, and its lost jobs' files).
 
 take-slot does not tell marshal when its runs end, so while jobs wait the daemon reads the
-directory every 3 seconds; take-slot itself looks every 10 (20 for a landing). Keep take-slot's
+directory every 3 seconds; take-slot itself looks every 10 (20 for a run that lands). Keep take-slot's
 `SLOT_BUDGET` and marshal's `units` equal (12 both by default): each side measures the other's use
 against its own budget. `marshal status` shows what take-slot holds.
 
@@ -1431,8 +1446,8 @@ against its own budget. `marshal status` shows what take-slot holds.
 [tui](https://github.com/avin-lang/tui) and asked of the daemon once a second over its socket (the
 `snapshot` request). It takes no arguments.
 
-- **Header**: the daemon's uptime, how many jobs run and wait, who holds the landing lane (a job,
-  take-slot, or free), `(held)` in red beside the queued count while the queue is held, and the
+- **Header**: the daemon's uptime, how many jobs run and wait, the critical job that runs (a job,
+  `take-slot` while a take-slot run holds `land.lock`, or `none`), `(held)` in red beside the queued count while the queue is held, and the
   filter; then three meters drawn as htop draws its own, `units[||||||      5+4/12]`: a `|` in
   each part's colour for every cell it fills, and the numbers inside the brackets, against `]`.
   The unit meter has marshal's development units in green and take-slot's share after them in
@@ -1511,7 +1526,7 @@ against its own budget. `marshal status` shows what take-slot holds.
   count while earlier jobs may be there that are not loaded yet.
 - **Log pane header**: the pane opens with the job's `kind` with its marks (`test!`, `probe~`), its
   whole `state` — the reason a queued job waits in full (`queued (draining: needs 30G, 24G free;
-  waits for 7263, ~16:30)`), then its band and lane (`; urgent`, `; low`, `; landing`), which the
+  waits for 7263, ~16:30)`), then its lane and priority (`; quick`, `; urgent`, `; low`, `; critical`), which the
   table's STATE column shortens — and its whole `command` (wrapped to the pane, never cut off, which
   the table has to do), bold labels and values in the terminal's own foreground, ruled off from the
   log. The state follows the job live with every snapshot. The header stays put while the log
@@ -1556,7 +1571,7 @@ against its own budget. `marshal status` shows what take-slot holds.
   a session of its own, `setsid`, and lost its parent within the same second) is outside it: check
   with `ps -o pid,ppid,pgid,etime,command` and stop only what is provably yours.
 - **The daemon was restarted or upgraded.** `marshal restart` keeps every job running, queued, held,
-  paused and settling, and `wait`s reconnect by themselves. It refuses while a landing or exclusive
+  paused and settling, and `wait`s reconnect by themselves. It refuses while a critical or exclusive
   job runs: `marshal restart --wait` after an upgrade restarts when that job has ended. A daemon that died records the jobs it
   left as `lost` (exit 125); resubmit them with `marshal rerun <id>`.
 - **"Too many open files" in a job.** A job's `ulimit -n` is the daemon's soft limit, raised at start

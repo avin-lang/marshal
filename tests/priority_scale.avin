@@ -1,0 +1,367 @@
+module tests
+
+// The one priority scale: low, normal, urgent, critical. What marshal 0.4 called the landing lane is
+// its top level: a critical job is a development job that goes ahead of every other and that the
+// machine drains for. Pinned here: the order the scale gives the queue and the drain for a critical
+// job; a job having one priority; how a listing marks it; `priority --critical` on the command line
+// and on the wire; and what marshal 0.4 wrote (its saved state, its event log, its memory.json, its
+// replies) read as critical jobs of the development lane, while nothing writes the old form. The
+// helpers are sched.avin's, state.avin's, history.avin's and events.avin's.
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.cli
+import dev.avinlang.marshal.{JobSpec, Place, Waiting, Why}
+
+// A job as marshal 0.4 wrote it: `text`, which this version wrote, with each `critical` member
+// named `landing` as that version named it.
+asWritten04(text: string) -> string =
+  text.replace("\"critical\":true", "\"landing\":true").replace("\"critical\":false", "\"landing\":false")
+
+// A development job waiting with a priority: in the urgent band, in the low band, or neither.
+scaleJob(id: long, urgent: bool = false, low: bool = false, memory: long = 0) -> Waiting =
+  Waiting(id, 4, memory, false, hour, id * 10, urgent = urgent, low = low)
+
+@test(
+  "the scale orders the queue: the urgent band, then normal jobs, then the low band; a critical job starts ahead of them all"
+)
+scaleOrder()
+  val urgent = Place(5, 0, 400)
+  val normal = Place(0, 0, 200)
+  val low = Place(0, 0, 100, true)
+  // later arrivals of a higher level still go first
+  assert(marshal.placeOrder(urgent, normal) < 0)
+  assert(marshal.placeOrder(normal, low) < 0)
+  assert(marshal.placeOrder(urgent, low) < 0)
+  // the queue as the daemon orders it, and a critical job that arrived last
+  val queue = [scaleJob(1, urgent = true), scaleJob(2), scaleJob(3, low = true), land(4)]
+  // with room for one job more, it is the critical one
+  assertEq(marshal.schedule(budget, [running(9, 8)], queue, 0), ids(4))
+  // with every unit taken, the critical job alone starts
+  assertEq(marshal.schedule(budget, [running(9, 12)], queue, 0), ids(4))
+  // with room for all, the critical job is started first, then the queue in its order
+  assertEq(marshal.schedule(marshal.Budget(64, 64 * 1024), [], queue, 0), ids(4, 1, 2, 3))
+
+@test("the machine drains for a critical job short of memory: urgent, normal and low jobs all wait behind it")
+scaleCriticalDrains()
+  val b = marshal.Budget(12, 100)
+  val queue = [
+    scaleJob(1, urgent = true, memory = 5),
+    scaleJob(2, memory = 5),
+    scaleJob(3, low = true),
+    land(4, memory = 50)
+  ]
+  assertEq(marshal.schedule(b, [running(9, 1, memory = 90)], queue, 0), [])
+  val whys = why([running(9, 1, memory = 90)], queue, b = b)
+  assertEq(whys.find(w -> w.0 == 4).map(w -> w.2), Some(Why.Draining))
+  assertEq(whys.find(w -> w.0 == 1).map(w -> w.2), Some(Why.Behind(4)))
+  assertEq(whys.find(w -> w.0 == 2).map(w -> w.2), Some(Why.Behind(4)))
+  assert(!whys.exists(w -> w.2 == Why.Starting), whys.toString())
+  // once the memory is free it starts, and the others after it
+  assertEq(marshal.schedule(b, [], queue, 0).take(1), ids(4))
+  // an urgent job short of memory holds no critical job back
+  val tight = [scaleJob(1, urgent = true, memory = 50), land(4, memory = 5)]
+  assertEq(marshal.schedule(b, [running(9, 1, memory = 90)], tight, 0), ids(4))
+
+@test("a job has one priority: critical with urgent, low, quick or exclusive is refused, each by a line naming both")
+scaleOnePriority()
+  val base = JobSpec("train", 4, 0, true, "/w", None, ["t"], [])
+  assertEq(marshal.priorityRefusal(base), None)
+  assertEq(marshal.lowRefusal(base), None)
+  assertEq(marshal.quickRefusal(base), None)
+  assertEq(marshal.exclusiveRefusal(base), None)
+  val urgent = JobSpec("train", 4, 0, true, "/w", None, ["t"], [], true)
+  assertEq(marshal.priorityRefusal(urgent), Some("a job is critical or urgent, not both"))
+  val low = JobSpec("train", 4, 0, true, "/w", None, ["t"], [], low = true)
+  assertEq(marshal.lowRefusal(low), Some("a job is low or critical, not both"))
+  val quick = JobSpec("train", 4, 0, true, "/w", None, ["t"], [], quick = true)
+  assertEq(marshal.quickRefusal(quick), Some("a job is quick or critical, not both"))
+  val exclusive = JobSpec("train", 4, 0, true, "/w", None, ["t"], [], exclusive = true)
+  assertEq(marshal.exclusiveRefusal(exclusive), Some("a job is exclusive or critical, not both"))
+  // urgent alone, and low alone, are priorities a job may have
+  val plain = JobSpec("test", 4, 0, false, "/w", None, ["t"], [], true)
+  assertEq(marshal.priorityRefusal(plain), None)
+  // the command line says the same before the daemon is asked
+  val env = [("A", "b")]
+  assertEq(
+    cli.parseSubmission(["--critical", "--urgent", "make"], "/w", env).map(s -> s.kind),
+    Err("a job is critical or urgent, not both")
+  )
+  assertEq(
+    cli.parseSubmission(["--critical", "--low", "make"], "/w", env).map(s -> s.kind),
+    Err("a job is low or critical, not both")
+  )
+  assertEq(
+    cli.parseSubmission(["--critical", "--exclusive", "make"], "/w", env).map(s -> s.kind),
+    Err("a job is exclusive or critical, not both")
+  )
+  assertEq(cli.parseSubmission(["--critical", "make"], "/w", env).map(s -> (s.critical, s.urgent)), Ok((true, false)))
+
+@test("submit, run-type, ls, wait and events refuse the spellings of marshal 0.4 with one line naming the replacement")
+scaleOldSpellings()
+  val env = [("A", "b")]
+  assertEq(
+    cli.parseSubmission(["--landing", "--", "make"], "/w", env).map(s -> s.kind),
+    Err("--landing is gone: use --critical")
+  )
+  assertEq(
+    cli.parseSubmission(["--kind", "train", "--landing", "make"], "/w", env).map(s -> s.kind),
+    Err("--landing is gone: use --critical")
+  )
+  // after `--` it is the command's own word
+  assertEq(cli.parseSubmission(["--", "make", "--landing"], "/w", env).map(s -> s.cmd), Ok(["make", "--landing"]))
+  assertEq(
+    cli.listOptions(["--lane", "landing"]).map(o -> o.0),
+    Err("marshal: ls: the landing lane is gone: use `marshal ls --critical`")
+  )
+  assertEq(marshal.parseCondition("landing-done").map(_ -> 0), Err("landing-done is gone: use critical-done"))
+  assertEq(
+    marshal.parseCondition("landing-done:kind=train").map(_ -> 0),
+    Err("landing-done is gone: use critical-done")
+  )
+  assertEq(marshal.parseFilter("landing-done").map(_ -> 0), Err("landing-done is gone: use critical-done"))
+  assert(marshal.parseCondition("critical-done").isOk)
+  assert(marshal.parseCondition("critical-done:kind=train,outcome=ok").isOk)
+  // the command line says that refusal in one line, and any other bad condition with the grammar
+  assertEq(
+    cli.conditionRefused("bad condition", "landing-done is gone: use critical-done"),
+    "marshal: bad condition: landing-done is gone: use critical-done"
+  )
+  assertEq(
+    cli.conditionRefused("bad filter", "landing-done is gone: use critical-done"),
+    "marshal: bad filter: landing-done is gone: use critical-done"
+  )
+  assertEq(
+    cli.conditionRefused("bad condition", "unknown event `x`"),
+    "marshal: bad condition: unknown event `x`\n" + marshal.Grammar
+  )
+
+@test("ls --critical lists the critical jobs, beside the other filters; a critical job's lane is dev")
+scaleListFilter()
+  assertEq(cli.listOptions(["--critical"]), Ok((false, marshal.ListFilter(critical = true))))
+  assertEq(
+    cli.listOptions(["--running", "--critical", "--lane", "dev"]),
+    Ok((false, marshal.ListFilter(running = true, lane = Some("dev"), critical = true)))
+  )
+  val critical = info(4, "train", true, "running")
+  val plain = info(5, "test", false, "running")
+  assertEq(marshal.laneOfJob(critical), "dev")
+  assertEq(marshal.listed(marshal.ListFilter(critical = true), critical), true)
+  assertEq(marshal.listed(marshal.ListFilter(critical = true), plain), false)
+  assertEq(marshal.listed(marshal.ListFilter(lane = Some("dev")), critical), true)
+  assertEq(
+    marshal.listed(marshal.ListFilter(lane = Some("dev"), critical = true, kind = Some("test")), critical),
+    false
+  )
+  assertEq(marshal.listed(marshal.ListFilter(), critical), true)
+
+@test("a listing marks the lane, then the priority: * critical, ! urgent, ~ low, and a critical job says that alone")
+scaleMarks()
+  assertEq(marshal.kindMarked("train", true, false, false), "train*")
+  assertEq(marshal.kindMarked("test", false, false, true), "test!")
+  assertEq(marshal.kindMarked("probe", false, false, false, false, true), "probe~")
+  assertEq(marshal.kindMarked("test", false, true, true), "test^!")
+  assertEq(marshal.kindMarked("bench", false, false, true, true), "bench#!")
+  assertEq(marshal.kindMarked("test", false, false, false), "test")
+  // a job marshal 0.4 left critical and in the urgent band is critical
+  assertEq(marshal.kindMarked("train", true, false, true), "train*")
+  assertEq(marshal.fittedMarked("train-all", true, false, false, 6), "trai…*")
+
+@test("priority takes --critical on the command line and critical on the wire, and reads back as itself")
+scalePriorityWord()
+  assertEq(cli.parsePriority("--critical"), Some(marshal.Critical))
+  assertEq(cli.parsePriority("critical"), None)
+  assertEq(cli.parsePriority("--landing"), None)
+  val text = marshal.encodeRequest(marshal.Prioritize(7, marshal.Critical)).render
+  assertEq(text, "{\"op\":\"priority\",\"id\":7,\"priority\":\"critical\"}")
+  assertEq(marshal.decodeRequest(text), Ok(marshal.Prioritize(7, marshal.Critical)))
+  assert(cli.PriorityWords.contains("--critical"), cli.PriorityWords)
+  assert(cli.usage.contains("priority <id> <n> | --critical | --urgent | --low | --up | --down"), cli.usage)
+
+@test(
+  "a spec is written with critical and never with landing; one marshal 0.4 wrote with landing reads as a critical job of the dev lane"
+)
+scaleSpecOldForm()
+  val critical = JobSpec("train", 16, 0, true, "/w", None, ["marshal", "run-steps"], [("A", "b")])
+  val written = marshal.encodeSpec(critical).render
+  assert(written.contains("\"critical\":true") && !written.contains("landing"), written)
+  assertEq(marshal.decodeSpec(json.parse(written).ok.get), Ok(critical))
+  // the same job as 0.4 wrote it
+  val old = asWritten04(written)
+  assert(old.contains("\"landing\":true") && !old.contains("critical"), old)
+  val read = marshal.decodeSpec(json.parse(old).ok.get)
+  assertEq(read, Ok(critical))
+  assertEq(read.map(s -> marshal.laneOf(s)), Ok("dev"))
+  // a spec written by hand as 0.4 wrote one, with only what a spec must have
+  val byHand = "{\"kind\":\"train\",\"units\":4,\"mem\":0,\"landing\":true,\"dir\":\"/w\",\"cmd\":[\"make\"]}"
+  assertEq(
+    marshal.decodeSpec(json.parse(byHand).ok.get).map(s -> (s.critical, s.kind, marshal.laneOf(s))),
+    Ok((true, "train", "dev"))
+  )
+  // a development job of 0.4 is one still, and a spec that says neither is not critical
+  val plain = asWritten04(marshal.encodeSpec(JobSpec("test", 16, 0, false, "/w", None, ["make"], [])).render)
+  assertEq(marshal.decodeSpec(json.parse(plain).ok.get).map(s -> s.critical), Ok(false))
+  val neither = "{\"kind\":\"test\",\"units\":4,\"mem\":0,\"dir\":\"/w\",\"cmd\":[\"make\"]}"
+  assertEq(marshal.decodeSpec(json.parse(neither).ok.get).map(s -> s.critical), Ok(false))
+  // a member of the wrong type is refused, by either name
+  val bad = "{\"kind\":\"test\",\"units\":4,\"mem\":0,\"landing\":\"yes\",\"dir\":\"/w\",\"cmd\":[\"make\"]}"
+  assertEq(marshal.decodeSpec(json.parse(bad).ok.get).map(s -> s.critical), Err("`landing` is not a bool"))
+  // a submit from a client of 0.4 is a critical job to this daemon
+  val submit = "{\"op\":\"submit\",\"kind\":\"train\",\"units\":4,\"mem\":0,\"landing\":true,\"dir\":\"/w\",\"cmd\":[\"make\"]}"
+  val sent = marshal.decodeRequest(submit) match
+    Ok(marshal.Submit(spec)) -> spec.critical
+    _ -> false
+  assertEq(sent, true)
+
+@test(
+  "a state marshal 0.4 saved, with a landing job queued, one running and one ended, reads as critical jobs of the dev lane"
+)
+scaleStateOldForm()
+  val critical = JobSpec("train", 16, 0, true, "/w", None, ["marshal", "run-steps", "train.job"], [("A", "b")])
+  val queued = savedJob(11, critical)
+  val runs = savedJob(12, critical, "running", startedAt = 1_762_000_001_000, pid = 70, pgid = 70)
+  val plain = savedJob(13)
+  val state = stateOf([queued, plain], [runs], [savedEndedJob()])
+  val written = marshal.encodeState(state).render
+  assert(!written.contains("landing"), written)
+  val old = asWritten04(written)
+  assert(old.contains("\"landing\":true") && old.contains("\"landing\":false") && !old.contains("critical"), old)
+  val read = marshal.decodeState(old)
+  assertEq(read, Ok(state))
+  val jobs = read.ok.get
+  assertEq(
+    jobs.queue.map(j -> (j.id, j.spec.critical, marshal.laneOf(j.spec))),
+    [(long(11), true, "dev"), (long(13), false, "dev")]
+  )
+  assertEq(jobs.running.map(j -> (j.id, j.spec.critical, marshal.laneOf(j.spec))), [(long(12), true, "dev")])
+  // and it is saved again in today's form
+  assertEq(marshal.encodeState(jobs).render, written)
+
+@test(
+  "a listed job, a status and a wait reason from a daemon of marshal 0.4 read as today's, and today's are written without landing"
+)
+scaleRepliesOldForm()
+  val job = info(4, "train", true, "running")
+  val written = marshal.encodeJob(job).render
+  assert(written.contains("\"critical\":true") && !written.contains("landing"), written)
+  assertEq(marshal.decodeJob(json.parse(asWritten04(written)).ok.get), Ok(job))
+  assertEq(marshal.decodeJob(json.parse(asWritten04(marshal.encodeJob(info(5)).render)).ok.get), Ok(info(5)))
+  // a job waiting for the landing lane of a 0.4 daemon waits for another critical job
+  assertEq(marshal.whyWord(Why.CriticalBusy), "critical-busy")
+  // a whole snapshot as a 0.4 daemon sends it: its landing job, its jobs, take-slot's lock and the reason
+  val snapshot = overview(
+    [job],
+    [marshal.QueuedJob(info(6, "train", true), 1, Why.CriticalBusy), marshal.QueuedJob(info(7), 1, Why.NoUnits)],
+    [],
+    Some(4),
+    Some(marshal.TakeSlotUse("/s", 4, 1, true))
+  )
+  val sent = marshal.encodeOverview(snapshot).render
+  assert(!sent.contains("landing") && sent.contains("\"waits\":\"critical-busy\""), sent)
+  assert(sent.contains("\"critical\":4") && sent.contains("\"land\":true"), sent)
+  val sent04 = asWritten04(sent).replace("\"waits\":\"critical-busy\"", "\"waits\":\"lane\"").replace(
+    "\"critical\":4",
+    "\"landing\":4"
+  ).replace("\"land\":true", "\"landing\":true")
+  assert(!sent04.contains("critical") && !sent04.contains("\"land\""), sent04)
+  assertEq(marshal.decodeOverview(json.parse(sent04).ok.get), Ok(snapshot))
+  assertEq(marshal.decodeOverview(json.parse(sent).ok.get), Ok(snapshot))
+
+@test(
+  "an event of marshal 0.4 with landing true is a critical job's: watch admits it, history keys it +critical, and it teaches under the same keys"
+)
+scaleEventsOldForm()
+  val now = ended(7, 60000, 0, "train", true)
+  assert(now.contains("\"critical\":true") && !now.contains("landing"), now)
+  val old = asWritten04(now)
+  assert(old.contains("\"landing\":true") && !old.contains("critical"), old)
+  assertEq(marshal.saysCritical(json.parse(now).ok.get), true)
+  assertEq(marshal.saysCritical(json.parse(old).ok.get), true)
+  assertEq(marshal.saysCritical(json.parse(asWritten04(ended(8, 60000, 0, "train"))).ok.get), false)
+  assertEq(marshal.saysCritical(Json.obj(("event", Json.str("finished")))), false)
+  // `critical-done` is met by either, and by no development job's end
+  val done = marshal.parseFilter("critical-done").ok.get
+  assertEq(marshal.admits(done, json.parse(now).ok.get), true)
+  assertEq(marshal.admits(done, json.parse(old).ok.get), true)
+  assertEq(marshal.admits(done, json.parse(ended(8, 60000, 0, "train")).ok.get), false)
+  // history and stats: the old run and the new one are one kind of job
+  val l = ledgerOf(
+    [asWritten04(endLine(1, 1, kind = "train", critical = true)), endLine(2, 2, kind = "train", critical = true)]
+  )
+  assertEq(l.unreadable, 0)
+  assertEq(marshal.kindStats(l, Everything).map(s -> (s.key, s.count)), [("train+critical", 2)])
+  assertEq(marshal.historyKey("train", true), "train+critical")
+  assertEq(marshal.historyKey("train", false), "train")
+  // learning from the event log: both forms teach the critical job's keys
+  val fromOld = marshal.recover([old])
+  val fromNow = marshal.recover([now])
+  assertEq(fromOld.histories.keys.toVector, fromNow.histories.keys.toVector)
+  assertEq(fromOld.histories.get("test+critical"), None)
+  assertEq(fromOld.histories.get("train+critical"), Some([long(60000)]))
+
+@test("a memory.json of marshal 0.4 keeps what it learned of landing jobs, under the keys critical jobs have now")
+scaleMemoryOldForm()
+  assertEq(marshal.currentKey("train+landing\nzsh gate.zsh"), "train+critical\nzsh gate.zsh")
+  assertEq(marshal.currentKey("train+landing\nzsh gate.zsh\n/w/sysl"), "train+critical\nzsh gate.zsh\n/w/sysl")
+  assertEq(marshal.currentKey("train+landing\n@\n/w/sysl"), "train+critical\n@\n/w/sysl")
+  assertEq(marshal.currentKey("train+landing"), "train+critical")
+  // the key of a development job, and one already today's, is its own
+  for key in [
+    "train\nzsh gate.zsh",
+    "train+critical\nzsh gate.zsh",
+    "build\necho +landing",
+    "build\nmake\n/w/x+landing",
+    ""
+  ]
+    assertEq(marshal.currentKey(key), key)
+  assertEq(
+    marshal.currentKey(marshal.memoryKey("train", true, "zsh gate.zsh")),
+    marshal.memoryKey("train", true, "zsh gate.zsh")
+  )
+  val file = "{\"version\":6,\"peaks\":{\"train+landing\\nmake\":[1048576],\"build\\nmake\":[2097152]},\"cores\":{\"train+landing\\nmake\":[1.5]},\"durations\":{\"train+landing\\nmake\":[5000]}}"
+  val read = marshal.decodeMemory(file).ok.get
+  val key = marshal.memoryKey("train", true, "make")
+  assertEq(read.peaks.get(key), Some([long(1048576)]))
+  assertEq(read.cores.get(key), Some([long(150)]))
+  assertEq(read.durations.get(key), Some([long(5000)]))
+  assertEq(read.peaks.get("build\nmake"), Some([long(2097152)]))
+  assertEq(read.peaks.get("train+landing\nmake"), None)
+  // written again, it has no key of the old form
+  assert(!marshal.encodeMemory(read).contains("landing"), marshal.encodeMemory(read))
+
+@test("the restart guard names a critical job as it names an exclusive one")
+scaleRestartGuard()
+  assertEq(marshal.restartProtected([(long(3), true)]), "job 3 (critical)")
+  assertEq(marshal.restartProtected([(long(3), true), (long(5), false)]), "job 3 (critical) and job 5 (exclusive)")
+  val why = marshal.restartRefusal([(long(3), true)])
+  assert(why.startsWith("job 3 (critical) is running, and a restart can lose a running job"), why)
+  assert(why.contains("`marshal restart --wait`") && why.contains("`--force`") && !why.contains("landing"), why)
+
+@test("the usage and every command's help say critical, and landing nowhere")
+scaleHelp()
+  assert(!cli.usage.contains("landing"), cli.usage)
+  for command in [
+    "submit",
+    "run",
+    "amend",
+    "kill",
+    "hold",
+    "release",
+    "ls",
+    "priority",
+    "restart",
+    "wait",
+    "events",
+    "history"
+  ]
+    for help in cli.commandHelp(command).toList
+      assert(!help.contains("landing"), s"$command: $help")
+  val submit = cli.commandHelp("submit").get
+  assert(submit.contains("  --critical        the highest priority"), submit)
+  assert(submit.contains("Not with --critical"), submit)
+  assert(
+    cli.commandHelp("ls").get.contains("  --critical        the critical jobs (* in KIND)"),
+    cli.commandHelp("ls").get
+  )
+  assert(cli.commandHelp("kill").get.contains("--include-critical"), cli.commandHelp("kill").get)
+  assert(cli.commandHelp("hold").get.contains("--include-critical"), cli.commandHelp("hold").get)

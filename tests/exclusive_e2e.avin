@@ -1,13 +1,13 @@
 module tests
 
 // End to end, exclusive jobs: one waits for the running jobs of every lane, and stops none of them;
-// while it runs nothing starts in any lane, a landing job among them; a landing job queued before it
+// while it runs nothing starts in any lane, a critical job among them; a critical job queued before it
 // starts goes first; the jobs queued behind it cannot starve it; `--quiet-load` waits for the load
 // (read from a file the test writes, so no real load is made) to stay below its limit for the
 // window, settling once nothing of marshal's runs and never starting before the load settles, overdue
 // past `load_wait`; its log gets sample lines naming processes outside marshal and none of its own; its
 // deadline, kill, two in turn, `marshal restart`, the refusals, `ls`, `status` and `rerun`. The
-// helpers are e2e.avin's, landing_e2e.avin's and quick_e2e.avin's.
+// helpers are e2e.avin's, critical_e2e.avin's and quick_e2e.avin's.
 import avin.fs
 import avin.process
 import avin.threads
@@ -35,7 +35,7 @@ exclE2eWaitsForEveryLane()
   val home = newHome("{\"units\": 4}")
   val a = submitted(home, "--kind", "a", "--units", "2", "--", "sleep", "1.5")
   val q = submitted(home, "--quick", "--kind", "q", "--", "sleep", "2")
-  val l = submitted(home, "--landing", "--kind", "l", "--", "sleep", "2.5")
+  val l = submitted(home, "--critical", "--kind", "l", "--", "sleep", "2.5")
   assert(within(2000, () -> started(home, a) && started(home, q) && started(home, l)))
   val x = submitted(home, "--exclusive", "--kind", "bench", "--", "true")
   assertEq(whyOf(home, x), Some(Why.Emptying))
@@ -48,7 +48,7 @@ exclE2eWaitsForEveryLane()
   cleanUp(home)
 
 @test(
-  "a running exclusive job holds every lane: development, quick and landing jobs wait for it, and ls, status and top say so"
+  "a running exclusive job holds every lane: development, quick and critical jobs wait for it, and ls, status and top say so"
 )
 exclE2eHoldsEveryLane()
   val home = newHome("{\"units\": 4}")
@@ -56,7 +56,7 @@ exclE2eHoldsEveryLane()
   assert(within(2000, () -> started(home, x)))
   val d = submitted(home, "--units", "1", "--", "true")
   val q = submitted(home, "--quick", "--", "true")
-  val l = submitted(home, "--landing", "--", "sh", "-c", "ps -o nice= -p $$")
+  val l = submitted(home, "--critical", "--", "sh", "-c", "ps -o nice= -p $$")
   for id in [d, q, l] do assertEq(whyOf(home, id), Some(Why.ForExclusive(x)))
   val ls = m(home, "ls").out
   assert(ls.contains(s"queued (exclusive $x)") && ls.contains("bench#"), ls)
@@ -76,7 +76,7 @@ exclE2eHoldsEveryLane()
   assertEq(m(home, "wait", d.toString()).code, 0)
   assertEq(m(home, "wait", q.toString()).code, 0)
   assert(allStartedAfter(home, [d, q, l], x), events(home).map(e -> e.render).mkString("\n"))
-  // not niced, as a landing job is not
+  // not niced, as a critical job is not
   val niceOf = (id: long) -> logOf(home, id).lines.filter(
     t -> !t.startsWith(marshal.ExclusiveMark)
   ).toVector(0).trim.toInt()
@@ -84,21 +84,21 @@ exclE2eHoldsEveryLane()
   cleanUp(home)
 
 @test(
-  "a landing job queued when the running jobs drain starts before the exclusive job; one arriving while it runs waits for it"
+  "a critical job queued when the running jobs drain starts before the exclusive job; one arriving while it runs waits for it"
 )
-exclE2eLandingFirst()
+exclE2eCriticalFirst()
   val home = newHome("{\"units\": 4}")
-  val l1 = submitted(home, "--landing", "--", "sleep", "1.5")
+  val l1 = submitted(home, "--critical", "--", "sleep", "1.5")
   assert(within(2000, () -> started(home, l1)))
   val x = submitted(home, "--exclusive", "--", "sleep", "1.5")
-  val l2 = submitted(home, "--landing", "--", "sleep", "0.5")
-  assertEq(whyOf(home, l2), Some(Why.LaneBusy))
+  val l2 = submitted(home, "--critical", "--", "sleep", "0.5")
+  assertEq(whyOf(home, l2), Some(Why.CriticalBusy))
   assertEq(whyOf(home, x), Some(Why.Emptying))
   assert(within(5000, () -> started(home, x)))
   assert(at(home, l2, "started") < at(home, x, "started"), events(home).map(e -> e.render).mkString("\n"))
   assert(at(home, l2, "finished") < at(home, x, "started"))
-  // a landing job arriving while it runs waits for it
-  val l3 = submitted(home, "--landing", "--", "true")
+  // a critical job arriving while it runs waits for it
+  val l3 = submitted(home, "--critical", "--", "true")
   assertEq(whyOf(home, l3), Some(Why.ForExclusive(x)))
   assertEq(m(home, "wait", l3.toString()).code, 0)
   assert(at(home, x, "finished") < at(home, l3, "started"))
@@ -426,7 +426,7 @@ exclE2eKill()
   assertEq(m(home, "kill", a.toString()).code, 0)
   val y = submitted(home, "--exclusive", "--", "sleep", "30")
   assert(within(2000, () -> started(home, y)))
-  val l = submitted(home, "--landing", "--", "true")
+  val l = submitted(home, "--critical", "--", "true")
   assertEq(whyOf(home, l), Some(Why.ForExclusive(y)))
   assertEq(m(home, "kill", y.toString()).code, 0)
   assertEq(m(home, "wait", l.toString()).code, 0)
@@ -500,11 +500,11 @@ exclE2eQuietLoadAcrossRestart()
   assertEq(m(home, "wait", d.toString()).code, 0)
   cleanUp(home)
 
-@test("--exclusive with --landing or --quick, and --quiet-load without --exclusive or not above 0, are refused")
+@test("--exclusive with --critical or --quick, and --quiet-load without --exclusive or not above 0, are refused")
 exclE2eRefused()
   val home = newHome()
   val cases = [
-    (["--exclusive", "--landing"], "a job is exclusive or landing, not both"),
+    (["--exclusive", "--critical"], "a job is exclusive or critical, not both"),
     (["--exclusive", "--quick"], "a job is exclusive or quick, not both"),
     (["--quiet-load", "4"], "`--quiet-load` waits for a quiet machine before an exclusive job: give `--exclusive` too"),
     (["--exclusive", "--quiet-load", "0"], "`--quiet-load 0`: a load average is a number above 0, such as 4 or 2.5"),

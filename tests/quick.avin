@@ -28,10 +28,10 @@ qJob(
 qLand(id: long, memory: long = 0) -> Waiting = Waiting(id, 4, memory, true, hour, id * 10)
 qRun(id: long, units: int, memory: long = 0) -> Started = Started(id, units, memory, false, 0, hour)
 qRunQuick(id: long, memory: long = 0) -> Started = Started(id, 4, memory, false, 0, minute, true)
-qRunLanding(id: long, memory: long = 0) -> Started = Started(id, 4, memory, true, 0, hour)
+qRunCritical(id: long, memory: long = 0) -> Started = Started(id, 4, memory, true, 0, hour)
 
-qSpec(quick: bool = false, landing: bool = false, deadline: Option[long] = None, kind: string = "test") -> JobSpec =
-  JobSpec(kind, 4, 0, landing, "/w", deadline, ["avin", "test", "."], [], quick = quick)
+qSpec(quick: bool = false, critical: bool = false, deadline: Option[long] = None, kind: string = "test") -> JobSpec =
+  JobSpec(kind, 4, 0, critical, "/w", deadline, ["avin", "test", "."], [], quick = quick)
 
 @test("a quick job starts while every unit is taken, and a development job beside it still waits")
 startsOutsideUnits()
@@ -73,7 +73,7 @@ quickKeepsItsMemory()
   // 40 free: dev 3 (20) would fit, but quick 2 (50) waits for the 60 that job 1 holds
   assertEq(marshal.schedule(qb, [qRun(1, 1, memory = 60)], [qJob(2, memory = 50), qDev(3, 1, memory = 20)], 0), [])
   // while the quick job's memory is held for it beyond what is free, even a job needing none waits,
-  // as behind a landing job that drains the machine
+  // as behind a critical job that drains the machine
   assertEq(marshal.schedule(qb, [qRun(1, 1, memory = 40)], [qJob(2, memory = 70), qDev(3, 1)], 0), [])
 
 @test("a running quick job's reservation counts, so a development job may wait for it")
@@ -84,22 +84,22 @@ quickMemoryCounts()
   // quick jobs started together count each other's memory
   assertEq(marshal.schedule(qb, [], [qJob(1, memory = 60), qJob(2, memory = 60)], 0), ids(1))
 
-@test("a landing job is never delayed by a quick one: it is decided first, and a draining one holds the quick lane")
-landingFirst()
+@test("a critical job is never delayed by a quick one: it is decided first, and a draining one holds the quick lane")
+criticalFirst()
   assertEq(marshal.schedule(qb, [], [qJob(1, memory = 60), qLand(2, memory = 60)], 0), ids(2))
   assertEq(
     marshal.waits(qb, [qRun(1, 1, memory = 60)], [qLand(2, memory = 60), qJob(3)], 0),
     [(long(2), 1, Draining), (long(3), 1, Behind(2))]
   )
-  // a running landing job leaves the quick lane open
-  assertEq(marshal.schedule(qb, [qRunLanding(1)], [qJob(2)], 0), ids(2))
+  // a running critical job leaves the quick lane open
+  assertEq(marshal.schedule(qb, [qRunCritical(1)], [qJob(2)], 0), ids(2))
 
 @test("take-slot's ticket is the first development job's, never a quick one's")
 ticketSkipsQuick()
   assertEq(marshal.ticketFor(qb, [qRun(1, 12)], [qJob(2), qDev(3, 4)], 0, marshal.NoOutside), Some((long(30), 4)))
   assertEq(marshal.ticketFor(qb, [], [qJob(2)], 0, marshal.NoOutside), None)
 
-@test("a quick job's deadline is the cap, or a shorter one it gave; a longer one and a landing one are refused")
+@test("a quick job's deadline is the cap, or a shorter one it gave; a longer one and a critical one are refused")
 capAndRefusals()
   assertEq(marshal.QuickCapMs, 2 * minute)
   assertEq(marshal.quickDeadlineMs(qSpec(quick = true)), 2 * minute)
@@ -113,7 +113,7 @@ capAndRefusals()
     marshal.quickRefusal(qSpec(quick = true, deadline = Some(10 * minute))),
     Some("a quick job's deadline is at most 2m00s, not 10m00s: drop --quick to give it longer")
   )
-  assertEq(marshal.quickRefusal(qSpec(quick = true, landing = true)), Some("a job is quick or landing, not both"))
+  assertEq(marshal.quickRefusal(qSpec(quick = true, critical = true)), Some("a job is quick or critical, not both"))
   // nothing is refused of a job not quick
   assertEq(marshal.quickRefusal(qSpec(deadline = Some(10 * hour))), None)
 
@@ -125,9 +125,9 @@ hint()
     marshal.quickHint(l, qSpec(), short),
     "marshal: hint: `test` jobs took 30.0s or less at p90 (under the quick lane's 2m00s cap); --quick starts one at once"
   )
-  // not for a job already quick, nor a landing one
+  // not for a job already quick, nor a critical one
   assertEq(marshal.quickHint(l, qSpec(quick = true), short), "")
-  assertEq(marshal.quickHint(l, qSpec(landing = true), short), "")
+  assertEq(marshal.quickHint(l, qSpec(critical = true), short), "")
   // too few runs learned
   assertEq(marshal.quickHint(l, qSpec(), [long(20000), 25000]), "")
   // a p90 at or over the cap
@@ -182,9 +182,9 @@ fittedKinds()
   assertEq(marshal.fittedMarked("test-suite", false, true, true, 8), "test-…^!")
   assertEq(marshal.fittedMarked("test-suite", false, true, true, 9), "test-s…^!")
   assertEq(marshal.fittedMarked("test-suite", false, true, true, 12), "test-suite^!")
-  assertEq(marshal.fittedMarked("test-suite", true, false, true, 8), "test-…*!")
-  assertEq(marshal.fittedMarked("test-suite", true, false, true, 5), "te…*!")
-  assertEq(marshal.fittedMarked("test", true, false, true, 8), "test*!")
+  assertEq(marshal.fittedMarked("test-suite", true, false, true, 8), "test-s…*")
+  assertEq(marshal.fittedMarked("test-suite", true, false, true, 5), "tes…*")
+  assertEq(marshal.fittedMarked("test", true, false, true, 8), "test*")
   assertEq(marshal.fittedMarked("build", false, false, false, 8), "build")
   // narrowest columns: the ellipsis and the marks, then the marks cut from the right
   assertEq(marshal.fittedMarked("test-suite", false, true, true, 3), "…^!")
@@ -231,7 +231,7 @@ quickListings()
     marshal.laneKind(
       JobInfo(1, "test", 4, 0, true, "/w", ["t"], "running", None, false, 0, 0, 120000, "/l", None, urgent = true)
     ),
-    "test*!"
+    "test*"
   )
   assertEq(
     marshal.laneKind(JobInfo(1, "test", 4, 0, true, "/w", ["t"], "running", None, false, 0, 0, 120000, "/l", None)),
@@ -251,11 +251,11 @@ quickListings()
   assertEq(marshal.stateWithWhy(q, [(long(2), QuickFull)]), "queued (quick lane full)")
   assertEq(
     marshal.usageLine(Usage(0, 48, 0, long.MaxValue, 1, 0, None, None, quick = 1)),
-    "units 0/12, memory 0, 1 running, 0 queued, landing lane free, quick lane 1/2"
+    "units 0/12, memory 0, 1 running, 0 queued, no critical job, quick lane 1/2"
   )
   assertEq(
     marshal.usageLine(Usage(0, 48, 0, long.MaxValue, 0, 0, None, None)),
-    "units 0/12, memory 0, 0 running, 0 queued, landing lane free"
+    "units 0/12, memory 0, 0 running, 0 queued, no critical job"
   )
   val status = marshal.statusJson(Usage(0, 12, 0, 100, 1, 1, None, None, quick = 1), [j, q], [(long(2), QuickFull)])
   assertEq(status("quick").asInt, Some(1))
@@ -379,7 +379,7 @@ anywayOptions()
   assertEq(cli.parseAmendment(["--quick-anyway"]), Ok(Amendment(lane = Some("quick"), quickAnyway = true)))
   assertEq(cli.parseAmendment(["--quick"]), Ok(Amendment(lane = Some("quick"))))
   assertEq(
-    cli.parseAmendment(["--quick-anyway", "--landing"]),
+    cli.parseAmendment(["--quick-anyway", "--exclusive"]),
     Err("give one lane: a job is in one lane at a time")
   )
   assert(cli.commandHelp("amend").get.contains("--quick-anyway"))

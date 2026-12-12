@@ -6,7 +6,7 @@ module tests
 import dev.avinlang.json
 import dev.avinlang.marshal
 import dev.avinlang.marshal.{JobInfo, Overview, QueuedJob, Reply, Request, Started, Usage, Waiting, Why}
-import dev.avinlang.marshal.{Held, QueueHeld, NoUnits, Behind, Starting, LaneBusy}
+import dev.avinlang.marshal.{Held, QueueHeld, NoUnits, Behind, Starting, CriticalBusy}
 import dev.avinlang.marshal.cli
 import dev.avinlang.marshal.top
 
@@ -110,7 +110,7 @@ usageQueueHeld()
     assertEq(marshal.statusJson(u, [])("queue_held").asBool, Some(held))
   assertEq(
     marshal.decodeReply(
-      "{\"ok\":true,\"units\":0,\"unit_budget\":12,\"mem\":0,\"mem_budget\":0,\"running\":0,\"queued\":0,\"landing\":null,\"take_slot\":null}"
+      "{\"ok\":true,\"units\":0,\"unit_budget\":12,\"mem\":0,\"mem_budget\":0,\"running\":0,\"queued\":0,\"critical\":null,\"take_slot\":null}"
     ),
     // a unit is four quarters
     Ok(Reply.Using(Usage(0, 48, 0, 0, 0, 0, None, None)))
@@ -164,7 +164,7 @@ urgentOption()
     Ok(marshal.JobSpec("build", 4, 0, false, "/w", None, ["make"], env, true, unitsGiven = false))
   )
   assertEq(
-    cli.parseSubmission(["--landing", "--urgent", "make"], "/w", env).map(s -> (s.landing, s.urgent)),
+    cli.parseSubmission(["--exclusive", "--urgent", "make"], "/w", env).map(s -> (s.exclusive, s.urgent)),
     Ok((true, true))
   )
   assertEq(
@@ -254,7 +254,7 @@ queueHeldWaits()
   )
   assertEq(
     marshal.queueWaits(budget, [], queue, [], false, 0),
-    [(long(1), 1, Starting), (long(2), 1, Starting), (long(3), 2, LaneBusy), (long(4), 2, Starting)]
+    [(long(1), 1, Starting), (long(2), 1, Starting), (long(3), 2, CriticalBusy), (long(4), 2, Starting)]
   )
   assertEq(marshal.queueWaits(budget, [], [], [], true, 0), Vector[(long, int, Why)]())
 
@@ -263,10 +263,11 @@ heldNotScheduled()
   val queue = [dev(1, 8), dev(2, 4), dev(3, 4)]
   assertEq(marshal.schedule(budget, [], queue.filter(w -> w.id != 1), 0), [long(2), long(3)])
 
-@test("priority takes a whole number, --urgent or --low, and nothing else")
+@test("priority takes a whole number, --critical, --urgent or --low, and nothing else")
 cliPriority()
   assertEq(cli.parsePriority("--urgent"), Some(marshal.Urgent))
   assertEq(cli.parsePriority("--low"), Some(marshal.LowBand))
+  assertEq(cli.parsePriority("--critical"), Some(marshal.Critical))
   assertEq(cli.parsePriority("low"), None)
   assertEq(cli.parsePriority("0"), Some(marshal.Level(0)))
   assertEq(cli.parsePriority("-3"), Some(marshal.Level(-3)))
@@ -285,7 +286,7 @@ cliPriorityMoves()
   assertEq(cli.parsePriority("-1"), Some(marshal.Level(-1)))
   assert(cli.commandHelp("priority").get.contains("--up"))
   assert(cli.commandHelp("priority").get.contains("--down"))
-  assert(cli.usage.contains("priority <id> <n> | --urgent | --low | --up | --down"))
+  assert(cli.usage.contains("priority <id> <n> | --critical | --urgent | --low | --up | --down"))
 
 @test("a move reads back as itself, and its wire text is the priority \"up\" or \"down\"")
 moveWire()
@@ -431,7 +432,7 @@ moveInLowBand()
 
 @test("a move passes the nearest job of its own lane, and the jobs of other lanes keep their order")
 moveWithinItsLane()
-  val land = (id: long, at: long) -> marshal.Seat(id, marshal.LandingLane, 0, false, 0, at)
+  val land = (id: long, at: long) -> marshal.Seat(id, marshal.CriticalQueue, 0, false, 0, at)
   val quick = (id: long, at: long) -> marshal.Seat(id, marshal.QuickLane, 0, false, 0, at)
   val q = [seat(1, 0, 10), land(2, 20), quick(3, 30), seat(4, 0, 40), land(5, 50)]
   // 4 passes 1, its lane's neighbour, and stands directly before it
@@ -565,7 +566,7 @@ shownHeld()
   assert(marshal.listing([infoOf(1, true)]).contains("held"))
   assertEq(
     marshal.usageLine(Usage(0, 48, 0, long.MaxValue, 0, 2, None, None, queueHeld = true)),
-    "units 0/12, memory 0, 0 running, 2 queued, landing lane free; the queue is held: nothing new starts"
+    "units 0/12, memory 0, 0 running, 2 queued, no critical job; the queue is held: nothing new starts"
   )
   assertEq(top.whyText(Held), "held")
   assertEq(top.whyText(QueueHeld), "queue held")

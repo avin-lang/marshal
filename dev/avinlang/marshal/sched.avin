@@ -8,18 +8,19 @@ module dev.avinlang.marshal
 // - The queue is first come, first served: the job at its head is never overtaken by one that would
 //   delay it. A later job may start ahead of a head that does not fit only if it fits now AND it is
 //   expected to end before the head could start (backfill), so the head starts no later for it.
-// - The landing lane holds one landing job at a time: a landing job starts when the lane is free and
+// - A critical job (the highest priority) is a development job that goes ahead of every other, one
+//   at a time: it starts when no other critical job runs and
 //   its memory fits beside what is running, whatever units development jobs hold. Once it runs, its
 //   units count against the budget as a development job's do (what it weighs, or what it is measured
 //   using where that is more, raised as any job is), so the development jobs after it wait for what
 //   it leaves. When its memory does not fit, it drains the machine: nothing else starts, neither a
 //   development job (not even as backfill) nor a take-slot waiter, until running jobs have freed
-//   enough memory, so the landing job goes next. One whose memory alone exceeds the budget starts
+//   enough memory, so the critical job goes next. One whose memory alone exceeds the budget starts
 //   when nothing else runs. Its memory is counted, so development jobs make room for it rather than
 //   the other way round.
 // - The quick lane runs short jobs at once, outside the unit budget: at most `QuickSlots` at a time,
 //   in queue order, each when its memory fits beside what is running. Its jobs are decided after the
-//   landing lane and before every development job, so a quick job never delays a landing job (one
+//   critical jobs and before every other development job, so a quick job never delays a critical job (one
 //   that drains the machine holds the quick lane too) and goes ahead of development jobs. Its memory
 //   is counted while it runs; one that waits for memory keeps that memory from development jobs, so
 //   it is next to start rather than starved, and the quick jobs behind it wait behind it.
@@ -35,7 +36,7 @@ module dev.avinlang.marshal
 //   job not in the urgent band; when it does not fit, the machine drains for it. The urgent band goes
 //   ahead of it: while a development job in the band waits, the first of them in queue order takes the
 //   drain over, and the job past the bound waits for it among the jobs not in the band; once no urgent
-//   job waits, the drain is that job's again. The landing and quick lanes go on beside it.
+//   job waits, the drain is that job's again. Critical jobs and the quick lane go on beside it.
 // - A drain backfills. The draining job is expected to start once enough running jobs have ended for
 //   it to fit, each counted by its learned duration, or by its deadline when nothing is learned of
 //   its kind (`drainMs`). In queue order, another development job that fits now starts ahead of it
@@ -47,7 +48,7 @@ module dev.avinlang.marshal
 //   nothing more backfills: an overrun delays the drain by at most that job's own deadline, and never
 //   compounds. A job backfilled into spare room (`Started.spare`) was let in on no promise of when
 //   it ends, so when the draining job comes to wait for it after all (it is measured using more than
-//   it weighs, or a landing job takes the room), the time others may backfill in is reckoned as if it
+//   it weighs, or a critical job takes the room), the time others may backfill in is reckoned as if it
 //   ended now: its end, which may be its whole deadline away, never opens that time again. And the
 //   room it took stays taken until it has really ended: an overdue job is expected at any moment,
 //   but while it runs its room is not spare a second time. Once a drain has gone on longer than the
@@ -71,12 +72,12 @@ module dev.avinlang.marshal
 //   the jobs ahead of it are decided as if it and the jobs behind it were not there, and nothing
 //   behind it backfills, since it can start only once the machine is empty. Once nothing of
 //   marshal's runs, starts or waits and the load still holds it, it is settling (`settles`): it
-//   waits for the load alone, however long that takes. Landing jobs are not held back by a waiting
+//   waits for the load alone, however long that takes. Critical jobs are not held back by a waiting
 //   exclusive job: one queued, ahead of it or behind, starts first, so a benchmark never delays a
-//   release train; only a running exclusive job holds the landing lane.
+//   release train; only a running exclusive job holds a critical job back.
 // - A polite budget (`Budget.fullUnits` above 0; polite.avin) is a part of the full one, admitted
-//   against while the user works. Every lane counts against it: a landing or quick job's units are
-//   counted beside the development jobs' while it runs, and a landing job starts only when its units
+//   against while the user works. Every lane counts against it: a critical or quick job's units are
+//   counted beside the development jobs' while it runs, and a critical job starts only when its units
 //   fit too, draining the machine for them as it drains for memory. A development or quick job bigger
 //   than the polite budget, which fits the full one, runs alone (`Waiting.alone`): the exclusive
 //   machinery holds it, so it starts once nothing else of marshal's runs, and nothing starts beside
@@ -119,7 +120,7 @@ data Waiting(
     id: long,
     units: int,
     memory: long,
-    landing: bool,
+    critical: bool,
     expectedMs: long,
     arrived: long,
     quick: bool = false,
@@ -154,7 +155,7 @@ data Started(
     id: long,
     units: int,
     memory: long,
-    landing: bool,
+    critical: bool,
     startedMs: long,
     expectedMs: long,
     quick: bool = false,
@@ -165,8 +166,8 @@ data Started(
     spare: bool = false
 )
 
-// Whether a job of a lane counts its units against `budget` while it runs: a development or landing
-// job always, a quick job against a polite budget. A landing job starts whatever units the others
+// Whether a job of a lane counts its units against `budget` while it runs: a development or critical
+// job always, a quick job against a polite budget. A critical job starts whatever units the others
 // hold, but once it runs what it is charged (`charged`: what it weighs, or what it is measured using
 // where that is more) holds back the development jobs after it, as any running job's does.
 private counts(budget: Budget, quick: bool) -> bool = isPolite(budget) || !quick
@@ -182,13 +183,13 @@ type End = (long, int, long, long)
 data Ticket(arrived: long, units: int)
 
 // What take-slot holds outside marshal: `units` held by its live runs, its live `waiting` tickets,
-// and whether one of its runs holds the landing lock.
-data Outside(units: int, waiting: Vector[Ticket], landing: bool)
+// and whether one of its runs holds its land lock, which one critical job at a time shares.
+data Outside(units: int, waiting: Vector[Ticket], land: bool)
 
 // Nothing outside marshal.
 val NoOutside: Outside = Outside(0, [], false)
 
-// The ids of the jobs to start now, in the order to start them: a landing job first, then
+// The ids of the jobs to start now, in the order to start them: a critical job first, then
 // development jobs in queue order.
 schedule(
     budget: Budget,
@@ -280,17 +281,17 @@ waits(
     out += (w.id, position, why)
   out.toVector
 
-// Each job's place in its own lane's queue (from 1), in the order of `queue`: the landing lane, the
+// Each job's place in its own queue (from 1), in the order of `queue`: the critical jobs, the
 // quick lane and the development jobs each count their own.
 lanePositions(queue: Vector[Waiting]) -> Vector[int]
-  var landings = 0
+  var criticals = 0
   var quicks = 0
   var others = 0
   val out = Buffer[int]()
   for w in queue
-    if w.landing
-      landings += 1
-      out += landings
+    if w.critical
+      criticals += 1
+      out += criticals
     elif w.quick
       quicks += 1
       out += quicks
@@ -300,7 +301,7 @@ lanePositions(queue: Vector[Waiting]) -> Vector[int]
   out.toVector
 
 // The ticket the daemon keeps among take-slot's waiters, as (arrival, units), or None when nothing
-// of marshal's waits. While a landing job drains the machine, its ticket goes ahead of every
+// of marshal's waits. While a critical job drains the machine, its ticket goes ahead of every
 // take-slot waiter, so take-slot admits none of them before it; otherwise the ticket is the first
 // development job's, at its arrival, so take-slot's later runs wait behind it: the job the machine
 // drains for when there is one (`fair`, `drainTarget`), else the first in queue order.
@@ -313,7 +314,7 @@ ticketFor(
     fair: Fairness = Unbounded
 ) -> Option[(long, int)]
   val drainer = decide(budget, running, queue, now, outside, fair).find(d -> d.why == Some(Draining)).flatMap(
-    d -> queue.find(w -> w.id == d.id && w.landing)
+    d -> queue.find(w -> w.id == d.id && w.critical)
   )
   // the jobs behind the first exclusive one wait for it, and take-slot's later runs with them
   val weighed = upToExclusive(queue)
@@ -322,29 +323,29 @@ ticketFor(
       val first = outside.waiting.map(t -> t.arrived).minOption
       Some((first.filter(a -> a <= w.arrived).map(a -> a - 1).getOrElse(w.arrived), w.units))
     // a low job keeps no ticket: take-slot's runs never wait on its behalf
-    None -> drainTarget(weighed, fair).orElse(weighed.find(w -> !w.landing && !w.quick && !w.low)).map(
+    None -> drainTarget(weighed, fair).orElse(weighed.find(w -> !w.critical && !w.quick && !w.low)).map(
       w -> (w.arrived, w.units)
     )
 
-// What the scheduler weighs beside `queue`'s first exclusive job (not a landing one), which reserves
+// What the scheduler weighs beside `queue`'s first exclusive job (not a critical one), which reserves
 // the machine whether or not its load has settled: the queue up to and including it, and every
-// landing job. All of `queue` when it has none.
+// critical job. All of `queue` when it has none.
 upToExclusive(queue: Vector[Waiting]) -> Vector[Waiting]
-  val at = queue.indexWhere(w -> owns(w) && !w.landing)
+  val at = queue.indexWhere(w -> owns(w) && !w.critical)
   if at < 0 then return queue
-  queue.take(at + 1) ++ queue.drop(at + 1).filter(w -> w.landing)
+  queue.take(at + 1) ++ queue.drop(at + 1).filter(w -> w.critical)
 
 // The first development job in queue order that has waited past the bound, if one has. A low job
 // never drains the machine: it becomes a normal job once it has waited long enough (low.avin).
 waitedPast(queue: Vector[Waiting], fair: Fairness) -> Option[Waiting] =
-  queue.find(w -> !w.landing && !w.quick && !w.low && waitedMs(w, fair.wallNow) >= fair.afterMs)
+  queue.find(w -> !w.critical && !w.quick && !w.low && waitedMs(w, fair.wallNow) >= fair.afterMs)
 
 // The development jobs that go ahead of every other once `past` has waited past the bound, in the
 // order they go: the urgent band's, in queue order, then `past` (in its place in the band when it is
 // urgent itself). None while no job has waited past the bound.
 drainOrder(queue: Vector[Waiting], past: Option[Waiting]) -> Vector[Waiting] = past match
   Some(s) ->
-    val band = queue.filter(w -> w.urgent && !w.landing && !w.quick)
+    val band = queue.filter(w -> w.urgent && !w.critical && !w.quick)
     if band.exists(w -> w.id == s.id) then band else band ++ [s]
   None -> []
 
@@ -357,7 +358,7 @@ drainTarget(queue: Vector[Waiting], fair: Fairness) -> Option[Waiting] =
 // What the scheduler makes of one waiting job: start it now (no `why`), or why it waits. `ahead` is
 // the draining job it is backfilled ahead of; `at`, on the draining job, when it is expected to start.
 // `settling` says an exclusive job has the machine to itself and waits for the load alone. `need`, on
-// a development job that waits for units or memory and on a landing job that drains the machine, is
+// a development job that waits for units or memory and on a critical job that drains the machine, is
 // what it needs and waits for. `spare` says a backfilled job starts in the room the draining job
 // leaves spare rather than because it is expected to end first.
 private data Decision(
@@ -370,7 +371,7 @@ private data Decision(
     spare: bool = false
 )
 
-// The decision for every waiting job: the landing jobs first, then the development jobs in arrival
+// The decision for every waiting job: the critical jobs first, then the development jobs in arrival
 // order.
 private decide(
     budget: Budget,
@@ -389,7 +390,7 @@ private decide(
   // The first exclusive job in queue order, or the first to run alone, if one waits; the jobs decided
   // as usual (`weighed`) are those `upToExclusive` names, and take-slot's waiters that arrived before
   // it.
-  val exclusive = queue.find(w -> owns(w) && !w.landing)
+  val exclusive = queue.find(w -> owns(w) && !w.critical)
   val weighed = upToExclusive(queue).filter(w -> exclusive.forall(x -> w.id != x.id))
   val tickets = exclusive.map(x -> outside.waiting.filter(t -> t.arrived < x.arrived)).getOrElse(outside.waiting)
   // When each running or starting job is expected to end, with the units and memory it frees and its
@@ -398,7 +399,7 @@ private decide(
   // the same, each job counted as a drain counts it (`drainMs`)
   val sure = Buffer[End]()
   var memory: long = 0
-  var laneBusy = outside.landing
+  var criticalBusy = outside.land
   var units = outside.units
   // the units take-slot's runs hold, and its waiters that fit are to hold
   var theirs = outside.units
@@ -418,23 +419,23 @@ private decide(
   // weigh what they say, and a drain this old has lost it.
   val drainedOut = past.exists(s -> waitedMs(s, fair.wallNow) - fair.afterMs > fair.afterMs)
   for r in running
-    if r.landing then laneBusy = true
+    if r.critical then criticalBusy = true
     elif r.quick then quicks += 1
     val frees = if counts(budget, r.quick) then r.units else 0
     units += frees
     memory += r.memory
     ends += (expectedEnd(r.startedMs, r.expectedMs, now), frees, r.memory, r.id)
     sure += (drainEnd(r, now, began), frees, r.memory, r.id)
-  // the landing job that waits for memory and drains the machine, if one does
+  // the critical job that waits for memory and drains the machine, if one does
   var draining: Option[long] = None
-  for w in queue.filter(w -> w.landing)
-    if laneBusy
-      out += Decision(w.id, Some(if outside.landing then ForTakeSlot else LaneBusy))
+  for w in queue.filter(w -> w.critical)
+    if criticalBusy
+      out += Decision(w.id, Some(if outside.land then ForTakeSlot else CriticalBusy))
     elif draining.isDefined
       out += Decision(w.id, draining.map(id -> Behind(id)))
     elif (memory + w.memory <= budget.memory && (!polite || units + w.units <= budget.units)) || running.isEmpty
       out += Decision(w.id, None)
-      laneBusy = true
+      criticalBusy = true
       memory += w.memory
       // what it weighs holds back the development jobs decided after it
       val taken = w.units
@@ -449,10 +450,10 @@ private decide(
       val need = Need(needUnits, budget.units - (if polite then units else 0), w.memory, budget.memory - memory, id, at)
       out += Decision(w.id, Some(Draining), need = Some(need))
       draining = Some(w.id)
-  // While a landing job drains the machine, every development job waits behind it and no take-slot
+  // While a critical job drains the machine, every development job waits behind it and no take-slot
   // waiter is counted as admitted.
   for id in draining.toList
-    for w in queue.filter(w -> !w.landing)
+    for w in queue.filter(w -> !w.critical)
       out += Decision(w.id, Some(Behind(id)))
     return out.toVector
   val quick = quickLane(budget, weighed, now, quicks, memory, ends, sure, out)
@@ -545,7 +546,7 @@ private decide(
           if expected && !drainedOut
             backfills = true
             // A job in spare room was let in on no promise of when it ends. Should the draining job
-            // come to wait for it (it uses more than it weighs, a landing job takes the room), its
+            // come to wait for it (it uses more than it weighs, a critical job takes the room), its
             // end opens no time for others to backfill in (`room`); and the room it took stays
             // taken until it has really ended, however overdue it is (`kept`): counted as free
             // again while it runs, the same room would go to job after job, and the draining job
@@ -570,11 +571,11 @@ private decide(
     // it waits behind a job ahead of it that waits, then for the machine to empty (holding back what
     // is behind it all along, its load settled or not); one whose load has not settled once the
     // machine is empty and nothing else waits settles: it waits for the load alone
-    val ahead = out.find(d -> d.why.isDefined && weighed.exists(w -> w.id == d.id && !w.landing))
+    val ahead = out.find(d -> d.why.isDefined && weighed.exists(w -> w.id == d.id && !w.critical))
     // take-slot's waiters that arrived before it go before it, as take-slot admits them
     val busy = running.nonEmpty || out.exists(
       d -> d.why.isEmpty
-    ) || outside.units > 0 || outside.landing || tickets.nonEmpty
+    ) || outside.units > 0 || outside.land || tickets.nonEmpty
     val free = ahead.isEmpty && !busy
     if x.unsettled.isDefined && free then out += Decision(x.id, x.unsettled, settling = true)
     else
@@ -583,7 +584,7 @@ private decide(
       ) elif busy then Some(if x.exclusive then Emptying else RunsAlone) else None
       out += Decision(x.id, why)
     for w in queue
-      if !w.landing && w.id != x.id && !weighed.exists(v -> v.id == w.id) then out += Decision(
+      if !w.critical && w.id != x.id && !weighed.exists(v -> v.id == w.id) then out += Decision(
         w.id,
         Some(if x.exclusive then ForExclusive(x.id) else ForAlone(x.id))
       )
@@ -607,7 +608,7 @@ private quickLane(
   var used = memory
   var units = 0
   var blocked: Option[long] = None
-  for w in queue.filter(w -> w.quick && !w.landing)
+  for w in queue.filter(w -> w.quick && !w.critical)
     if blocked.isDefined
       out += Decision(w.id, blocked.map(id -> Behind(id)))
     elif free <= 0
@@ -664,7 +665,7 @@ drainingFor(why) = why
 //   estimate (`drainMs`) and half as long again as it has run so far (`now + elapsed / 2`), held to its
 //   deadline: a job well into its run is not expected to end the moment its estimate passes, nor to
 //   use its whole deadline. A deadline already passed counts as now (the job is being stopped).
-// - A job started since (backfilled ahead of the drain, or a landing or quick job) is expected at the
+// - A job started since (backfilled ahead of the drain, or a critical or quick job) is expected at the
 //   end of its estimate, and once past it at any moment, so an overrun delays the drain by at most
 //   that job's own deadline and delays never compound.
 private drainEnd(r: Started, now: long, began: long) -> long
@@ -690,7 +691,7 @@ private arrivalOrder(queue: Vector[Waiting], tickets: Vector[Ticket]) -> Vector[
   val out = Buffer[Entry]()
   var t = 0
   for w in queue
-    if w.landing || w.quick then continue
+    if w.critical || w.quick then continue
     while t < sorted.length && (w.low || sorted(t).arrived <= w.arrived)
       out += Entry(None, sorted(t).units, 0, 0)
       t += 1
@@ -745,12 +746,12 @@ private freeAt(budget: Budget, used: int, memory: long, ends: Buffer[End], at: l
       freeMemory += m
   (freeUnits, freeMemory)
 
-// Why a job can never start under `budget`, or None when it can. A landing job of any size can: one
+// Why a job can never start under `budget`, or None when it can. A critical job of any size can: one
 // whose memory exceeds the budget starts when nothing else runs.
-neverFits(budget: Budget, units: int, memory: long, landing: bool) -> Option[string]
+neverFits(budget: Budget, units: int, memory: long, critical: bool) -> Option[string]
   if units < 1 then return Some(s"a job weighs at least 0.25 units, not ${formatUnits(units)}")
   if memory < 0 then return Some("a job's memory is not negative")
-  if landing then return None
+  if critical then return None
   if units > budget.units then return Some(
     s"the job needs ${formatUnits(units)} units and the budget is ${formatUnits(budget.units)}"
   )
@@ -767,8 +768,8 @@ defaultUnits(kind: string) -> int = wholeUnits(if kind == "test" then 4 else 1)
 val DevelopmentNice: int = 15
 
 // The `nice` level a job is started under, however it starts (in its turn, or backfilled ahead of a
-// draining job): 0, not niced, for a landing job, an exclusive one and one in the urgent band as it
+// draining job): 0, not niced, for a critical job, an exclusive one and one in the urgent band as it
 // starts (`--urgent`, or moved there by `priority`), since each is work the machine is waiting on;
 // `LowNice` for one in the low band as it starts (low.avin); `DevelopmentNice` for every other job.
-niceFor(landing: bool, exclusive: bool, urgent: bool, low: bool = false) -> int =
-  if landing || exclusive || urgent then 0 elif low then LowNice else DevelopmentNice
+niceFor(critical: bool, exclusive: bool, urgent: bool, low: bool = false) -> int =
+  if critical || exclusive || urgent then 0 elif low then LowNice else DevelopmentNice

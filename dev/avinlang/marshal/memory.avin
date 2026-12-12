@@ -150,7 +150,7 @@ val NothingLearned: Unlearned = Unlearned(0, "none")
 val FromMax: string = "max"
 val FromDefault: string = "default"
 
-// What a job of `kind` (in the landing lane where `landing`) reserves when no key of its `chain`
+// What a job of `kind` (in critical where `critical`) reserves when no key of its `chain`
 // (each key's peaks, oldest first, and its source) is trusted, against a memory `budget`. A job
 // never reserves nothing for want of history: running short costs every job on the machine,
 // reserving too much only delays a start.
@@ -161,18 +161,18 @@ val FromDefault: string = "default"
 //   most of work that only looks alike is the safe side. `kind+project` holds every run of its kind
 //   in its project, so this is at least its most.
 // - Otherwise its class's share of the budget (`default`): a quarter for a gate, a train, a release
-//   or a landing job, a sixth for a test, a ninth for a build (`classDivisor`, as units are), and a
+//   or a critical job, a sixth for a test, a ninth for a build (`classDivisor`, as units are), and a
 //   gibibyte for anything else; rounded up to a whole gibibyte where it is one or more, to a
 //   mebibyte below.
 //
 // Either is held to the budget.
-unlearnedMemory(chain: Vector[(Vector[long], string)], kind: string, landing: bool, budget: long) -> Unlearned
+unlearnedMemory(chain: Vector[(Vector[long], string)], kind: string, critical: bool, budget: long) -> Unlearned
   val seen = chain.flatMap(c -> c.0.filter(p -> p > 0).takeRight(SpreadWindow))
   if seen.nonEmpty
     val most = seen.max
     val rounded = if most > long.MaxValue - Mebi then most else (most + Mebi - 1) / Mebi * Mebi
     return Unlearned(if rounded > budget then budget else rounded, FromMax)
-  val divisor = classDivisor(kind, landing)
+  val divisor = classDivisor(kind, critical)
   val share = if divisor > 0 then budget / long(divisor) else MemorySpreadFloor
   // rounded up to a gibibyte from one up (`7G` rather than `6681060238`), else to a mebibyte
   val step = if share >= MemorySpreadFloor then MemorySpreadFloor else Mebi
@@ -411,21 +411,21 @@ private firstStep(script: string) -> Vector[string]
 // Steps of a shell script that prepare for the command rather than run it.
 private val preparation: Set[string] = {"cd", "export", "set", "unset", "source", ".", "pushd", "ulimit", "umask"}
 
-// The key a job's peaks are learned under: its kind (`historyKey`, so landing jobs learn apart) and
+// The key a job's peaks are learned under: its kind (`historyKey`, so critical jobs learn apart) and
 // what it runs (`commandSignature`). A line feed parts them; a signature never holds one.
-memoryKey(kind: string, landing: bool, signature: string) -> string = historyKey(kind, landing) + "\n" + signature
+memoryKey(kind: string, critical: bool, signature: string) -> string = historyKey(kind, critical) + "\n" + signature
 
 // The key of the same work run in one working directory, which refines `memoryKey` once that
 // directory has history of its own: one repository's tree can differ from another's.
-memoryDirKey(kind: string, landing: bool, signature: string, dir: string) -> string =
-  memoryKey(kind, landing, signature) + "\n" + dir
+memoryDirKey(kind: string, critical: bool, signature: string, dir: string) -> string =
+  memoryKey(kind, critical, signature) + "\n" + dir
 
 // The keys a job of `kind` running `cmd` in `dir` teaches; none for a command without a signature.
-memoryKeys(kind: string, landing: bool, cmd: Vector[string], dir: string) -> Vector[string]
+memoryKeys(kind: string, critical: bool, cmd: Vector[string], dir: string) -> Vector[string]
   val sig = commandSignature(cmd)
   if sig.isEmpty then return []
-  val own = [memoryKey(kind, landing, sig)]
-  if dir.isEmpty then own else own ++ [memoryDirKey(kind, landing, sig, dir)]
+  val own = [memoryKey(kind, critical, sig)]
+  if dir.isEmpty then own else own ++ [memoryDirKey(kind, critical, sig, dir)]
 
 // The peaks a job learns its reservation from, and which key they are (learning.avin): the first of
 // `chain` (each key's peaks, oldest first, and its source, most particular first) with at least
@@ -611,7 +611,18 @@ decodeMemory(text: string) -> Result[Learned, string]
   )
   decodeLayout(j, v).map(l -> upgraded(l, v))
 
-// What a file of `version` holds: version 3's layout is version 4's.
+// `key` as this version writes it. Marshal 0.4 learned a critical job's runs under its kind with
+// `+landing` (the critical priority was its landing lane), and a file it wrote has those keys: each
+// is read as the `+critical` key the same job has now (`historyKey`), so what was learned of a merge
+// train is kept. Any other key is its own.
+currentKey(key: string) -> string
+  val lines = key.split("\n").toVector
+  if lines.isEmpty || !lines(0).endsWith(LegacyKeyMark) then return key
+  val kind = lines(0).slice(0, lines(0).byteLength - LegacyKeyMark.byteLength)
+  ([kind + CriticalKeyMark] ++ lines.drop(1)).mkString("\n")
+
+// What a file of `version` holds: version 3's layout is version 4's, and a key of marshal 0.4 is
+// read as today's (`currentKey`).
 private decodeLayout(j: Json, version: long) -> Result[Learned, string]
   val members = j.get("peaks").flatMap(v -> v.asMembers) match
     Some(ms) -> ms
@@ -621,7 +632,7 @@ private decodeLayout(j: Json, version: long) -> Result[Learned, string]
     val items = v.asVector.getOrElse([])
     if v.asVector.isEmpty || !items.forall(i -> i.asLong.exists(n -> n > 0))
       return Err(s"the peaks of `$k` are not sizes")
-    out += (k, items.map(i -> i.asLong.get))
+    out += (currentKey(k), items.map(i -> i.asLong.get))
   if version == 1 then return Ok(Learned(out.toVector.toMap, Map(), true, Map(), true))
   val coreMembers = j.get("cores").flatMap(v -> v.asMembers) match
     Some(ms) -> ms
@@ -631,7 +642,7 @@ private decodeLayout(j: Json, version: long) -> Result[Learned, string]
     val items = v.asVector.getOrElse([])
     if v.asVector.isEmpty || !items.forall(i -> centiOf(i).isDefined)
       return Err(s"the cores of `$k` are not numbers of cores")
-    cores += (k, items.map(i -> centiOf(i).get))
+    cores += (currentKey(k), items.map(i -> centiOf(i).get))
   if version == 2 then return Ok(Learned(out.toVector.toMap, cores.toVector.toMap, false, Map(), true))
   val durationMembers = j.get("durations").flatMap(v -> v.asMembers) match
     Some(ms) -> ms
@@ -641,7 +652,7 @@ private decodeLayout(j: Json, version: long) -> Result[Learned, string]
     val items = v.asVector.getOrElse([])
     if v.asVector.isEmpty || !items.forall(i -> i.asLong.exists(n -> n >= 0))
       return Err(s"the durations of `$k` are not milliseconds")
-    durations += (k, items.map(i -> i.asLong.get))
+    durations += (currentKey(k), items.map(i -> i.asLong.get))
   Ok(Learned(out.toVector.toMap, cores.toVector.toMap, false, durations.toVector.toMap))
 
 // What `file` holds learned, or why it cannot be used (a missing file among the reasons).

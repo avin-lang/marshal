@@ -64,7 +64,7 @@ data Expectation(ms: long, learned: bool, from: string)
 expectationFor(
     learning: Learning,
     kind: string,
-    landing: bool,
+    critical: bool,
     history: Vector[long],
     command: Option[LearnedDuration],
     deadline: long
@@ -73,7 +73,7 @@ expectationFor(
     Some(d) -> (d.ms, true, d.from)
     None ->
       val known = durationLearned(learning, history)
-      (expectedMs(learning, kind, landing, history), known, if known then "kind" else "none")
+      (expectedMs(learning, kind, critical, history), known, if known then "kind" else "none")
   val held = if ms < deadline then ms else deadline
   Expectation(if held < 1 then 1 else held, learned, from)
 
@@ -176,7 +176,7 @@ etaColumn(j: JobInfo, since: long = 0) -> string
 // A running job as a start estimate weighs it: what it holds, its lane, how long it is expected to
 // run yet (-1 where not known), and whether that is `weak`: the job is past what its ETA counted down
 // from, or counts down from a guess (`EtaLeft.late`, `EtaLeft.guess`).
-data EtaRunning(units: int, memory: long, landing: bool, quick: bool, leftMs: long, weak: bool = false)
+data EtaRunning(units: int, memory: long, critical: bool, quick: bool, leftMs: long, weak: bool = false)
 
 // A queued job as a start estimate weighs it: what it needs, its lane, its place in its lane's
 // queue, why it waits, how long it is expected to run (-1 where not known), and whether that is a
@@ -185,7 +185,7 @@ data EtaQueued(
     id: long,
     units: int,
     memory: long,
-    landing: bool,
+    critical: bool,
     quick: bool,
     position: int,
     why: Why,
@@ -202,7 +202,7 @@ private val Never: long = long.MaxValue
 
 // Whether a job waiting for `why` waits only for running jobs to end, so its start can be reckoned.
 private reckonable(why: Why) -> bool = why match
-  NoUnits | NoMemory | Behind(_) | Starting | Draining | DrainingFor(_) | LaneBusy | PoliteBudget -> true
+  NoUnits | NoMemory | Behind(_) | Starting | Draining | DrainingFor(_) | CriticalBusy | PoliteBudget -> true
   _ -> false
 
 // Whether a job waiting for `why` waits for the job the machine drains for.
@@ -238,11 +238,11 @@ startEstimates(
     if !r.weak then firm += end
   val freeUnits = budget.units - used
   val freeMemory = budget.memory - memory
-  val lane = queued.filter(q -> !q.landing && !q.quick && q.why != Held).sortBy(q -> q.position)
+  val lane = queued.filter(q -> !q.critical && !q.quick && q.why != Held).sortBy(q -> q.position)
   var floor: long = 0
   var floorGuess = false
   for q in lane.filter(q -> !behindDrain(q.why)) ++ lane.filter(q -> behindDrain(q.why))
-    if !reckonable(q.why) || q.why == LaneBusy then floor = Never
+    if !reckonable(q.why) || q.why == CriticalBusy then floor = Never
     if floor == Never then continue
     val at = earliest(changes, freeUnits, freeMemory, floor, q.units, q.memory)
     if at == Never
@@ -258,16 +258,16 @@ startEstimates(
     val end = (if q.expectedMs < 0 then Never else at + q.expectedMs, q.units, q.memory)
     changes += end
     if !guess && !q.guess then firm += end
-  // the landing lane: one job at a time
+  // the critical lane: one job at a time
   var laneFree: long = 0
   var laneGuess = false
   for r in running
-    if r.landing
+    if r.critical
       laneFree = if r.leftMs < 0 then Never else r.leftMs
       laneGuess = r.weak
-  for q in queued.filter(q -> q.landing).sortBy(q -> q.position)
+  for q in queued.filter(q -> q.critical).sortBy(q -> q.position)
     if q.why == Held then continue
-    if !(q.why == LaneBusy || q.why == Starting) then laneFree = Never
+    if !(q.why == CriticalBusy || q.why == Starting) then laneFree = Never
     if laneFree == Never then continue
     out(q.id) = StartEta(laneFree, laneGuess)
     laneFree = if q.expectedMs < 0 then Never else laneFree + q.expectedMs

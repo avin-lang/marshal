@@ -1,0 +1,330 @@
+module tests
+
+// End to end, a critical job and the memory budget: a critical job whose memory does not fit beside
+// the running jobs waits, `draining`, while nothing else starts (development jobs that would fit,
+// and take-slot's waiters, which the daemon's ticket keeps back), and starts once the running jobs
+// free its memory; one with room starts at once with every unit taken; one larger than the whole
+// budget is accepted and runs alone; and a draining critical job still drains after `marshal
+// restart`. The helpers are e2e.avin's and top_pty.avin's.
+import avin.fs
+import avin.threads
+import avin.time
+import avin.time.millis
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{QueuedJob, Why}
+
+// Why the queued job `id` waits, as the daemon's snapshot says.
+whyOf(home: string, id: long) -> Option[Why] = snapshotOf(home).queued.find(q -> q.job.id == id).map(q -> q.why)
+
+@test(
+  "a critical job short of memory drains the machine: it and a development job that would fit both wait until the running job ends"
+)
+criticalDrainsE2e()
+  val home = newHome("{\"memory\": \"1G\"}")
+  val a = submitted(home, "--mem", "600M", "--", "sleep", "3")
+  assert(within(2000, () -> started(home, a)))
+  val land = submitted(home, "--critical", "--mem", "600M", "--", "sleep", "0.3")
+  // 100M fits beside the 600M that runs, and would end at once
+  val b = submitted(home, "--mem", "100M", "--", "sleep", "0.1")
+  assertEq(whyOf(home, land), Some(Why.Draining))
+  assertEq(whyOf(home, b), Some(Why.Behind(land)))
+  assert(!started(home, land) && !started(home, b))
+  assertEq(m(home, "wait", b.toString()).code, 0)
+  assert(at(home, a, "finished") < at(home, land, "started"), s"${eventsOf(home, a)} ${eventsOf(home, land)}")
+  assert(at(home, land, "started") < at(home, b, "started"), s"${eventsOf(home, land)} ${eventsOf(home, b)}")
+  cleanUp(home)
+
+@test("a critical job with room starts at once while development jobs hold every unit")
+criticalWithRoom()
+  val home = newHome("{\"units\": 1, \"memory\": \"1G\"}")
+  val busy = submitted(home, "--units", "1", "--mem", "300M", "--", "sleep", "3")
+  val queued = submitted(home, "--units", "1", "--", "sleep", "0.1")
+  val land = submitted(home, "--critical", "--mem", "600M", "--", "sleep", "0.2")
+  assertEq(m(home, "wait", land.toString()).code, 0)
+  // the critical job has run and ended while the development job still holds the only unit
+  assert(!ended(home, busy), eventsOf(home, busy).mkString(" "))
+  assertEq(whyOf(home, queued), Some(Why.NoUnits))
+  assertEq(m(home, "wait", queued.toString()).code, 0)
+  assert(at(home, land, "finished") < at(home, busy, "finished"))
+  cleanUp(home)
+
+@test("a critical job larger than the whole memory budget is accepted and runs once nothing else does, and alone")
+criticalOverBudgetE2e()
+  val home = newHome("{\"memory\": \"1G\"}")
+  val a = submitted(home, "--mem", "100M", "--", "sleep", "1.5")
+  // accepted at submit, where a development job of 2G is refused
+  assertEq(m(home, "submit", "--mem", "2G", "--", "true").code, 2)
+  val land = submitted(home, "--critical", "--mem", "2G", "--", "sleep", "0.5")
+  val b = submitted(home, "--", "sleep", "0.1")
+  assertEq(whyOf(home, land), Some(Why.Draining))
+  assertEq(whyOf(home, b), Some(Why.Behind(land)))
+  assertEq(m(home, "wait", b.toString()).code, 0)
+  assert(at(home, a, "finished") < at(home, land, "started"))
+  assert(at(home, land, "finished") < at(home, b, "started"))
+  cleanUp(home)
+
+@test(
+  "while a critical job drains the machine, the daemon's ticket goes ahead of take-slot's earlier waiter, and take-slot's runs wait"
+)
+criticalTicketAheadOfTakeSlot()
+  val home = newHome("{\"memory\": \"1G\"}")
+  val a = submitted(home, "--mem", "600M", "--", "sleep", "60")
+  assert(within(2000, () -> started(home, a)))
+  // a take-slot waiter that arrived a second before the critical job
+  val waiter = sleeper()
+  fs.createDirAll(slots(home) + "/slot-waiting").ok.get
+  val earlier = time.now().epochMicros - 1000000
+  val theirs = slots(home) + "/slot-waiting/" + marshal.ticketName(earlier, waiter.pid)
+  fs.writeText(theirs, "1\n").ok.get
+  val land = submitted(home, "--critical", "--units", "1", "--mem", "600M", "--", "sleep", "0.3")
+  val mine = s"-${daemonPid(home)}"
+  val ours = () -> tickets(home).find(t -> t.endsWith(mine)).flatMap(t -> marshal.parseTicket(t))
+  assert(within(5000, () -> ours().exists(t -> t.0 < earlier)), tickets(home).mkString(" "))
+  assertEq(
+    fs.readText(slots(home) + "/slot-waiting/" + tickets(home).find(t -> t.endsWith(mine)).get).ok.get,
+    "1\nmarshal\n"
+  )
+  // with the earlier waiter gone, a real take-slot run that fits is still held back
+  fs.remove(theirs).ok.get
+  stopSleeper(waiter)
+  val run = takeSlot(home, [("SLOT_UNITS", "1")], "touch", "marker")
+  threads.sleep(millis(12000))
+  assert(!fs.exists(home + "/marker"), "take-slot overtook a draining critical job")
+  assert(!started(home, land))
+  m(home, "kill", a.toString())
+  assert(within(5000, () -> started(home, land)), eventsOf(home, land).mkString(" "))
+  assert(within(25000, () -> run.code.load() == 0), "take-slot never followed")
+  assert(fs.exists(home + "/marker"))
+  assert(within(5000, () -> !tickets(home).exists(t -> t.endsWith(mine))), tickets(home).mkString(" "))
+  cleanUp(home)
+
+@test("a draining critical job still drains after marshal restart, and starts once memory frees")
+criticalDrainsAcrossRestart()
+  val home = newHome("{\"memory\": \"1G\"}")
+  val a = submitted(home, "--mem", "600M", "--", "sleep", "60")
+  assert(within(2000, () -> started(home, a)))
+  val land = submitted(home, "--critical", "--mem", "600M", "--", "sleep", "0.2")
+  val b = submitted(home, "--mem", "100M", "--", "sleep", "0.1")
+  assertEq(whyOf(home, land), Some(Why.Draining))
+  restarted(home)
+  assertEq(whyOf(home, land), Some(Why.Draining))
+  assertEq(whyOf(home, b), Some(Why.Behind(land)))
+  assert(!started(home, b))
+  m(home, "kill", a.toString())
+  assertEq(m(home, "wait", b.toString()).code, 0)
+  assert(at(home, land, "started") < at(home, b, "started"))
+  cleanUp(home)
+
+// Whether job `id` is critical, urgent and low, as `status --json` shows it.
+scaleShown(home: string, id: long) -> (bool, bool, bool)
+  val j = laneStatusOf(home, id)
+  (
+    j("critical").asBool.getOrElse(false),
+    j.get("urgent").flatMap(v -> v.asBool).getOrElse(false),
+    j.get("low").flatMap(v -> v.asBool).getOrElse(false)
+  )
+
+// Fails unless `r` exited 2 printing the one line `line`.
+goneWith(r: Ran, line: string)
+  assertEq(r.code, 2)
+  assertEq(r.out.trim, line)
+
+@test(
+  "every spelling marshal 0.4 had for the landing lane is refused with exit 2 and one line naming what replaced it, and nothing is submitted"
+)
+criticalOldSpellingsRefused()
+  val (home, blocker) = laneHome()
+  val id = heldJob(home, "small")
+  for command in ["submit", "run"]
+    goneWith(m(home, command, "--landing", "--", "true"), "marshal: --landing is gone: use --critical")
+    goneWith(m(home, command, "--kind", "x", "--landing", "true"), "marshal: --landing is gone: use --critical")
+  goneWith(
+    m(home, "rerun", id.toString(), "--landing"),
+    "marshal: --landing is gone: a rerun keeps its job's priority (submit and run take --critical)"
+  )
+  goneWith(
+    m(home, "amend", id.toString(), "--landing"),
+    "marshal: amend: --landing is gone: use `marshal priority <id> --critical`"
+  )
+  goneWith(
+    m(home, "amend", id.toString(), "--lane", "landing"),
+    "marshal: amend: the landing lane is gone: use `marshal priority <id> --critical`"
+  )
+  goneWith(m(home, "ls", "--lane", "landing"), "marshal: ls: the landing lane is gone: use `marshal ls --critical`")
+  goneWith(
+    m(home, "kill", "--owner", "x", "--include-landing"),
+    "marshal: kill: --include-landing is gone: use --include-critical"
+  )
+  goneWith(
+    m(home, "hold", "--kind", "small", "--include-landing"),
+    "marshal: hold: --include-landing is gone: use --include-critical"
+  )
+  goneWith(
+    m(home, "release", "--kind", "small", "--include-landing"),
+    "marshal: release: --include-landing is gone: use --include-critical"
+  )
+  val waited = m(home, "wait", "--until", "landing-done")
+  assertEq(waited.code, 2)
+  assert(
+    waited.out.trim.endsWith("landing-done is gone: use critical-done") && waited.out.trim.lines.toVector.length == 1,
+    waited.out
+  )
+  val watched = m(home, "events", "landing-done")
+  assertEq(watched.code, 2)
+  assert(
+    watched.out.trim.endsWith("landing-done is gone: use critical-done") && watched.out.trim.lines.toVector.length == 1,
+    watched.out
+  )
+  // nothing was submitted, amended, held or stopped by any of them
+  assertEq(events(home).map(e -> e("id").asLong.getOrElse(0)).toSet, [blocker, id].toSet)
+  assertEq(laneEvents(home, id), [])
+  assert(!ended(home, blocker))
+  // the new spellings are taken
+  assertEq(m(home, "ls", "--critical").code, 0)
+  assertEq(m(home, "kill", "--owner", "nobody", "--include-critical").code, 1)
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test(
+  "priority --critical makes a queued development job critical: it starts at once beside a job holding every unit, marked *, with an amended and a prioritized event"
+)
+criticalByPriority()
+  val (home, blocker) = laneHome()
+  val id = submitted(home, "--kind", "small", "--", "sleep", "0.2")
+  threads.sleep(millis(300))
+  assertEq(eventsOf(home, id), ["submitted"])
+  assertEq(laneStatusOf(home, id)("critical").asBool, Some(false))
+  val r = m(home, "priority", id.toString(), "--critical")
+  assertEq(r.code, 0)
+  assertEq(m(home, "wait", id.toString()).code, 0)
+  val names = eventsOf(home, id)
+  assertEq(names.take(3), ["submitted", "amended", "prioritized"])
+  assert(names.contains("started") && names.contains("finished"), names.mkString(" "))
+  val amended = laneEvents(home, id)(0)
+  assertEq(amended("changes")("critical")("from").asBool, Some(false))
+  assertEq(amended("changes")("critical")("to").asBool, Some(true))
+  assertEq(amended("spec")("critical").asBool, Some(true))
+  // it ran while the development job still held the whole budget
+  assert(!ended(home, blocker), eventsOf(home, blocker).mkString(" "))
+  val started = events(home).find(e -> e("id").asLong == Some(id) && e("event").asString == Some("started")).get
+  assertEq(started("critical").asBool, Some(true))
+  assert(!started.has("landing"), started.render)
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test(
+  "a held job goes up and down the scale by priority: critical, then normal, urgent and low each take it out of critical, and it is sized as submit sizes it"
+)
+criticalUpAndDownTheScale()
+  val (home, blocker) = laneHome()
+  val id = heldJob(home, "small")
+  val shown = () -> scaleShown(home, id)
+  val mark = () -> m(home, "ls").out.lines.find(l -> l.startsWith(id.toString() + " ")).get
+  assertEq(shown(), (false, false, false))
+  val normalMs = laneStatusOf(home, id)("deadline_ms").asLong.get
+  assertEq(m(home, "priority", id.toString(), "--critical").code, 0)
+  assertEq(shown(), (true, false, false))
+  assert(mark().contains("small* "), mark())
+  assertEq(m(home, "ls", "--critical").out.lines.filter(l -> l.startsWith(id.toString() + " ")).toVector.length, 1)
+  // a critical job with nothing learned has two hours, as one submitted --critical has
+  assertEq(laneStatusOf(home, id)("deadline_ms").asLong, Some(long(7200000)))
+  // again is no change, and no second amended event
+  assertEq(m(home, "priority", id.toString(), "--critical").code, 0)
+  assertEq(laneEvents(home, id).length, 1)
+  // a critical job is a development job: amend moves it into no other lane
+  refusedWith(
+    m(home, "amend", id.toString(), "--quick"),
+    s"job $id is critical, and a critical job is not quick: `marshal priority $id 0` makes it a normal job first"
+  )
+  refusedWith(
+    m(home, "amend", id.toString(), "--exclusive"),
+    s"job $id is critical, and a critical job is not exclusive"
+  )
+  assertEq(m(home, "amend", id.toString(), "--label", "kept").code, 0)
+  assertEq(shown(), (true, false, false))
+  // urgent takes it out of critical
+  assertEq(m(home, "priority", id.toString(), "--urgent").code, 0)
+  assertEq(shown(), (false, true, false))
+  assert(mark().contains("small! "), mark())
+  assertEq(laneStatusOf(home, id)("deadline_ms").asLong, Some(normalMs))
+  // and back, then low
+  assertEq(m(home, "priority", id.toString(), "--critical").code, 0)
+  assertEq(shown(), (true, false, false))
+  assertEq(m(home, "priority", id.toString(), "--low").code, 0)
+  assertEq(shown(), (false, false, true))
+  assert(mark().contains("small~ "), mark())
+  // from low up to critical, and a number makes it normal
+  assertEq(m(home, "priority", id.toString(), "--critical").code, 0)
+  assertEq(shown(), (true, false, false))
+  assertEq(m(home, "priority", id.toString(), "0").code, 0)
+  assertEq(shown(), (false, false, false))
+  assertEq(laneStatusOf(home, id)("held").asBool, Some(true))
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test(
+  "only a queued development job becomes critical: a quick, an exclusive, a running and an ended one are refused with 2"
+)
+criticalByPriorityRefused()
+  val (home, blocker) = laneHome()
+  val quick = heldJob(home, "small")
+  assertEq(m(home, "amend", quick.toString(), "--quick").code, 0)
+  val exclusive = heldJob(home, "small", "--exclusive")
+  refusedWith(
+    m(home, "priority", quick.toString(), "--critical"),
+    s"job $quick is a quick job: only a development job is critical"
+  )
+  refusedWith(
+    m(home, "priority", exclusive.toString(), "--critical"),
+    s"job $exclusive is an exclusive job: only a development job is critical"
+  )
+  refusedWith(
+    m(home, "priority", blocker.toString(), "--critical"),
+    s"job $blocker is running: only a queued job is given a priority"
+  )
+  assertEq(laneStatusOf(home, quick)("critical").asBool, Some(false))
+  assertEq(laneStatusOf(home, exclusive)("critical").asBool, Some(false))
+  val done = submitted(home, "--quick", "--", "true")
+  assertEq(m(home, "wait", done.toString()).code, 0)
+  refusedWith(m(home, "priority", done.toString(), "--critical"), s"job $done has already ended")
+  // submit refuses the same pairs, and critical beside another priority
+  refusedWith(m(home, "submit", "--critical", "--quick", "--", "true"), "a job is quick or critical, not both")
+  refusedWith(m(home, "submit", "--critical", "--exclusive", "--", "true"), "a job is exclusive or critical, not both")
+  refusedWith(m(home, "submit", "--critical", "--urgent", "--", "true"), "a job is critical or urgent, not both")
+  refusedWith(m(home, "submit", "--critical", "--low", "--", "true"), "a job is low or critical, not both")
+  m(home, "kill", blocker.toString())
+  cleanUp(home)
+
+@test(
+  "an event log marshal 0.4 wrote, its landing job's events saying landing, reads after the upgrade: history marks the job critical and stats keys it +critical"
+)
+criticalOldEventLog()
+  val home = newHome()
+  val id = submitted(home, "--critical", "--kind", "train", "--", "true")
+  assertEq(m(home, "wait", id.toString()).code, 0)
+  val plain = submitted(home, "--kind", "train", "--", "true")
+  assertEq(m(home, "wait", plain.toString()).code, 0)
+  stopDaemon(home)
+  // the log as 0.4 wrote it: `landing` where `critical` is written now
+  val now = fs.readText(home + "/events.jsonl").ok.get
+  val old = now.replace("\"critical\":true", "\"landing\":true").replace("\"critical\":false", "\"landing\":false")
+  assert(old.contains("\"landing\":true") && !old.contains("\"critical\""), old)
+  fs.writeText(home + "/events.jsonl", old).ok.get
+  val _ = fs.remove(home + "/memory.json")
+  val history = m(home, "history")
+  assertEq(history.code, 0)
+  val rows = history.out.lines.toVector
+  assert(rows.exists(r -> r.startsWith(id.toString() + " ") && r.contains("train* ")), history.out)
+  assert(
+    rows.exists(r -> r.startsWith(plain.toString() + " ") && r.contains("train ") && !r.contains("train*")),
+    history.out
+  )
+  val stats = m(home, "stats")
+  assertEq(stats.code, 0)
+  assert(stats.out.contains("train+critical") && !stats.out.contains("landing"), stats.out)
+  // a critical job submitted now is the same kind of job as the one 0.4 ran
+  val again = submitted(home, "--critical", "--kind", "train", "--", "true")
+  assertEq(m(home, "wait", again.toString()).code, 0)
+  val after = m(home, "stats").out
+  assert(after.lines.exists(l -> l.startsWith("train+critical") && l.contains(" 2 ")), after)
+  cleanUp(home)

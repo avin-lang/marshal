@@ -1,7 +1,7 @@
 module tests
 
 // Exclusive jobs: the scheduler's rules for them (they wait for every lane to empty, hold every lane
-// while they run, hold back what is queued behind them but never a landing job, and wait for the
+// while they run, hold back what is queued behind them but never a critical job, and wait for the
 // load when asked), their refusals, the quiet-load clock, the sample line and how marshal tells its
 // own processes from others', the spec's round trips, and how listings show them.
 import dev.avinlang.json
@@ -35,7 +35,7 @@ xSettles(running: Vector[Started], queue: Vector[Waiting], outside: Outside = ma
 
 xRun(id: long, units: int = 1, memory: long = 0) -> Started = Started(id, units, memory, false, 0, hour)
 xRunQuick(id: long) -> Started = Started(id, 4, 0, false, 0, minute, true)
-xRunLanding(id: long, memory: long = 0) -> Started = Started(id, 4, memory, true, 0, hour)
+xRunCritical(id: long, memory: long = 0) -> Started = Started(id, 4, memory, true, 0, hour)
 xRunExcl(id: long) -> Started = Started(id, 12, 0, false, 0, hour, false, 0, 0, true)
 
 // Why each queued job waits, by id, in queue order.
@@ -45,7 +45,7 @@ xWhys(running: Vector[Started], queue: Vector[Waiting], outside: Outside = marsh
 xSpec(
     exclusive: bool = true,
     quietLoad: real = 0.0,
-    landing: bool = false,
+    critical: bool = false,
     quick: bool = false,
     units: int = 1
 ) -> JobSpec =
@@ -53,7 +53,7 @@ xSpec(
     "bench",
     units,
     0,
-    landing,
+    critical,
     "/w",
     None,
     ["./bench"],
@@ -68,17 +68,17 @@ exclStartsOnEmpty()
   assertEq(marshal.schedule(xb, [], [xExcl(1)], 0), ids(1))
   assertEq(xWhys([], [xExcl(1)]), [(long(1), Starting)])
 
-@test("an exclusive job waits, emptying, while a job runs in any lane: development, quick, landing")
+@test("an exclusive job waits, emptying, while a job runs in any lane: development, quick, critical")
 exclWaitsForEveryLane()
-  for r in [xRun(1), xRun(1, 12), xRunQuick(1), xRunLanding(1)]
+  for r in [xRun(1), xRun(1, 12), xRunQuick(1), xRunCritical(1)]
     assertEq(marshal.schedule(xb, [r], [xExcl(2)], 0), [])
     assertEq(xWhys([r], [xExcl(2)]), [(long(2), Emptying)])
   // and once the last of several ends
-  assertEq(marshal.schedule(xb, [xRun(1), xRunQuick(2), xRunLanding(3)], [xExcl(4)], 0), [])
+  assertEq(marshal.schedule(xb, [xRun(1), xRunQuick(2), xRunCritical(3)], [xExcl(4)], 0), [])
   assertEq(marshal.schedule(xb, [], [xExcl(4)], 0), ids(4))
 
 @test(
-  "an exclusive job waits while take-slot holds units, holds the landing lane, or has a waiter that arrived before it"
+  "an exclusive job waits while take-slot holds units, holds the critical lane, or has a waiter that arrived before it"
 )
 exclWaitsForTakeSlot()
   assertEq(xWhys([], [xExcl(2)], Outside(1, [], false)), [(long(2), Emptying)])
@@ -150,24 +150,24 @@ exclAheadStartsFirst()
   // a full quick lane ahead of it
   assertEq(xWhys([xRunQuick(1), xRunQuick(2)], [xQuick(3), xExcl(4)]), [(long(3), QuickFull), (long(4), Behind(3))])
 
-@test("a landing job queued when the running jobs drain starts before the exclusive job, ahead of it or behind")
-exclLandingGoesFirst()
+@test("a critical job queued when the running jobs drain starts before the exclusive job, ahead of it or behind")
+exclCriticalGoesFirst()
   for q in [[xExcl(2), xLand(3)], [xLand(3), xExcl(2)]]
     assertEq(marshal.schedule(xb, [], q, 0), ids(3))
     assertEq(xWhys([], q).find(w -> w.0 == 2).map(w -> w.1), Some(Emptying))
-  // while the landing job runs, the exclusive job still waits; then it starts
-  assertEq(xWhys([xRunLanding(3)], [xExcl(2)]), [(long(2), Emptying)])
+  // while the critical job runs, the exclusive job still waits; then it starts
+  assertEq(xWhys([xRunCritical(3)], [xExcl(2)]), [(long(2), Emptying)])
   assertEq(marshal.schedule(xb, [], [xExcl(2)], 0), ids(2))
 
-@test("a landing job is not held back by a waiting exclusive job, even while other jobs still run")
-exclLandingBesideWaiting()
+@test("a critical job is not held back by a waiting exclusive job, even while other jobs still run")
+exclCriticalBesideWaiting()
   assertEq(marshal.schedule(xb, [xRun(1, 12)], [xExcl(2), xLand(3)], 0), ids(3))
   // one that drains the machine for memory holds the exclusive job back too
   val r = [xRun(1, 1, memory = 60)]
   assertEq(xWhys(r, [xExcl(2), xLand(3, memory = 60)]), [(long(2), Behind(3)), (long(3), Draining)])
 
-@test("a landing job arriving while an exclusive job runs waits for it")
-exclLandingWaitsForRunning()
+@test("a critical job arriving while an exclusive job runs waits for it")
+exclCriticalWaitsForRunning()
   assertEq(marshal.schedule(xb, [xRunExcl(1)], [xLand(2)], 0), [])
   assertEq(xWhys([xRunExcl(1)], [xLand(2)]), [(long(2), ForExclusive(1))])
 
@@ -197,7 +197,7 @@ exclUnsettledEmpties()
   assertEq(marshal.schedule(xb, [], [xExcl(1), xDev(4), xQuick(5)], 0), ids(1))
 
 @test(
-  "an exclusive job waiting for the load on an empty machine settles at once and holds back what is behind it; a landing job still goes first"
+  "an exclusive job waiting for the load on an empty machine settles at once and holds back what is behind it; a critical job still goes first"
 )
 exclWaitsForLoad()
   val why = Load(2.13, 2.0, 0)
@@ -209,7 +209,7 @@ exclWaitsForLoad()
   val r = [xRun(6, 4)]
   assertEq(marshal.schedule(xb, r, [xExcl(1, Some(why)), xDev(2, 8)], 0), [])
   assertEq(xWhys(r, [xExcl(1, Some(why)), xDev(2, 8)]), [(long(1), Emptying), (long(2), ForExclusive(1))])
-  // a landing job still goes first
+  // a critical job still goes first
   assertEq(marshal.schedule(xb, [], [xExcl(1, Some(why)), xLand(2)], 0), ids(2))
   // take-slot's runs hold it in emptying; a waiter that arrived after it waits behind it, and the
   // ticket stands at its arrival
@@ -286,7 +286,7 @@ exclSettlesOnlyOnAnEmptyMachine()
   // a job ahead of it that starts, or that waits on an empty machine (for memory), keeps it from settling
   assertEq(xSettles([], [xDev(4), xExcl(1, high)]), None)
   assertEq(xSettles([], [xDev(4, 1, 200), xExcl(1, high)]), None)
-  // take-slot's runs or waiters, and a landing job that starts
+  // take-slot's runs or waiters, and a critical job that starts
   assertEq(xSettles([], [xExcl(1, high)], Outside(1, [], false)), None)
   assertEq(xSettles([], [xExcl(1, high)], Outside(0, [Ticket(5, 1)], false)), None)
   assertEq(xSettles([], [xExcl(1, high), xLand(2)]), None)
@@ -301,7 +301,7 @@ exclSettlesOnlyOnAnEmptyMachine()
   assertEq(xWhys([], [xExcl(1, high), xExcl(2, high)]), [(long(1), Load(30.4, 4.5, 0)), (long(2), ForExclusive(1))])
 
 @test(
-  "a settling job keeps the machine: what is queued after it waits for it, a landing job still goes first, and it settles again once that has ended"
+  "a settling job keeps the machine: what is queued after it waits for it, a critical job still goes first, and it settles again once that has ended"
 )
 exclSettlingHoldsTheMachine()
   val high = Some(Load(30.4, 4.5, 0))
@@ -311,11 +311,11 @@ exclSettlingHoldsTheMachine()
   assertEq(xSettles([], q), Some(long(1)))
   // take-slot's later waiters wait for it too
   assertEq(xSettles([], [xExcl(1, high)], Outside(0, [Ticket(50, 1)], false)), Some(long(1)))
-  // a landing job queued after it still starts first; meanwhile it is emptying
+  // a critical job queued after it still starts first; meanwhile it is emptying
   assertEq(marshal.schedule(xb, [], [xExcl(1, high), xLand(2)], 0), ids(2))
-  assertEq(xWhys([xRunLanding(2)], [xExcl(1, high), xDev(3)]), [(long(1), Emptying), (long(3), ForExclusive(1))])
-  assertEq(xSettles([xRunLanding(2)], [xExcl(1, high)]), None)
-  // the landing job ended: settling again
+  assertEq(xWhys([xRunCritical(2)], [xExcl(1, high), xDev(3)]), [(long(1), Emptying), (long(3), ForExclusive(1))])
+  assertEq(xSettles([xRunCritical(2)], [xExcl(1, high)]), None)
+  // the critical job ended: settling again
   assertEq(xSettles([], [xExcl(1, high), xDev(3)]), Some(long(1)))
   // the load falls below the limit for the window: it starts, and only it
   assertEq(marshal.schedule(xb, [], [xExcl(1), xDev(3)], 0), ids(1))
@@ -350,20 +350,20 @@ exclTicket()
   val fair = marshal.Fairness(minute, 100 * minute * 1000)
   assertEq(marshal.ticketFor(xb, [xRun(9)], [xExcl(2), xDev(3)], 0, marshal.NoOutside, fair), Some((long(20), 12)))
 
-@test("an exclusive job is neither landing nor quick, and --quiet-load needs --exclusive and a load above 0")
+@test("an exclusive job is neither critical nor quick, and --quiet-load needs --exclusive and a load above 0")
 exclRefusals()
   assertEq(marshal.exclusiveRefusal(xSpec()), None)
   assertEq(marshal.exclusiveRefusal(xSpec(quietLoad = 4.0)), None)
   assertEq(marshal.exclusiveRefusal(xSpec(exclusive = false)), None)
-  assertEq(marshal.exclusiveRefusal(xSpec(landing = true)), Some("a job is exclusive or landing, not both"))
+  assertEq(marshal.exclusiveRefusal(xSpec(critical = true)), Some("a job is exclusive or critical, not both"))
   assertEq(marshal.exclusiveRefusal(xSpec(quick = true)), Some("a job is exclusive or quick, not both"))
   assertEq(
     marshal.exclusiveRefusal(xSpec(exclusive = false, quietLoad = 2.0)),
     Some("`--quiet-load` waits for a quiet machine before an exclusive job: give `--exclusive` too")
   )
   assertEq(marshal.exclusiveRefusal(xSpec(quietLoad = -1.0)), Some("a quiet load is a number above 0"))
-  // a landing or quick job that is not exclusive is none of its business
-  assertEq(marshal.exclusiveRefusal(xSpec(exclusive = false, landing = true)), None)
+  // a critical or quick job that is not exclusive is none of its business
+  assertEq(marshal.exclusiveRefusal(xSpec(exclusive = false, critical = true)), None)
 
 @test("an exclusive job weighs the whole unit budget, whatever units it gave, and keeps everything else of its spec")
 exclWeighsTheBudget()
@@ -697,7 +697,7 @@ exclSettlingShown()
   assertEq(listed(0).get("state").flatMap(v -> v.asString), Some("settling"))
   assertEq(listed(0).get("why").flatMap(v -> v.asString), Some("load"))
   // status says how many settle, apart from running and queued, and only when one does
-  assert(marshal.usageLine(u).contains("0 running, 0 queued, 1 settling, landing lane"), marshal.usageLine(u))
+  assert(marshal.usageLine(u).contains("0 running, 0 queued, 1 settling, no critical job"), marshal.usageLine(u))
   assert(!marshal.usageLine(Usage(0, 12, 0, 100, 0, 1, None, None)).contains("settling"))
   marshal.decodeReply(marshal.encodeReply(Reply.Using(u)).render).ok.get match
     Reply.Using(v) -> assertEq(v.settling, 1)

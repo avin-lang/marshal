@@ -41,7 +41,7 @@ data JobSpec(
     kind: string,
     units: int,
     memory: long,
-    landing: bool,
+    critical: bool,
     dir: string,
     deadlineMs: Option[long],
     cmd: Vector[string],
@@ -80,7 +80,7 @@ withSizing(s: JobSpec, units: int, asked: int) -> JobSpec =
     s.kind,
     units,
     s.memory,
-    s.landing,
+    s.critical,
     s.dir,
     s.deadlineMs,
     s.cmd,
@@ -179,11 +179,14 @@ data Request
 
 // The priority a queued job is given: a number (higher first, equal ones in arrival order, all
 // behind the urgent band), the back of the urgent band, or the low band behind every other job
-// (`LowBand`, low.avin). A number or `Urgent` takes a job out of the low band. `OneUp` and `OneDown`
+// (`LowBand`, low.avin). A number or `Urgent` takes a job out of the low band. `Critical` is the
+// highest priority, which a development job alone has: ahead of every job, the machine draining for
+// it; a number, `Urgent` or `LowBand` takes a job out of it. `OneUp` and `OneDown`
 // move it one place among the queued jobs of its own lane and band, which it never leaves
 // (control.avin's `moveOne`).
 data Priority
   Level(n: int)
+  Critical
   Urgent
   LowBand
   OneUp
@@ -221,7 +224,7 @@ startsOnly(a: Amendment) -> bool = a.units.isDefined || a.memory.isDefined || a.
 // Which jobs `kill` stops at once: those whose owner is `owner` and whose label contains `label`
 // (case ignored), only the queued (`queued`: queued, held, waiting
 // or waiting to retry) or only the running (`running`: running or paused), neither meaning both;
-// or, with `all`, every job. A landing job is left alone unless `includeLanding`. With `dryRun` the
+// or, with `all`, every job. A critical job is left alone unless `includeCritical`. With `dryRun` the
 // daemon only says which jobs it would stop (killmany.avin).
 data KillSelector(
     owner: Option[string] = None,
@@ -229,13 +232,13 @@ data KillSelector(
     queued: bool = false,
     running: bool = false,
     all: bool = false,
-    includeLanding: bool = false,
+    includeCritical: bool = false,
     dryRun: bool = false
 )
 
 // A job a `KillMany` stopped (`how` `killed`: it was running; `cancelled`: it had not started), or
 // with `dryRun` would stop (`would kill`, `would cancel`).
-data StoppedJob(id: long, how: string, label: string = "", landing: bool = false, exclusive: bool = false)
+data StoppedJob(id: long, how: string, label: string = "", critical: bool = false, exclusive: bool = false)
 
 // How a job ended. `DependencyFailed` cancels a job waiting for job `after`, which did not succeed.
 // `Quiet` is a job stopped because its log had no new output for `afterMs` (its quiet timeout).
@@ -334,7 +337,7 @@ data JobInfo(
     kind: string,
     units: int,
     memory: long,
-    landing: bool,
+    critical: bool,
     dir: string,
     cmd: Vector[string],
     state: string,
@@ -465,7 +468,7 @@ data Usage(
     memoryBudget: long,
     running: int,
     queued: int,
-    landing: Option[long],
+    critical: Option[long],
     takeSlot: Option[TakeSlotUse],
     rss: long = 0,
     machineMemory: long = 0,
@@ -554,7 +557,7 @@ private withMachine(u: Usage, m: (long, long, long, long, long, Pressure)) -> Us
     u.memoryBudget,
     u.running,
     u.queued,
-    u.landing,
+    u.critical,
     u.takeSlot,
     u.rss,
     u.machineMemory,
@@ -574,14 +577,15 @@ private withMachine(u: Usage, m: (long, long, long, long, long, Pressure)) -> Us
   )
 
 // What take-slot.zsh holds in the directory `dir` that marshal shares: units its runs hold, how many
-// of its runs wait, and whether one of them holds the landing lane. `units` is in quarters.
-data TakeSlotUse(dir: string, units: int, waiting: int, landing: bool)
+// of its runs wait, and whether one of them holds its land lock (takeslot.avin), which keeps a
+// critical job from starting. `units` is in quarters.
+data TakeSlotUse(dir: string, units: int, waiting: int, land: bool)
 
 // Why a queued job has not started: its units do not fit beside what runs, its memory does not, it
-// is a landing job and the lane is held, it is a landing job whose memory does not fit and it waits
+// is a critical job and another critical job runs (or take-slot's land lock is held), it is a critical job whose memory does not fit and it waits
 // for running jobs to free it while nothing else starts, it waits for what take-slot holds or for a
 // take-slot run ahead of it, it fits but starting it would delay job `id` at the head of the queue
-// (or a landing job `id` drains the machine), or it starts at the daemon's next look; or it is held,
+// (or a critical job `id` drains the machine), or it starts at the daemon's next look; or it is held,
 // or the whole queue is; or it is a quick job and the quick lane's slots are all taken; or the
 // development job `id` has waited past the bound and the machine drains for it (`DrainingFor`).
 // The job the machine drains for waits `Draining` too. An exclusive job waits `Emptying` while other
@@ -596,12 +600,12 @@ data TakeSlotUse(dir: string, units: int, waiting: int, landing: bool)
 // back by it, waiting or running alone, waits `ForAlone(id)`. A low job (low.avin) that cannot start
 // in spare room waits `LowWaits`. While marshal is reserved for an owner (control.avin's
 // `OwnerReserve`), a job of any other owner, not quick, waits `Reserved(owner)`. While a restart
-// waits for the running landing and exclusive jobs to end (`restart` with `wait`), a queued landing
+// waits for the running critical and exclusive jobs to end (`restart` with `wait`), a queued critical
 // or exclusive job waits `RestartWaits`.
 data Why
   NoUnits
   NoMemory
-  LaneBusy
+  CriticalBusy
   Draining
   ForTakeSlot
   Behind(id: long)
@@ -622,7 +626,7 @@ data Why
   Reserved(owner: string)
   RestartWaits
 
-// A queued job, its place in its lane's queue (from 1; landing jobs, quick jobs and development jobs
+// A queued job, its place in its lane's queue (from 1; critical jobs, quick jobs and development jobs
 // each have a queue), and why it waits.
 data QueuedJob(job: JobInfo, position: int, why: Why)
 
@@ -657,11 +661,11 @@ data Reply
   // What an amend changed, one `name old → new` line a setting, and advice for the amender as
   // `Submitted` gives it.
   Amended(changes: string, hint: string = "")
-  // The jobs a `KillMany` stopped, by id, and how many matching landing jobs it left alone.
-  KilledJobs(jobs: Vector[StoppedJob], skippedLanding: int = 0)
+  // The jobs a `KillMany` stopped, by id, and how many matching critical jobs it left alone.
+  KilledJobs(jobs: Vector[StoppedJob], skippedCritical: int = 0)
   // The jobs a `HoldMany` held or released, by id, the group a hold put them in ("" for a release),
-  // and how many matching landing jobs it left alone.
-  HeldJobs(ids: Vector[long], group: string = "", skippedLanding: int = 0)
+  // and how many matching critical jobs it left alone.
+  HeldJobs(ids: Vector[long], group: string = "", skippedCritical: int = 0)
   Done
   Failed(message: string)
   // A request about a job that has ended, which only a job that has not may be asked: refused, as
@@ -719,6 +723,11 @@ encodeRequest(Prioritize(id, Level(n))) = Json.obj(
   ("id", Json.num(id)),
   ("priority", Json.num(n))
 )
+encodeRequest(Prioritize(id, Critical)) = Json.obj(
+  ("op", Json.str("priority")),
+  ("id", Json.num(id)),
+  ("priority", Json.str("critical"))
+)
 encodeRequest(Prioritize(id, Urgent)) = Json.obj(
   ("op", Json.str("priority")),
   ("id", Json.num(id)),
@@ -764,7 +773,7 @@ private killSelectorMembers(s: KillSelector) -> Vector[(string, Json)]
   if s.queued then out += ("queued", Json.Bool(true))
   if s.running then out += ("running", Json.Bool(true))
   if s.all then out += ("all", Json.Bool(true))
-  if s.includeLanding then out += ("include_landing", Json.Bool(true))
+  if s.includeCritical then out += ("include_critical", Json.Bool(true))
   if s.dryRun then out += ("dry_run", Json.Bool(true))
   out.toVector
 
@@ -782,7 +791,7 @@ private decodeKillSelector(j: Json) -> Result[KillSelector, string]
     optional(j, "queued", v -> v.asBool, "a bool", false)?,
     optional(j, "running", v -> v.asBool, "a bool", false)?,
     optional(j, "all", v -> v.asBool, "a bool", false)?,
-    optional(j, "include_landing", v -> v.asBool, "a bool", false)?,
+    optional(j, "include_critical", v -> v.asBool, "a bool", false)?,
     optional(j, "dry_run", v -> v.asBool, "a bool", false)?
   )
   for why in killSelectorRefusal(s).toList do return Err(why)
@@ -796,7 +805,7 @@ private holdSelectorMembers(s: HoldSelector) -> Vector[(string, Json)]
   for k in s.kind.toList do out += ("kind", Json.str(k))
   for l in s.label.toList do out += ("label", Json.str(l))
   for g in s.group.toList do out += ("group", Json.str(g))
-  if s.includeLanding then out += ("include_landing", Json.Bool(true))
+  if s.includeCritical then out += ("include_critical", Json.Bool(true))
   out.toVector
 
 // A `hold_many` (`on`) or `release_many` request's selector.
@@ -816,7 +825,7 @@ private decodeHoldSelector(j: Json, on: bool) -> Result[HoldSelector, string]
     kind,
     label,
     group,
-    optional(j, "include_landing", v -> v.asBool, "a bool", false)?
+    optional(j, "include_critical", v -> v.asBool, "a bool", false)?
   )
   for why in holdSelectorRefusal(s, on).toList do return Err(why)
   Ok(s)
@@ -913,7 +922,7 @@ encodeSpec(s: JobSpec) -> Json = Json.Obj(
     ("units", unitsJson(s.units)),
     ("units_given", Json.Bool(s.unitsGiven)),
     ("mem", Json.num(s.memory)),
-    ("landing", Json.Bool(s.landing)),
+    ("critical", Json.Bool(s.critical)),
     ("dir", Json.str(s.dir)),
     ("deadline_ms", s.deadlineMs.map(d -> Json.num(d)).getOrElse(Json.Null)),
     ("cmd", strings(s.cmd)),
@@ -1039,7 +1048,7 @@ decodeSpec(j: Json) -> Result[JobSpec, string]
       field(j, "kind", v -> v.asString, "a string")?,
       field(j, "units", quartersOf, unitsWanted)?,
       field(j, "mem", v -> v.asLong, "a whole number")?,
-      optional(j, "landing", v -> v.asBool, "a bool", false)?,
+      criticalOf(j)?,
       field(j, "dir", v -> v.asString, "a string")?,
       optional(j, "deadline_ms", someLong, "a whole number", None)?,
       cmd,
@@ -1102,6 +1111,29 @@ private stringPairs(j: Json) -> Option[Vector[(string, string)]] = j.asMembers m
   Some(ms) if ms.forall(m -> m.1.asString.isDefined) -> Some(ms.map(m -> (m.0, m.1.asString.get)))
   _ -> None
 
+// The member marshal 0.4 wrote where `critical` is written now, when the critical priority was its
+// landing lane: its saved state and its event log have it, and a daemon or a client of that version
+// sends it. It is read wherever `critical` is, and never written.
+val LegacyCritical: string = "landing"
+
+// Whether the object `j` (a job's spec, a listed job, an event) says its job is critical: by
+// `critical`, or by the `landing` of marshal 0.4; a job that says neither is not.
+criticalOf(j: Json) -> Result[bool, string]
+  val now = optional(j, "critical", v -> v.asBool, "a bool", false)?
+  val before = optional(j, LegacyCritical, v -> v.asBool, "a bool", false)?
+  Ok(now || before)
+
+// Whether an event says its job is critical, as `criticalOf` reads it; an event that says it badly
+// says nothing.
+saysCritical(ev: Json) -> bool = criticalOf(ev).ok.getOrElse(false)
+
+// The id of the critical job that runs, as a status says it (`critical`, or the `landing` of a
+// daemon of marshal 0.4); None while none runs.
+private criticalJob(j: Json) -> Result[Option[long], string]
+  val now = optional(j, "critical", someLong, "a whole number", None)?
+  if now.isDefined then return Ok(now)
+  optional(j, LegacyCritical, someLong, "a whole number", None)
+
 private someLong(j: Json) -> Option[Option[long]] = j.asLong.map(n -> Some(n))
 private wholeNumber(j: Json) -> Option[long] = j.asLong
 
@@ -1154,7 +1186,7 @@ decodeRequest(text: string) -> Result[Request, string]
     "priority" -> Ok(
       Prioritize(
         field(j, "id", v -> v.asLong, "a whole number")?,
-        field(j, "priority", priorityOf, "a whole number, \"urgent\", \"low\", \"up\" or \"down\"")?
+        field(j, "priority", priorityOf, "a whole number, \"critical\", \"urgent\", \"low\", \"up\" or \"down\"")?
       )
     )
     "kill_many" -> Ok(KillMany(decodeKillSelector(j)?))
@@ -1171,6 +1203,7 @@ decodeRequest(text: string) -> Result[Request, string]
     other -> Err(s"no such request: `$other`")
 
 private priorityOf(j: Json) -> Option[Priority] = j.asString match
+  Some("critical") -> Some(Critical)
   Some("urgent") -> Some(Urgent)
   Some("low") -> Some(LowBand)
   Some("up") -> Some(OneUp)
@@ -1208,7 +1241,7 @@ encodeJob(i: JobInfo) -> Json = Json.Obj(
     ("kind", Json.str(i.kind)),
     ("units", unitsJson(i.units)),
     ("mem", Json.num(i.memory)),
-    ("landing", Json.Bool(i.landing)),
+    ("critical", Json.Bool(i.critical)),
     ("dir", Json.str(i.dir)),
     ("cmd", strings(i.cmd)),
     ("state", Json.str(i.state)),
@@ -1326,7 +1359,7 @@ decodeJob(j: Json) -> Result[JobInfo, string]
       field(j, "kind", v -> v.asString, "a string")?,
       field(j, "units", quartersOf, unitsWanted)?,
       memory,
-      field(j, "landing", v -> v.asBool, "a bool")?,
+      criticalOf(j)?,
       field(j, "dir", v -> v.asString, "a string")?,
       field(j, "cmd", stringVector, "an array of strings")?,
       field(j, "state", v -> v.asString, "a string")?,
@@ -1414,7 +1447,7 @@ encodeTakeSlot(t: TakeSlotUse) -> Json = Json.obj(
   ("dir", Json.str(t.dir)),
   ("units", unitsJson(t.units)),
   ("waiting", Json.num(t.waiting)),
-  ("landing", Json.Bool(t.landing))
+  ("land", Json.Bool(t.land))
 )
 
 private decodeTakeSlot(j: Json) -> Result[Option[TakeSlotUse], string]
@@ -1425,7 +1458,13 @@ private decodeTakeSlot(j: Json) -> Result[Option[TakeSlotUse], string]
         field(j, "dir", v -> v.asString, "a string")?,
         field(j, "units", quartersOf, unitsWanted)?,
         field(j, "waiting", v -> v.asInt, "an int")?,
-        field(j, "landing", v -> v.asBool, "a bool")?
+        optional(j, "land", v -> v.asBool, "a bool", false)? || optional(
+          j,
+          LegacyCritical,
+          v -> v.asBool,
+          "a bool",
+          false
+        )?
       )
     )
   )
@@ -1444,7 +1483,7 @@ statusJson(u: Usage, jobs: Vector[JobInfo], whys: Vector[(long, Why)] = []) -> J
     ("rss", Json.num(u.rss)),
     ("mem_held", Json.num(u.held)),
     ("machine_mem", Json.num(u.machineMemory)),
-    ("landing", u.landing.map(id -> Json.num(id)).getOrElse(Json.Null)),
+    ("critical", u.critical.map(id -> Json.num(id)).getOrElse(Json.Null)),
     ("take_slot", u.takeSlot.map(encodeTakeSlot).getOrElse(Json.Null)),
     ("queue_held", Json.Bool(u.queueHeld)),
     ("quick", Json.num(u.quick)),
@@ -1490,13 +1529,13 @@ encodeReply(Amended(changes, hint)) = Json.Obj(
 encodeReply(KilledJobs(jobs, skipped)) = Json.obj(
   ("ok", Json.Bool(true)),
   ("stopped", Json.Arr(jobs.map(stoppedMembers))),
-  ("skipped_landing", Json.num(skipped))
+  ("skipped_critical", Json.num(skipped))
 )
 encodeReply(HeldJobs(ids, group, skipped)) = Json.obj(
   ("ok", Json.Bool(true)),
   ("held_ids", Json.Arr(ids.map(id -> Json.num(id)))),
   ("group", Json.str(group)),
-  ("skipped_landing", Json.num(skipped))
+  ("skipped_critical", Json.num(skipped))
 )
 encodeReply(Done) = Json.obj(("ok", Json.Bool(true)))
 encodeReply(Failed(message)) = Json.obj(("ok", Json.Bool(false)), ("error", Json.str(message)))
@@ -1510,7 +1549,7 @@ private stoppedMembers(s: StoppedJob) -> Json = Json.obj(
   ("id", Json.num(s.id)),
   ("how", Json.str(s.how)),
   ("label", Json.str(s.label)),
-  ("landing", Json.Bool(s.landing)),
+  ("critical", Json.Bool(s.critical)),
   ("exclusive", Json.Bool(s.exclusive))
 )
 
@@ -1519,7 +1558,7 @@ private decodeStopped(j: Json) -> Result[StoppedJob, string] = Ok(
     field(j, "id", v -> v.asLong, "a whole number")?,
     field(j, "how", v -> v.asString, "a string")?,
     optional(j, "label", v -> v.asString, "a string", "")?,
-    optional(j, "landing", v -> v.asBool, "a bool", false)?,
+    optional(j, "critical", v -> v.asBool, "a bool", false)?,
     optional(j, "exclusive", v -> v.asBool, "a bool", false)?
   )
 )
@@ -1536,7 +1575,7 @@ private usageMembers(u: Usage) -> Vector[(string, Json)] = Json.obj(
   ("machine_mem", Json.num(u.machineMemory)),
   ("running", Json.num(u.running)),
   ("queued", Json.num(u.queued)),
-  ("landing", u.landing.map(id -> Json.num(id)).getOrElse(Json.Null)),
+  ("critical", u.critical.map(id -> Json.num(id)).getOrElse(Json.Null)),
   ("take_slot", u.takeSlot.map(encodeTakeSlot).getOrElse(Json.Null)),
   ("queue_held", Json.Bool(u.queueHeld)),
   ("quick", Json.num(u.quick)),
@@ -1585,12 +1624,12 @@ decodeReply(text: string) -> Result[Reply, string]
     val items = field(j, "stopped", v -> v.asVector, "an array")?
     val jobs = Buffer[StoppedJob]()
     for item in items do jobs += decodeStopped(item)?
-    return Ok(KilledJobs(jobs.toVector, optional(j, "skipped_landing", v -> v.asInt, "an int", 0)?))
+    return Ok(KilledJobs(jobs.toVector, optional(j, "skipped_critical", v -> v.asInt, "an int", 0)?))
   if j.has("held_ids") then return Ok(
     HeldJobs(
       field(j, "held_ids", longVector, "an array of job ids")?,
       optional(j, "group", v -> v.asString, "a string", "")?,
-      optional(j, "skipped_landing", v -> v.asInt, "an int", 0)?
+      optional(j, "skipped_critical", v -> v.asInt, "an int", 0)?
     )
   )
   if j.has("event") then return Ok(Streamed(j("event")))
@@ -1615,7 +1654,7 @@ decodeReply(text: string) -> Result[Reply, string]
             field(j, "mem_budget", v -> v.asLong, "a whole number")?,
             field(j, "running", v -> v.asInt, "an int")?,
             field(j, "queued", v -> v.asInt, "an int")?,
-            optional(j, "landing", someLong, "a whole number", None)?,
+            criticalJob(j)?,
             decodeTakeSlot(j.get("take_slot").getOrElse(Json.Null))?,
             optional(j, "rss", wholeNumber, "a whole number", 0)?,
             optional(j, "machine_mem", wholeNumber, "a whole number", 0)?,
@@ -1649,7 +1688,7 @@ decodeReply(text: string) -> Result[Reply, string]
 whyWord(w: Why) -> string
 whyWord(NoUnits) = "units"
 whyWord(NoMemory) = "memory"
-whyWord(LaneBusy) = "lane"
+whyWord(CriticalBusy) = "critical-busy"
 whyWord(Draining) = "draining"
 whyWord(ForTakeSlot) = "take-slot"
 whyWord(Behind(_)) = "behind"
@@ -1716,7 +1755,8 @@ private decodeWhy(j: Json) -> Result[Why, string]
   field(j, "waits", v -> v.asString, "a string")? match
     "units" -> Ok(NoUnits)
     "memory" -> Ok(NoMemory)
-    "lane" -> Ok(LaneBusy)
+    // `lane` is what a daemon of marshal 0.4 says of a job waiting for its landing lane
+    "critical-busy" | "lane" -> Ok(CriticalBusy)
     "draining" -> Ok(Draining)
     "take-slot" -> Ok(ForTakeSlot)
     "behind" -> Ok(Behind(field(j, "behind", v -> v.asLong, "a whole number")?))
@@ -1756,7 +1796,7 @@ encodeOverview(o: Overview) -> Json = Json.Obj(
     ("rss", Json.num(o.usage.rss)),
     ("mem_held", Json.num(o.usage.held)),
     ("machine_mem", Json.num(o.usage.machineMemory)),
-    ("landing", o.usage.landing.map(id -> Json.num(id)).getOrElse(Json.Null)),
+    ("critical", o.usage.critical.map(id -> Json.num(id)).getOrElse(Json.Null)),
     ("take_slot", o.usage.takeSlot.map(encodeTakeSlot).getOrElse(Json.Null)),
     ("queue_held", Json.Bool(o.usage.queueHeld)),
     ("quick", Json.num(o.usage.quick)),
@@ -1790,7 +1830,7 @@ decodeOverview(j: Json) -> Result[Overview, string]
           field(j, "mem_budget", v -> v.asLong, "a whole number")?,
           running.length,
           queued.filter(q -> !settling(q.job)).length,
-          optional(j, "landing", someLong, "a whole number", None)?,
+          criticalJob(j)?,
           decodeTakeSlot(j.get("take_slot").getOrElse(Json.Null))?,
           optional(j, "rss", wholeNumber, "a whole number", 0)?,
           optional(j, "machine_mem", wholeNumber, "a whole number", 0)?,

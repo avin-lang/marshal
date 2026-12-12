@@ -58,7 +58,7 @@ data JobType(
     about: string,
     params: Vector[Param],
     kind: string,
-    landing: bool,
+    critical: bool,
     units: int,
     memory: long,
     deadlineMs: Option[long],
@@ -85,7 +85,8 @@ val Builtins: Vector[string] = ["dir", "work", "run_dir", "head", "pass"]
 val JobOptions: Vector[string] = ["dir", "deadline", "quiet-timeout", "units", "mem", "label", "help", "submit"]
 
 private val TypeKeys: Vector[string] = [
-  "about", "kind", "lane", "units", "mem", "deadline", "params", "bisect", "steps", "land", "fail_map", "cleanup"
+  "about", "kind", "lane", "priority", "units", "mem", "deadline", "params", "bisect", "steps", "land", "fail_map",
+  "cleanup"
 ]
 
 private val ParamKeys: Vector[string] = ["type", "repeat", "required", "positional", "default", "choices", "about"]
@@ -115,10 +116,15 @@ parseJobType(name: string, file: string, text: string) -> Result[JobType, string
   val about = optText(j, "about", "the type")?.getOrElse("")
   val kind = optText(j, "kind", "the type")?.getOrElse(name)
   if kind.isEmpty then return Err("`kind` is a word, not empty")
-  val landing = optText(j, "lane", "the type")?.getOrElse("dev") match
-    "dev" -> false
-    "landing" -> true
-    other -> return Err(s"`lane` is \"dev\" or \"landing\", not \"$other\"")
+  // a type runs in the development lane; the lane marshal 0.4 called `landing` is the critical priority
+  optText(j, "lane", "the type")?.getOrElse(DevLane) match
+    "dev" -> ()
+    "landing" -> return Err("`\"lane\": \"landing\"` is gone: use `\"priority\": \"critical\"`")
+    other -> return Err(s"`lane` is \"dev\", not \"$other\"")
+  val critical = optText(j, "priority", "the type")?.getOrElse("normal") match
+    "normal" -> false
+    "critical" -> true
+    other -> return Err(s"`priority` is \"normal\" or \"critical\", not \"$other\"")
   val units = j.get("units") match
     None -> wholeUnits(1)
     Some(v) -> quartersOf(v).filter(n -> n >= 0) match
@@ -163,7 +169,7 @@ parseJobType(name: string, file: string, text: string) -> Result[JobType, string
   for s in land ++ failMap.toVector ++ cleanup
     checkTransition(s, s.onSuccess, "on_success", AfterGate, false, false)?
     checkTransition(s, s.onFailure, "on_failure", AfterGate, false, false)?
-  Ok(JobType(name, file, about, params, kind, landing, units, memory, deadline, bisect, steps, land, failMap, cleanup))
+  Ok(JobType(name, file, about, params, kind, critical, units, memory, deadline, bisect, steps, land, failMap, cleanup))
 
 // Refuses a key of the object `j` that is not among `keys`, which is most often a misspelling.
 private onlyKeys(j: Json, what: string, keys: Vector[string]) -> Result[unit, string]
@@ -494,7 +500,7 @@ typeHelp(t: JobType) -> string
   val positional = t.params.find(p -> p.positional).map(p -> s" [<${p.name}>...]").getOrElse("")
   lines += s"usage: marshal run-type ${t.name} [options]$positional"
   if t.about.nonEmpty then lines += "\n" + t.about
-  lines += s"\nFrom ${t.file}. Runs as a job of kind `${t.kind}` in the ${if t.landing then "landing lane" else s"development lane, ${formatUnits(t.units)} units"}."
+  lines += s"\nFrom ${t.file}. Runs as a job of kind `${t.kind}`${if t.critical then ", critical" else s" in the development lane, ${formatUnits(t.units)} units"}."
   if t.params.nonEmpty then lines += "\nParameters:"
   for p in t.params
     val value = if p.kind == "bool" then "" else s" <${p.kind}>"
@@ -508,5 +514,5 @@ typeHelp(t: JobType) -> string
     )
     val note = if notes.isEmpty then "" else s" (${notes.mkString("; ")})"
     lines += s"  --${p.name}$value".padEnd(28, ' ') + p.about + note
-  lines += "\nOptions of run-type: --dir <d>, --deadline <t>, --quiet-timeout <t>, --units <n>, --units-exact, --mem <size>, --label <text>, --quick, --low (spare room only; not with a landing type), --submit (print the job's id and do not wait)."
+  lines += "\nOptions of run-type: --dir <d>, --deadline <t>, --quiet-timeout <t>, --units <n>, --units-exact, --mem <size>, --label <text>, --quick, --low (spare room only; not with a critical type), --submit (print the job's id and do not wait)."
   lines.mkString("\n")

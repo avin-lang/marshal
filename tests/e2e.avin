@@ -153,12 +153,12 @@ eventsOf(home: string, id: long) -> Vector[string] =
   events(home).filter(e -> e("id").asLong == Some(id)).map(e -> e("event").asString.get)
 
 // The most jobs running at once, by the order the daemon recorded them starting and ending.
-mostAtOnce(home: string, landing: bool) -> int
+mostAtOnce(home: string, critical: bool) -> int
   var now = 0
   var most = 0
   val started = MutableSet[long]()
   for e in events(home)
-    if e("landing").asBool != Some(landing) then continue
+    if e("critical").asBool != Some(critical) then continue
     val id = e("id").asLong.get
     e("event").asString.get match
       "started" ->
@@ -248,8 +248,8 @@ logHeaderOnce()
   assert(text.startsWith(marshal.LogHeaderMark + "1, "), text)
   assertEq(text.lines.filter(l -> l.startsWith(marshal.LogHeaderMark)).toVector.length, 1)
   assertEq(logOf(home, 1), "run\nmarshal: attempt 2 of 2\nrun\n")
-  // a landing job is not niced, so marshal itself cannot start it
-  assertEq(m(home, "run", "--landing", "--", "no-such-program-marshal").code, 127)
+  // a critical job is not niced, so marshal itself cannot start it
+  assertEq(m(home, "run", "--critical", "--", "no-such-program-marshal").code, 127)
   assert(headerOf(home, 2).startsWith(marshal.LogHeaderMark + "2, "), headerOf(home, 2))
   assert(logOf(home, 2).startsWith("marshal: could not start"), logOf(home, 2))
   cleanUp(home)
@@ -272,12 +272,12 @@ signalStatus()
   assert(r.out.contains("ended by signal 9"), r.out)
   cleanUp(home)
 
-@test("a program that is not there exits 127, niced or in the landing lane")
+@test("a program that is not there exits 127, niced or in the critical lane")
 missingProgram()
   val home = newHome()
   assertEq(m(home, "run", "--", "no-such-program-marshal").code, 127)
-  val landing = m(home, "run", "--landing", "--", "no-such-program-marshal")
-  assertEq(landing.code, 127)
+  val critical = m(home, "run", "--critical", "--", "no-such-program-marshal")
+  assertEq(critical.code, 127)
   assert(fs.readText(s"$home/jobs/2.log").ok.get.contains("could not start"))
   cleanUp(home)
 
@@ -364,23 +364,23 @@ memoryHoldsBack()
   assert(refused.out.contains("of memory"), refused.out)
   cleanUp(home)
 
-@test("a landing job jumps the queue and starts whatever units the others hold")
-landingJumps()
+@test("a critical job jumps the queue and starts whatever units the others hold")
+criticalJumps()
   val home = newHome("{\"units\": 1}")
   val busy = submitted(home, "--", "sleep", "1")
   val queued = submitted(home, "--", "sleep", "0.1")
-  val landing = submitted(home, "--landing", "--", "sleep", "0.2")
-  assertEq(m(home, "wait", landing.toString()).code, 0)
+  val critical = submitted(home, "--critical", "--", "sleep", "0.2")
+  assertEq(m(home, "wait", critical.toString()).code, 0)
   assertEq(m(home, "wait", queued.toString()).code, 0)
-  assert(at(home, landing, "started") < at(home, busy, "finished"))
+  assert(at(home, critical, "started") < at(home, busy, "finished"))
   assert(at(home, busy, "finished") < at(home, queued, "started"))
   cleanUp(home)
 
-@test("only one landing job runs at a time")
-oneLanding()
+@test("only one critical job runs at a time")
+oneCritical()
   val home = newHome()
-  val a = submitted(home, "--landing", "--", "sleep", "0.3")
-  val b = submitted(home, "--landing", "--", "sleep", "0.1")
+  val a = submitted(home, "--critical", "--", "sleep", "0.3")
+  val b = submitted(home, "--critical", "--", "sleep", "0.1")
   assertEq(m(home, "wait", b.toString()).code, 0)
   assert(at(home, a, "finished") < at(home, b, "started"))
   assertEq(mostAtOnce(home, true), 1)
@@ -923,7 +923,7 @@ listAndStatus()
   assert(rows.exists(r -> r.startsWith(s"$queued ") && r.contains("queued")), ls.out)
   assert(rows.exists(r -> r.startsWith("1 ") && r.contains("exit 0")), ls.out)
   val status = m(home, "status")
-  assert(status.out.contains("units 3/4, memory 2G/8G, 1 running, 1 queued, landing lane free"), status.out)
+  assert(status.out.contains("units 3/4, memory 2G/8G, 1 running, 1 queued, no critical job"), status.out)
   cleanUp(home)
 
 @test("a command line marshal does not know is refused with the usage")
@@ -974,8 +974,8 @@ helpAmongArguments()
   val home = newHome()
   for args in [
     ["run", "--kind", "test", "--help"],
-    ["submit", "--landing", "-h"],
-    ["run", "--landing", "--units", "2", "--help"],
+    ["submit", "--critical", "-h"],
+    ["run", "--critical", "--units", "2", "--help"],
     ["tail", "7", "-f", "--help"],
     ["tail", "-h", "7"],
     ["status", "--json", "-h"],
@@ -997,7 +997,7 @@ helpOfAll()
     assert(r.err == "", args.mkString(" "))
     assert(r.out.startsWith("usage: marshal <command> [options]"), r.out)
     for name in commandNames do assert(r.out.contains(s"marshal $name"), s"$name missing: ${r.out}")
-    assert(r.out.contains("--landing"), r.out)
+    assert(r.out.contains("--critical"), r.out)
   val _ = fs.removeDirAll(home)
 
 @test("a bare `marshal` prints the usage on standard error and exits 2, with nothing on standard output")
@@ -1036,11 +1036,13 @@ helpOptionsOnlyWhereTheyApply()
   val home = newHome()
   for name in ["submit", "run"] do
     val r = split(home, name, "--help")
-    for flag in ["--kind", "--units", "--mem", "--landing", "--dir", "--deadline"] do
+    for flag in ["--kind", "--units", "--mem", "--critical", "--dir", "--deadline"] do
       assert(r.out.contains(flag), s"$name: $flag missing")
   val ls = split(home, "ls", "--help").out
   assert(ls.contains("--kind"), ls)
-  for flag in ["--units", "--mem", "--landing", "--deadline"] do
+  // --critical is a filter of ls too: the critical jobs
+  assert(ls.contains("  --critical        the critical jobs"), ls)
+  for flag in ["--units", "--mem", "--urgent", "--deadline"] do
     assert(!ls.contains(flag), s"ls: $flag listed")
   val _ = fs.removeDirAll(home)
 
@@ -1176,7 +1178,7 @@ staleIgnored()
     fs.createDir(d + "/" + lock).ok.get
     fs.writeText(d + s"/$lock/pid", NoProcess.toString()).ok.get
   assertEq(m(home, "run", "--units", "4", "--", "true").code, 0)
-  assertEq(m(home, "run", "--landing", "--", "true").code, 0)
+  assertEq(m(home, "run", "--critical", "--", "true").code, 0)
   assertEq(held(home), [])
   assertEq(tickets(home), [])
   for lock in ["build.lock", "land.lock", "slot-units.mutex"] do assert(!fs.exists(d + "/" + lock), lock)
@@ -1208,8 +1210,8 @@ registration()
   assertEq(m(home, "kill", id.toString()).code, 0)
   m(home, "wait", id.toString())
   assertEq(held(home), [])
-  // a landing job holds land.lock instead, and registers no units with take-slot
-  val land = submitted(home, "--landing", "--", "sleep", "60")
+  // a critical job holds land.lock instead, and registers no units with take-slot
+  val land = submitted(home, "--critical", "--", "sleep", "60")
   assert(within(2000, () -> started(home, land)))
   assertEq(fs.readText(slots(home) + "/land.lock/pid").ok.get.trim, pidOf(home, land).toString())
   assertEq(held(home), [])
@@ -1217,7 +1219,7 @@ registration()
   m(home, "wait", land.toString())
   assert(!fs.exists(slots(home) + "/land.lock"))
   // a program that cannot start leaves neither behind
-  assertEq(m(home, "run", "--landing", "--", "/no/such/program").code, 127)
+  assertEq(m(home, "run", "--critical", "--", "/no/such/program").code, 127)
   assertEq(m(home, "run", "--", "/no/such/program").code, 127)
   assert(!fs.exists(slots(home) + "/land.lock"))
   assertEq(held(home), [])
@@ -1292,29 +1294,29 @@ takeSlotTicketHoldsMarshal()
   stopSleeper(waiter)
   cleanUp(home)
 
-@test("a take-slot landing keeps marshal's landing job waiting until it ends")
-takeSlotLandingFirst()
+@test("a take-slot critical keeps marshal's critical job waiting until it ends")
+takeSlotCriticalFirst()
   val home = newHome()
   val run = takeSlot(home, [("LANDING", "1")], "sleep", "60")
   assert(within(5000, () -> fs.readText(slots(home) + "/land.lock/pid").ok.exists(t -> t.trim == run.pid.toString())))
-  val id = submitted(home, "--landing", "--", "true")
+  val id = submitted(home, "--critical", "--", "true")
   threads.sleep(millis(4000))
-  assert(!started(home, id), "two landings at once")
+  assert(!started(home, id), "two criticals at once")
   val _ = process.signal(run.pid, 15)
   assert(within(10000, () -> ended(home, id)))
   assert(!fs.exists(slots(home) + "/land.lock"))
   cleanUp(home)
 
-@test("marshal's landing job keeps a take-slot landing waiting until it ends")
-marshalLandingFirst()
+@test("marshal's critical job keeps a take-slot critical waiting until it ends")
+marshalCriticalFirst()
   val home = newHome()
-  val id = submitted(home, "--landing", "--", "sleep", "60")
+  val id = submitted(home, "--critical", "--", "sleep", "60")
   assert(within(2000, () -> started(home, id)))
   val run = takeSlot(home, [("LANDING", "1")], "touch", "marker")
   threads.sleep(millis(3000))
-  assert(!fs.exists(home + "/marker"), "two landings at once")
+  assert(!fs.exists(home + "/marker"), "two criticals at once")
   m(home, "kill", id.toString())
-  assert(within(25000, () -> run.code.load() == 0), "take-slot's landing never followed")
+  assert(within(25000, () -> run.code.load() == 0), "take-slot's critical never followed")
   assert(fs.exists(home + "/marker"))
   cleanUp(home)
 

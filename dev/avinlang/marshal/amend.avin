@@ -5,35 +5,84 @@ module dev.avinlang.marshal
 // has not started (queued, held, waiting for others, waiting to retry) may change its deadline,
 // units, memory, label, retries, quiet timeout, the jobs it waits for and its lane; a running one
 // only its deadline, label, retries and quiet timeout, since it was admitted on its units, memory
-// and lane. Its command, directory and environment are never amended: they make a different job.
+// and lane. A job's priority is not a setting of `amend`: `marshal priority` places it (the daemon's
+// `prioritize`, which sizes a job that becomes critical, or stops being it, through `amendedSpec`). Its command, directory and environment are never amended: they make a different job.
 // The daemon applies an amendment (daemon.avin's `amend`); what is decided here is pure.
 import dev.avinlang.json.Json
 
 // The lanes a job may be amended into, as `--lane` names them: the development lane (none of the
-// others), the quick lane, the landing lane and the exclusive one.
+// others), the quick lane and the exclusive one. A lane says how a job runs; when it starts is its
+// priority, and a critical job is a development job.
 val DevLane: string = "dev"
 val QuickLaneName: string = "quick"
-val LandingLaneName: string = "landing"
 val ExclusiveLane: string = "exclusive"
-val LaneNames: Vector[string] = [DevLane, QuickLaneName, LandingLaneName, ExclusiveLane]
+val LaneNames: Vector[string] = [DevLane, QuickLaneName, ExclusiveLane]
 
 // The lane of a job of `s`.
-laneOf(s: JobSpec) -> string =
-  if s.exclusive then ExclusiveLane elif s.landing then LandingLaneName elif s.quick then QuickLaneName else DevLane
+laneOf(s: JobSpec) -> string = if s.exclusive then ExclusiveLane elif s.quick then QuickLaneName else DevLane
 
-// The lane an option of `amend` moves a job into (`--quick`, `--landing`, `--exclusive`, `--dev`),
-// or None for any other word.
+// The lane an option of `amend` moves a job into (`--quick`, `--exclusive`, `--dev`), or None for
+// any other word.
 laneOption(option: string) -> Option[string] = option match
   "--dev" -> Some(DevLane)
   "--quick" -> Some(QuickLaneName)
-  "--landing" -> Some(LandingLaneName)
   "--exclusive" -> Some(ExclusiveLane)
   _ -> None
 
-// The lane `--lane <name>` names, or why it names none.
+// The lane `--lane <name>` names, or why it names none. The lane marshal 0.4 called `landing` is
+// refused by its own line (`goneLane`).
 laneNamed(name: string) -> Result[string, string] =
   if LaneNames.contains(name) then Ok(name) else Err(
-    s"`--lane $name`: a lane is ${LaneNames.mkString(", ")}"
+    goneLane(name).getOrElse(s"`--lane $name`: a lane is ${LaneNames.mkString(", ")}")
+  )
+
+// The spellings marshal 0.4 had for what is now the critical priority, each refused with one line
+// that names what replaced it: the option of `submit`, `run`, `run-type`, `train` and `rerun`, the
+// one of `kill` and `hold`, the lane of `amend --lane` and `ls --lane`, and the condition of `wait`
+// and `events`.
+val GoneOption: string = "--landing"
+val GoneInclude: string = "--include-landing"
+val GoneLaneName: string = "landing"
+val GoneCondition: string = "landing-done"
+
+// Why the option `word` is refused where a job is submitted, or None for any other word.
+goneOption(word: string) -> Option[string] =
+  if word == GoneOption then Some(s"$GoneOption is gone: use --critical") else None
+
+// Why the option `word` is refused by `kill` and `hold`, or None for any other word.
+goneInclude(word: string) -> Option[string] =
+  if word == GoneInclude then Some(s"$GoneInclude is gone: use --include-critical") else None
+
+// Why the option `word` is refused by `amend`, or None for any other word. A job is made critical
+// by `priority`, as it is made urgent or low.
+goneAmendOption(word: string) -> Option[string] =
+  if word == GoneOption then Some(s"$GoneOption is gone: use `marshal priority <id> --critical`") else None
+
+// Why the lane `name` is refused by `amend --lane`, or None for any other name.
+goneLane(name: string) -> Option[string] =
+  if name == GoneLaneName then Some(
+    s"the $GoneLaneName lane is gone: use `marshal priority <id> --critical`"
+  ) else None
+
+// Why the lane `name` is refused by `ls --lane`, or None for any other name.
+goneLaneFilter(name: string) -> Option[string] =
+  if name == GoneLaneName then Some(s"the $GoneLaneName lane is gone: use `marshal ls --critical`") else None
+
+// Why the condition `name` is refused by `wait` and `events`, or None for any other name.
+goneCondition(name: string) -> Option[string] =
+  if name == GoneCondition then Some(s"$GoneCondition is gone: use critical-done") else None
+
+// Why job `id`, critical where `critical`, cannot move into `lane`, or None where it can: a critical
+// job is a development job, as `submit` has it (`quickRefusal`, `exclusiveRefusal`).
+criticalLaneRefusal(id: long, critical: bool, lane: string) -> Option[string] =
+  if !critical || lane == DevLane then None else Some(
+    s"job $id is critical, and a critical job is not $lane: `marshal priority $id 0` makes it a normal job first"
+  )
+
+// Why job `id`, in the `lane` lane, cannot become critical, or None where it can.
+criticalMoveRefusal(id: long, lane: string) -> Option[string] =
+  if lane == DevLane then None else Some(
+    s"job $id is ${if lane == ExclusiveLane then "an exclusive" else "a quick"} job: only a development job is critical"
   )
 
 // Why job `id`, in the low band (`low`), cannot move into `lane`, or None where it can: a low job is
@@ -95,14 +144,19 @@ pastDeadline(id: long, deadlineMs: long, ranMs: long) -> Option[string] =
 // The spec of a job amended so, its deadline being `deadline` where the amendment gives one: what
 // was given changes as `submit` would have had it given (`--units` is given units, `--mem` given
 // memory), and what it asked for is weighed again by the daemon (`sizeFor`). A new lane sets the
-// lane's flags. A job leaving the exclusive lane loses its quiet load, a condition of that lane
+// lane's flags, and `critical` says whether the job is critical afterwards (`priority` changes it;
+// `amendedSpec` keeps what the job is). A job leaving the exclusive lane loses its quiet load, a condition of that lane
 // alone, and the units it weighed there (the whole budget): it weighs `--units` given with the move,
 // or what a job that gave none weighs, since `submit` kept no units it gave beside `--exclusive`. A
-// job leaving the development lane leaves the low band, which only that lane has. A deadline that is
+// job leaving the development lane leaves the low band, which only that lane has, as does one that
+// becomes critical. A deadline that is
 // its job type's own gives way to the quick lane's cap: entering the lane with one over the cap, the
 // job has none of its own, as `run-type --quick` submits it; an amended deadline is no longer its
 // type's. `--quick-anyway` stays with the job while it is quick.
-amendedSpec(s: JobSpec, a: Amendment, deadline: Option[long]) -> JobSpec
+amendedSpec(s: JobSpec, a: Amendment, deadline: Option[long]) -> JobSpec = amendedAs(s, a, deadline, s.critical)
+
+// `amendedSpec` for a job that is critical afterwards where `critical`, and not where not.
+amendedAs(s: JobSpec, a: Amendment, deadline: Option[long], critical: bool) -> JobSpec
   val lane = a.lane.getOrElse(laneOf(s))
   val leavesExclusive = s.exclusive && lane != ExclusiveLane
   val typeGivesWay = lane == QuickLaneName && deadline.isEmpty && s.deadlineOfType && s.deadlineMs.exists(
@@ -112,7 +166,7 @@ amendedSpec(s: JobSpec, a: Amendment, deadline: Option[long]) -> JobSpec
     s.kind,
     a.units.getOrElse(s.units),
     a.memory.getOrElse(s.memory),
-    lane == LandingLaneName,
+    critical,
     s.dir,
     if deadline.isDefined then deadline elif typeGivesWay then None else s.deadlineMs,
     s.cmd,
@@ -133,7 +187,7 @@ amendedSpec(s: JobSpec, a: Amendment, deadline: Option[long]) -> JobSpec
     s.owner,
     s.unitsExact,
     if a.units.isDefined || leavesExclusive then 0 else s.unitsAsked,
-    s.low && lane == DevLane,
+    s.low && lane == DevLane && !critical,
     s.memExact,
     s.deadlineOfType && deadline.isEmpty && !typeGivesWay,
     lane == QuickLaneName && (s.quickAnyway || a.quickAnyway)
@@ -168,6 +222,13 @@ changesOf(before: JobSpec, after: JobSpec, beforeMs: long, afterMs: long) -> Vec
     Json.str(laneOf(after)),
     laneOf(before),
     laneOf(after)
+  )
+  if before.critical != after.critical then out += Change(
+    "critical",
+    Json.Bool(before.critical),
+    Json.Bool(after.critical),
+    if before.critical then "yes" else "no",
+    if after.critical then "yes" else "no"
   )
   if before.quietLoad != after.quietLoad then out += Change(
     "quiet_load",
@@ -260,6 +321,10 @@ private optionName(name: string) -> string = name match
 
 // The options of `submit` that `amend` does not take, and why: a band, or what makes a different job.
 amendRefusal(option: string) -> Option[string] = option match
+  "--landing" -> goneAmendOption(option)
+  "--critical" -> Some(
+    "`--critical` is a priority, which amend does not change: `marshal priority <id> --critical` makes a queued job critical"
+  )
   "--urgent" -> Some(
     "`--urgent` is a band, which amend does not change: `marshal priority <id> --urgent` moves a queued job ahead"
   )

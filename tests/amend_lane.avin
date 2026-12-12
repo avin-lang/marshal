@@ -15,7 +15,7 @@ inLane(lane: string) -> JobSpec = marshal.amendedSpec(laneBase, Amendment(lane =
 
 @test("each lane has a name, an option and a spec, and a spec's lane is read back from its flags")
 laneNames()
-  assertEq(marshal.LaneNames, ["dev", "quick", "landing", "exclusive"])
+  assertEq(marshal.LaneNames, ["dev", "quick", "exclusive"])
   assertEq(marshal.laneOf(laneBase), "dev")
   for lane in marshal.LaneNames
     assertEq(marshal.laneOf(inLane(lane)), lane)
@@ -23,8 +23,8 @@ laneNames()
     assertEq(marshal.laneNamed(lane), Ok(lane))
   assertEq(marshal.laneOption("--urgent"), None)
   assertEq(marshal.laneOption("--lane"), None)
-  assertEq(marshal.laneNamed("fast"), Err("`--lane fast`: a lane is dev, quick, landing, exclusive"))
-  assertEq(marshal.laneNamed(""), Err("`--lane `: a lane is dev, quick, landing, exclusive"))
+  assertEq(marshal.laneNamed("fast"), Err("`--lane fast`: a lane is dev, quick, exclusive"))
+  assertEq(marshal.laneNamed(""), Err("`--lane `: a lane is dev, quick, exclusive"))
 
 @test("an amend request carries its lane, reads back as itself, and a lane alone is a change")
 laneRequest()
@@ -38,9 +38,14 @@ laneRequest()
   assertEq(marshal.decodeRequest(marshal.encodeRequest(marshal.Amend(7, both)).render), Ok(marshal.Amend(7, both)))
   amendLaneDecodeRefused(
     "{\"op\":\"amend\",\"id\":7,\"lane\":\"fast\"}",
-    "`lane` is one of dev, quick, landing, exclusive, not `fast`"
+    "`lane` is one of dev, quick, exclusive, not `fast`"
   )
   amendLaneDecodeRefused("{\"op\":\"amend\",\"id\":7,\"lane\":\"\"}", "`lane` is one of")
+  // the lane a client of marshal 0.4 names is not one
+  amendLaneDecodeRefused(
+    "{\"op\":\"amend\",\"id\":7,\"lane\":\"landing\"}",
+    "`lane` is one of dev, quick, exclusive, not `landing`"
+  )
   amendLaneDecodeRefused("{\"op\":\"amend\",\"id\":7,\"lane\":3}", "`lane` is not a string")
   amendLaneDecodeRefused("{\"op\":\"amend\",\"id\":7,\"lane\":null}", "changes at least one setting")
 
@@ -68,17 +73,115 @@ laneOptionRefused(args: Vector[string], why: string) = cli.parseAmendment(args) 
   Err(e) -> assert(e.contains(why), s"$args: $e")
   Ok(a) -> fail(s"$args was read as $a")
 
-@test("the command line refuses two lanes, the same one twice, a lane it does not know, and --urgent")
+@test("the command line refuses two lanes, the same one twice, a lane it does not know, and a priority")
 laneOptionsRefused()
-  laneOptionRefused(["--quick", "--landing"], "give one lane")
+  laneOptionRefused(["--quick", "--exclusive"], "give one lane")
   laneOptionRefused(["--quick", "--quick"], "give one lane")
   laneOptionRefused(["--lane", "dev", "--exclusive"], "give one lane")
   laneOptionRefused(["--exclusive", "--lane", "dev"], "give one lane")
   laneOptionRefused(["--lane", "quick", "--lane", "quick"], "give one lane")
-  laneOptionRefused(["--lane", "fast"], "a lane is dev, quick, landing, exclusive")
+  laneOptionRefused(["--lane", "fast"], "a lane is dev, quick, exclusive")
   laneOptionRefused(["--lane"], "`--lane` needs a value")
   laneOptionRefused(["--urgent"], "`--urgent` is a band")
-  for lane in ["--quick", "--landing", "--exclusive", "--dev"] do assertEq(marshal.amendRefusal(lane), None)
+  laneOptionRefused(
+    ["--critical"],
+    "`--critical` is a priority, which amend does not change: `marshal priority <id> --critical` makes a queued job critical"
+  )
+  laneOptionRefused(["--quick", "--critical"], "`--critical` is a priority")
+  for lane in ["--quick", "--exclusive", "--dev"] do assertEq(marshal.amendRefusal(lane), None)
+
+@test(
+  "amend refuses the landing lane of marshal 0.4, as an option and as a lane, with one line naming priority --critical"
+)
+laneGoneRefused()
+  assertEq(
+    cli.parseAmendment(["--landing"]),
+    Err("--landing is gone: use `marshal priority <id> --critical`")
+  )
+  assertEq(
+    cli.parseAmendment(["--label", "x", "--landing"]),
+    Err("--landing is gone: use `marshal priority <id> --critical`")
+  )
+  assertEq(
+    cli.parseAmendment(["--lane", "landing"]),
+    Err("the landing lane is gone: use `marshal priority <id> --critical`")
+  )
+  assertEq(marshal.laneNamed("landing"), Err("the landing lane is gone: use `marshal priority <id> --critical`"))
+  assertEq(marshal.laneOption("--landing"), None)
+  assertEq(marshal.laneOption("--critical"), None)
+  // each line is one line, and names what replaced the spelling
+  for line in [
+    marshal.goneOption("--landing"),
+    marshal.goneAmendOption("--landing"),
+    marshal.goneInclude("--include-landing"),
+    marshal.goneLane("landing"),
+    marshal.goneLaneFilter("landing"),
+    marshal.goneCondition("landing-done")
+  ]
+    assert(
+      line.exists(l -> !l.contains("\n") && l.contains("is gone: use ") && l.contains("critical")),
+      line.toString()
+    )
+  assertEq(marshal.goneOption("--landing"), Some("--landing is gone: use --critical"))
+  assertEq(marshal.goneInclude("--include-landing"), Some("--include-landing is gone: use --include-critical"))
+  assertEq(marshal.goneLaneFilter("landing"), Some("the landing lane is gone: use `marshal ls --critical`"))
+  assertEq(marshal.goneCondition("landing-done"), Some("landing-done is gone: use critical-done"))
+  // no other word is refused so
+  for word in ["--critical", "--urgent", "critical", "dev", "critical-done", "--include-critical", ""]
+    assertEq(
+      [
+        marshal.goneOption(word),
+        marshal.goneAmendOption(word),
+        marshal.goneInclude(word),
+        marshal.goneLane(word),
+        marshal.goneLaneFilter(word),
+        marshal.goneCondition(word)
+      ],
+      [None, None, None, None, None, None]
+    )
+
+@test(
+  "a critical job is a development job: its lane is dev, a lane move keeps it critical, and becoming critical leaves the low band"
+)
+laneCritical()
+  val critical = JobSpec("train", 8, 0, true, "/w", None, ["t"], [])
+  assertEq(marshal.laneOf(critical), "dev")
+  // amending it keeps it critical, in the lane it has
+  assertEq(marshal.amendedSpec(critical, Amendment(label = Some("y")), None).critical, true)
+  assertEq(marshal.amendedSpec(critical, Amendment(lane = Some("dev")), None), critical)
+  assertEq(marshal.amendedSpec(laneBase, Amendment(label = Some("y")), None).critical, false)
+  // `priority` makes a job critical, or not: nothing else of it changes
+  val made = marshal.amendedAs(laneBase, Amendment(), None, true)
+  assertEq((made.critical, marshal.laneOf(made)), (true, "dev"))
+  assertEq(marshal.amendedAs(made, Amendment(), None, false), laneBase)
+  assertEq(marshal.amendedAs(critical, Amendment(), None, true), critical)
+  // a low job that becomes critical is no longer low, so submit's checks pass it
+  val low = JobSpec("test", 4, 0, false, "/w", None, ["t"], [], low = true)
+  val raised = marshal.amendedAs(low, Amendment(), None, true)
+  assertEq((raised.critical, raised.low, marshal.lowRefusal(raised)), (true, false, None))
+  // the change is reported, and none where it is what it was
+  val changes = marshal.changesOf(laneBase, made, 60000, 60000)
+  assertEq(changes.map(c -> c.name), ["critical"])
+  assertEq(marshal.changesJson(changes)("critical")("from").asBool, Some(false))
+  assertEq(marshal.changesJson(changes)("critical")("to").asBool, Some(true))
+  assertEq(marshal.changesText(changes).lines.toVector, ["  critical no → yes"])
+  assertEq(marshal.changesOf(critical, critical, 60000, 60000), [])
+
+@test("a critical job moves into no other lane, and only a development job becomes critical")
+laneCriticalRefused()
+  for lane in ["quick", "exclusive"]
+    assertEq(
+      marshal.criticalLaneRefusal(9, true, lane),
+      Some(s"job 9 is critical, and a critical job is not $lane: `marshal priority 9 0` makes it a normal job first")
+    )
+    assertEq(marshal.criticalLaneRefusal(9, false, lane), None)
+  assertEq(marshal.criticalLaneRefusal(9, true, "dev"), None)
+  assertEq(marshal.criticalMoveRefusal(9, "dev"), None)
+  assertEq(marshal.criticalMoveRefusal(9, "quick"), Some("job 9 is a quick job: only a development job is critical"))
+  assertEq(
+    marshal.criticalMoveRefusal(9, "exclusive"),
+    Some("job 9 is an exclusive job: only a development job is critical")
+  )
 
 @test("every lane-to-lane move sets that lane's flags alone and keeps what makes the job what it is")
 laneEveryPair()
@@ -87,10 +190,7 @@ laneEveryPair()
       val s = inLane(from)
       val t = marshal.amendedSpec(s, Amendment(lane = Some(to)), None)
       assertEq(marshal.laneOf(t), to)
-      assertEq(
-        [t.quick, t.landing, t.exclusive],
-        [to == "quick", to == "landing", to == "exclusive"]
-      )
+      assertEq([t.quick, t.exclusive, t.critical], [to == "quick", to == "exclusive", false])
       assertEq(
         (t.kind, t.cmd, t.dir, t.env, t.urgent, t.label, t.deadlineMs, t.memory, t.retries),
         (s.kind, s.cmd, s.dir, s.env, s.urgent, s.label, s.deadlineMs, s.memory, s.retries)
@@ -109,7 +209,7 @@ laneLeavesExclusive()
     32,
     4
   )
-  for to in ["dev", "quick", "landing"]
+  for to in ["dev", "quick"]
     val t = marshal.amendedSpec(ex, Amendment(lane = Some(to)), None)
     assertEq((t.quietLoad, t.unitsGiven, t.unitsAsked, t.exclusive), (0.0, false, 0, false))
     assertEq(marshal.exclusiveRefusal(t), None)
@@ -125,7 +225,7 @@ laneLeavesExclusive()
 @test("a low spec leaves the low band with the development lane, and keeps it moving into that lane")
 laneLowSpec()
   val low = JobSpec("test", 4, 0, false, "/w", None, ["t"], [], low = true)
-  for to in ["quick", "landing", "exclusive"]
+  for to in ["quick", "exclusive"]
     val t = marshal.amendedSpec(low, Amendment(lane = Some(to)), None)
     assertEq(t.low, false)
     assertEq(marshal.lowRefusal(t), None)
@@ -134,7 +234,7 @@ laneLowSpec()
 
 @test("a low job moves only into the development lane, saying priority takes it out of low first")
 laneLowRefused()
-  for lane in ["quick", "landing", "exclusive"]
+  for lane in ["quick", "exclusive"]
     assertEq(
       marshal.lowLaneRefusal(9, true, lane),
       Some(s"job 9 is low, and a low job is not $lane: `marshal priority 9 <n>` takes it out of the low band first")
@@ -178,13 +278,13 @@ laneChangesReported()
   assertEq(j("lane")("to").asString, Some("quick"))
   assertEq(marshal.changesText(changes).lines.toVector, ["  lane dev → quick", "  deadline 14m00s → 2m00s"])
   val ex = JobSpec("bench", 32, 0, false, "/w", None, ["b"], [], exclusive = true, quietLoad = 1.5)
-  val left = marshal.amendedSpec(ex, Amendment(lane = Some("landing")), None)
+  val left = marshal.amendedSpec(ex, Amendment(lane = Some("dev")), None)
   val leftChanges = marshal.changesOf(ex, left, 60000, 60000)
   assertEq(leftChanges.map(c -> c.name), ["lane", "quiet_load"])
   val lj = marshal.changesJson(leftChanges)
-  assertEq((lj("lane")("from").asString, lj("lane")("to").asString), (Some("exclusive"), Some("landing")))
+  assertEq((lj("lane")("from").asString, lj("lane")("to").asString), (Some("exclusive"), Some("dev")))
   assertEq((lj("quiet_load")("from").asReal, lj("quiet_load")("to").asReal), (Some(1.5), Some(0.0)))
-  assertEq(marshal.changesText(leftChanges).lines.toVector, ["  lane exclusive → landing", "  quiet-load 1.5 → none"])
+  assertEq(marshal.changesText(leftChanges).lines.toVector, ["  lane exclusive → dev", "  quiet-load 1.5 → none"])
   for lane in marshal.LaneNames
     assertEq(marshal.changesOf(inLane(lane), inLane(lane), 60000, 60000), [])
 
@@ -201,7 +301,7 @@ laneTypeDeadline()
   assertEq(marshal.quickRefusal(q), None)
   assertEq(marshal.quickDeadlineMs(q), marshal.QuickCapMs)
   // into another lane, and amended in the lane it has, it keeps its type's deadline
-  for lane in ["dev", "landing", "exclusive"]
+  for lane in ["dev", "exclusive"]
     val t = marshal.amendedSpec(typed, Amendment(lane = Some(lane)), None)
     assertEq((t.deadlineMs, t.deadlineOfType), (Some(long(600000)), true))
   assertEq(marshal.amendedSpec(typed, Amendment(label = Some("y")), None).deadlineOfType, true)
@@ -229,13 +329,16 @@ laneQuickAnyway()
   val q = marshal.amendedSpec(laneBase, Amendment(lane = Some("quick"), quickAnyway = true), None)
   assertEq((q.quick, q.quickAnyway), (true, true))
   assertEq(marshal.amendedSpec(q, Amendment(label = Some("z")), None).quickAnyway, true)
-  for lane in ["dev", "landing", "exclusive"]
+  for lane in ["dev", "exclusive"]
     assertEq(marshal.amendedSpec(q, Amendment(lane = Some(lane)), None).quickAnyway, false)
   assertEq(inLane("quick").quickAnyway, false)
 
 @test("amend --help and the usage name the lanes")
 laneHelp()
   val help = cli.commandHelp("amend").get
-  for option in ["--quick", "--landing", "--exclusive", "--dev", "--lane <dev|quick|landing|exclusive>"]
+  for option in ["--quick", "--exclusive", "--dev", "--lane <dev|quick|exclusive>"]
     assert(help.contains(option), option)
-  assert(cli.usage.contains("--quick, --landing, --exclusive or --dev moves it to that lane"), cli.usage)
+  assert(cli.usage.contains("--quick, --exclusive or --dev moves it to that lane"), cli.usage)
+  // a priority is not a lane: neither names --critical as one, nor the landing lane at all
+  assert(!help.contains("landing"), help)
+  assert(!cli.usage.contains("landing"), cli.usage)

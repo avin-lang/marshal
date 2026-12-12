@@ -6,7 +6,7 @@ module dev.avinlang.marshal.top
 import avin.time
 import dev.avinlang.marshal
 import dev.avinlang.marshal.{Request, JobInfo, Overview, QueuedJob, Usage, Why}
-import dev.avinlang.marshal.{NoUnits, NoMemory, LaneBusy, Draining, ForTakeSlot, Behind, Starting, Held, QueueHeld}
+import dev.avinlang.marshal.{NoUnits, NoMemory, CriticalBusy, Draining, ForTakeSlot, Behind, Starting, Held, QueueHeld}
 import dev.avinlang.marshal.{Exited, Signalled, TimedOut, Cancelled, Lost, DependencyFailed, Quiet}
 
 import dev.avinlang.tui.{
@@ -142,7 +142,7 @@ stateOf(l: Line) -> (string, Style)
       None ->
         if j.paused then ("paused", Style.fg(Yellow).with(Bold | Reverse))
         else (
-          if j.landing then "landing" elif j.quick then "quick" elif j.exclusive then "exclusive" else "running",
+          if j.quick then "quick" elif j.exclusive then "exclusive" else "running",
           Style.fg(Green).with(Bold)
         )
       Some(Exited(0)) -> ("exit 0", Style.fg(Green))
@@ -913,7 +913,7 @@ class App(val sock: string)
 // The kill dialog's rows for `l`, `since` milliseconds after the snapshot: its label, when it has
 // one; its command, each long path cut to its last two parts (`shortPath`) so the end of a script's
 // path shows; and its state as the STATE column says it, with how long it has run for one that runs
-// (`running for 25:00`, `landing for 3:00`, `paused after 3:00`).
+// (`running for 25:00`, `quick for 0:40`, `paused after 3:00`).
 killDetails(l: Line, since: long) -> Vector[(string, string)]
   val j = l.job
   val (state, _) = stateOf(l)
@@ -1009,13 +1009,13 @@ val helpLines: Vector[string] = [
   "h  ?  q         this help; q: quit",
   "",
   "A queued job's STATE is its place in the queue and why it waits:",
-  "no units, no memory, lane busy (another landing job), take-slot",
+  "no units, no memory, critical busy (a critical job runs), take-slot",
   "(what take-slot.zsh holds or waits for), or behind the job at",
   "the head of the queue, which it would delay; held (marshal hold),",
   "or queue held (marshal pause); quick full (both quick slots",
-  "taken). A quick job runs as quick, its kind marked ^; a landing",
-  "job's is marked *; an exclusive job's #; an urgent job's ! (^!,",
-  "*! and #! together).",
+  "taken). A quick job runs as quick, its kind marked ^; an",
+  "exclusive job's #; then * marks a critical job, ! an urgent",
+  "one (^! and #! together).",
   "after 3,4 waits for jobs 3 and 4",
   "to end; retry 2 waits to make its second attempt.",
   "DEADLINE is the time left; yellow, then red, as it nears. ETA is the",
@@ -1038,7 +1038,7 @@ versionSpans(daemon: Option[string]) -> Vector[Span]
     ]
 
 // The header, four lines and a blank one, and the first row under it.
-//   marshal  up 1:02:03   3 running  2 queued   landing: job 7            filter: all
+//   marshal  up 1:02:03   3 running  2 queued   critical: job 7            filter: all
 //   units[||||||||||    5+4/12] take-slot, 1 waiting
 //   mem  [||||       12G/56G] rss 9.4G   machine 64G
 //   cpu  [|||||||  5.2+3.1/12] disk 120G free
@@ -1061,8 +1061,8 @@ drawHeader(
       Span("  "),
       Span(s"${u.queued} queued", Some(Style.fg(Yellow)))
     ] ++ settlingSpans(u) ++ held ++ politeSpans(u) ++ reserveSpans(u) ++ [
-      Span("   landing: "),
-      styled(laneText(o))
+      Span("   critical: "),
+      styled(criticalText(o))
     ] ++ quickText(u)
   )
   val shown = s"filter: ${filterName(f)}" + owner.map(o -> s"  owner: $o").getOrElse("")
@@ -1076,7 +1076,7 @@ drawHeader(
     Some(t) -> " take-slot" + (if t.waiting > 0 then s", ${t.waiting} waiting" else "")
     None -> ""
   val after = if share == "" then bracket else g.text(bracket, 1, share)
-  landingUnits(g, after, 1, o)
+  criticalUnits(g, after, 1, o)
   g.text(0, 2, "mem")
   val bounded = u.memoryBudget != long.MaxValue && u.memoryBudget > 0
   // while polite, the meter is drawn against the polite budget, the full one named after it
@@ -1170,13 +1170,13 @@ memoryText(u: Usage) -> string =
     if u.machineMemory > 0 then s"   machine ${marshal.roundSize(u.machineMemory)}" else ""
   )
 
-// The units of the landing job that runs, the part of the units line that is the landing lane's, after
-// the units line from column `x` of row `y`: `   landing 1`, in the landing job's colour. Nothing while
-// no landing job runs, and nothing where the whole of it does not fit on the screen.
-landingUnits(g: Grid, x: int, y: int, o: Overview)
-  for id in o.usage.landing.toList
+// The units of the critical job that runs, the part of the units line that is its own, after
+// the units line from column `x` of row `y`: `   critical 1`, in the critical job's colour. Nothing while
+// no critical job runs, and nothing where the whole of it does not fit on the screen.
+criticalUnits(g: Grid, x: int, y: int, o: Overview)
+  for id in o.usage.critical.toList
     for j in o.running.find(j -> j.id == id).toList
-      val text = s"landing ${marshal.formatUnits(j.units)}"
+      val text = s"critical ${marshal.formatUnits(j.units)}"
       if x + 3 + textWidth(text) <= g.width then g.text(x + 3, y, text, Style.fg(Cyan))
 
 // The quick lane in the header, `   quick: 1/2`, while a quick job runs; nothing otherwise.
@@ -1214,17 +1214,18 @@ tintRow(g: Grid, x: int, y: int, w: int, bg: Style)
     val wide = col + 1 < g.width && g(col + 1, y).isContinuation()
     val _ = g.put(col, y, Cluster(cell.text, if wide then 2 else 1), bg)
 
-// Who holds the landing lane, as the header says it.
-laneText(o: Overview) -> (string, Style)
-  o.usage.landing match
+// The critical job that runs, as the header says it: its id and units, `take-slot` while a run of
+// take-slot.zsh holds its land lock instead, `none` otherwise.
+criticalText(o: Overview) -> (string, Style)
+  o.usage.critical match
     Some(id) ->
       val units = o.running.find(j -> j.id == id).map(
         j -> if j.units == marshal.wholeUnits(1) then " (1 unit)" else s" (${marshal.formatUnits(j.units)} units)"
       ).getOrElse("")
       (s"job $id$units", Style.fg(Cyan).with(Bold))
     None ->
-      if o.usage.takeSlot.exists(t -> t.landing) then ("take-slot", Style.fg(Magenta).with(Bold))
-      else ("free", Muted)
+      if o.usage.takeSlot.exists(t -> t.land) then ("take-slot", Style.fg(Magenta).with(Bold))
+      else ("none", Muted)
 
 // The unit budget as a bar `width` cells wide between brackets, drawn in bars: marshal's development
 // units in green, take-slot's after them in magenta, the rest blank, all in quarters, with `label`
