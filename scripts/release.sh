@@ -129,7 +129,7 @@ check_version() {
     have=$(manifest_version)
     if [ "$have" != "$version" ]; then
         echo "avin.hocon gives the package version \`$have\`, not $version: change it there (and Version in"
-        echo "dev/avinlang/marshal/protocol.avin), commit, and run this again"
+        echo "dev/avinlang/marshal/protocol/protocol.avin), commit, and run this again"
         return 1
     fi
     echo "avin.hocon gives the package version $version"
@@ -155,7 +155,7 @@ check_executable() {
     first=$(MARSHAL_HOME="$work/home" "$stage/$name/bin/marshal" version | sed -n 1p)
     if [ "$first" != "marshal $version" ]; then
         echo "the staged executable says \`$first\`, not \`marshal $version\`: Version in"
-        echo "dev/avinlang/marshal/protocol.avin is not avin.hocon's"
+        echo "dev/avinlang/marshal/protocol/protocol.avin is not avin.hocon's"
         return 1
     fi
     echo "the staged executable says: $first"

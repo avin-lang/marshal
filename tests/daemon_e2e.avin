@@ -1,0 +1,205 @@
+module tests
+
+// The daemon end to end, through the executable under test: preemption of borrowers, eviction under
+// memory pressure, a reservation, a deadline, learning across runs, a restart across the daemon's own
+// state, and a job that outlives the command that submitted it. Each daemon has a 10G budget and
+// short graces, and every job gives its memory with --mem but where learning is what is tested.
+import avin.process
+import avin.process.Command
+import avin.signal
+import avin.threads
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.marshal.protocol.JobView
+
+val SmallConfig: string = "{\"memory\": \"10G\", \"preempt_grace\": \"1s\", \"evict_interval\": \"1s\", \"kill_grace\": \"1s\"}"
+
+// Job `id` of `home`, as `status <id> --json` gives it.
+view(home: string, id: long) -> JobView
+  val r = m(home, "status", id.toString(), "--json")
+  assert(r.code == 0, r.out)
+  json.decode[JobView](r.out.trim).ok.get
+
+// Whether job `id` of `home` comes to be in `state` within `ms`.
+reaches(
+    home: string,
+    id: long,
+    state: string,
+    ms: long = 20000
+) -> bool = within(ms, () -> view(home, id).state == state)
+
+// A job of `home` that sleeps, with the options `args`.
+sleeper(home: string, args: string*) -> long = submitted(home, (args.toVector ++ ["--", "sleep", "300"])*)
+
+@test("daemon: a borrower is preempted and requeued once the job ahead of it would fit without it")
+preemptsBorrower()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val a = sleeper(home, "--mem", "2G")
+  assert(reaches(home, a, "running"), "a runs")
+  val b = sleeper(home, "--mem", "9G")
+  val c = sleeper(home, "--mem", "3G")
+  assert(reaches(home, c, "running"), "c starts past b, which does not fit")
+  assert(view(home, c).borrower, "c borrows")
+  assertEq(view(home, b).state, "queued")
+  assertEq(m(home, "kill", a.toString()).code, 0)
+  assert(reaches(home, b, "running"), m(home, "ls").out)
+  val cv = view(home, c)
+  assertEq(cv.state, "queued")
+  assertEq(cv.preemptions, 1)
+  assert(cv.noBorrow, "a preempted job never borrows again")
+  assert(eventsOf(home, c).contains("preempted"), eventsOf(home, c).mkString(","))
+  assert(eventsOf(home, c).contains("requeued"), eventsOf(home, c).mkString(","))
+  assertEq(m(home, "kill", b.toString()).code, 0)
+  assert(reaches(home, c, "running"), "c runs again in its place")
+
+@test("daemon: section 1's incident: an urgent big job is held only behind borrowers that started after it")
+urgentNeverHeldBehindLaterJobs()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val first = sleeper(home, "--mem", "6G")
+  assert(reaches(home, first, "running"), "the first normal job runs")
+  val urgent = sleeper(home, "--urgent", "--mem", "8G")
+  val later = [sleeper(home, "--mem", "2G"), sleeper(home, "--mem", "2G")]
+  for id in later do assert(reaches(home, id, "running"), s"$id starts")
+  for id in later do assert(view(home, id).borrower, s"$id, started after the urgent job, only borrows")
+  assertEq(view(home, urgent).state, "queued")
+  assertEq(m(home, "kill", first.toString()).code, 0)
+  assert(reaches(home, urgent, "running"), m(home, "ls").out)
+  // one borrower was enough to make room, so only one was preempted
+  val preempted = later.filter(id -> view(home, id).preemptions == 1)
+  assertEq(preempted.length, 1)
+  val u = view(home, urgent)
+  for id in later
+    val v = view(home, id)
+    assert(
+      v.state != "running" || v.startedAt < u.submittedAt || v.borrower,
+      s"$id runs beside the urgent job only as a borrower"
+    )
+
+@test(
+  "daemon: under critical pressure with little available, a job is evicted and requeued with its reservation raised"
+)
+evictsUnderPressure()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "1G", "--", "perl", "-e", "$x = 'x' x (300 * 1024 * 1024); sleep 300")
+  assert(reaches(home, id, "running"), "the job runs")
+  // the peak is what the raised reservation is made from
+  assert(within(20000, () -> view(home, id).peak > long(200 * 1024 * 1024)), "its peak is measured")
+  setPressure(home, 4, 0, 256 * 1024 * 1024)
+  assert(within(20000, () -> view(home, id).evictions == 1), m(home, "ls").out)
+  assert(eventsOf(home, id).contains("evicted"), eventsOf(home, id).mkString(","))
+  val v = view(home, id)
+  assertEq(v.state, "queued")
+  assert(v.noBorrow, "an evicted job never borrows again")
+  assert(v.why.startsWith("pressure"), v.why)
+  setPressure(home, 1, 0, 8 * G)
+  assert(reaches(home, id, "running"), "it runs again once the pressure is gone")
+
+@test("daemon: another owner's job starts as a borrower during a reservation and the reserving owner's job preempts it")
+reservationPreemptsOtherOwners()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h").code, 0)
+  val other = sleeper(home, "--owner", "dev", "--mem", "6G")
+  assert(reaches(home, other, "running"), "the other owner's job runs")
+  assert(view(home, other).borrower, "it runs as a borrower")
+  val rel = sleeper(home, "--owner", "rel", "--mem", "6G")
+  assert(reaches(home, rel, "running"), m(home, "ls").out)
+  assertEq(view(home, other).preemptions, 1)
+  assertEq(view(home, other).state, "queued")
+  assert(m(home, "ls").out.contains("reserved for rel"), m(home, "ls").out)
+
+@test("daemon: a job running before the reservation opened is never preempted for it")
+reservationSparesEarlierJobs()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val before = sleeper(home, "--owner", "dev", "--mem", "6G")
+  assert(reaches(home, before, "running"), "the job runs")
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h").code, 0)
+  val rel = sleeper(home, "--owner", "rel", "--mem", "6G")
+  // several passes go by
+  threads.sleep(millis(5000))
+  assertEq(view(home, before).state, "running")
+  assertEq(view(home, before).preemptions, 0)
+  assertEq(view(home, rel).state, "queued")
+  assertEq(m(home, "unreserve").code, 0)
+
+@test("daemon: a job past its deadline is stopped with a sample, and wait exits 124")
+deadlineKill()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "1G", "--deadline", "2s", "--", "sleep", "300")
+  val r = m(home, "wait", id.toString())
+  assertEq(r.code, 124)
+  assert(r.out.contains("timed out"), r.out)
+  assertEq(view(home, id).outcome, "timeout")
+  assert(eventsOf(home, id).contains("timeout"), eventsOf(home, id).mkString(","))
+
+@test("daemon: the second run of an owner and kind reserves what the first peaked at, with margin")
+learnsAcrossRuns()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val alloc = ["--", "perl", "-e", "$x = 'x' x (200 * 1024 * 1024); sleep 11"]
+  val first = submitted(home, (["--owner", "lv", "--kind", "alloc"] ++ alloc)*)
+  assertEq(view(home, first).resvFrom, "default")
+  assertEq(m(home, "wait", first.toString()).code, 0)
+  val peak = view(home, first).peak
+  assert(peak > long(200 * 1024 * 1024), s"peak $peak")
+  val second = submitted(home, (["--owner", "lv", "--kind", "alloc"] ++ alloc)*)
+  val v = view(home, second)
+  assertEq(v.resvFrom, "learned")
+  assert(v.resv >= peak + G, s"reserves ${v.resv} for a peak of $peak")
+  assert(v.resv >= peak * 3 / 2, s"reserves ${v.resv} for a peak of $peak")
+  assertEq(v.learnKey, view(home, first).learnKey)
+  assertEq(m(home, "kill", second.toString()).code, 0)
+
+@test("daemon: a restart keeps a running job running, in the same process, and wait still finds it")
+restartKeepsJobs()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val id = sleeper(home, "--mem", "1G")
+  assert(reaches(home, id, "running"), "the job runs")
+  val pid = view(home, id).pid
+  val r = m(home, "restart")
+  assert(r.code == 0, r.out)
+  val v = view(home, id)
+  assertEq(v.state, "running")
+  assertEq(v.pid, pid)
+  assert(process.signal(pid, 0).isOk, "its process lives")
+  assertEq(m(home, "kill", id.toString()).code, 0)
+  assertEq(m(home, "wait", id.toString()).code, 143)
+
+@test("daemon: a client killed while it waits does not end its job, and wait finds the job's end (I10)")
+droppedClientKeepsJob()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val client = homed(
+    Command(bin(), "run", "--mem", "1G", "--", "sleep", "4"),
+    home
+  ).toFile(home + "/client.out").errorsToOutput().start().ok.get
+  assert(
+    within(10000, () -> m(home, "status", "1", "--json").code == 0 && view(home, 1).state == "running"),
+    "the job runs"
+  )
+  assert(process.signal(client.pid(), signal.Kill).isOk, "the client is killed")
+  val _ = client.waitFor()
+  assertEq(view(home, 1).state, "running")
+  val r = m(home, "wait", "1")
+  assert(r.code == 0, r.out)
+
+@test("command line: an unknown option is an ordinary unknown option and exits 2")
+unknownOptionExits2()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  for args in [
+    ["submit", "--units", "2", "--", "true"],
+    ["run", "--landing", "--", "true"],
+    ["ls", "--bogus"],
+    ["kill", "--nope"],
+    ["status", "--x"]
+  ]
+    val r = m(home, args*)
+    assertEq(r.code, 2)
+    assert(r.out.contains("unknown option"), r.out)

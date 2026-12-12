@@ -1,0 +1,182 @@
+module tests
+
+// `marshal top` without a terminal: the overview made from a listing, the header's memory and
+// machine lines, the STATE cells, the keys, and paging back through the event log.
+import avin.fs
+import dev.avinlang.marshal.protocol.{JobView, NominationView, ReservationView, StatusView, Request}
+import dev.avinlang.marshal.top
+import dev.avinlang.marshal.top.{App, Ask, KillJob, Overview, Page, Stay}
+import dev.avinlang.tui.{Char, Down, End, Grid, KeyPress}
+
+// A job of the listing: `state`, at `level`, with `extra` changes made by the caller.
+tj(id: long, state: string, level: string = "normal", outcome: string = "", why: string = "") -> JobView =
+  JobView(
+    id,
+    id,
+    level,
+    state,
+    "dev",
+    "gate",
+    "",
+    ["sh", "-c", s"job $id"],
+    "/w",
+    s"/logs/$id.log",
+    4 * G,
+    "given",
+    endedAt = if state == "ended" then 1000 + id else 0,
+    outcome = outcome,
+    why = why
+  )
+
+st(reservation: Option[ReservationView] = None, nominations: Vector[NominationView] = []) -> StatusView =
+  StatusView(
+    "0.6.0",
+    1,
+    10 * G,
+    6 * G,
+    4 * G,
+    6 * G,
+    0,
+    "normal",
+    18 * G,
+    0,
+    "process-group",
+    false,
+    reservation,
+    nominations,
+    1,
+    2
+  )
+
+listing() -> Vector[JobView] = [
+  tj(1, "running"),
+  tj(2, "queued", "normal", why = "blocked (needs 8G, 4G free)"),
+  tj(3, "queued", "urgent", why = "nominated (preempting #4)"),
+  tj(4, "running") with {borrower = true},
+  tj(5, "ended", outcome = "exit"),
+  tj(6, "ended", outcome = "timeout")
+]
+
+drawn(app: App, w: int = 120, h: int = 20) -> Grid
+  val g = Grid(w, h)
+  app.draw(g, 0, 0)
+  g
+
+withOverview(o: Overview) -> App
+  val app = App("/nowhere/sock")
+  app.update(o)
+  app
+
+screen(g: Grid) -> string = (0 ..< g.height).map(y -> g.rowText(y)).mkString("\n")
+
+@test("top: the overview runs the running jobs, the queued ones by level then order, and the ended ones latest first")
+overviewOrder()
+  val o = top.overviewOf(listing(), st())
+  assertEq(o.running.map(j -> j.id), [long(1), long(4)])
+  assertEq(o.queued.map(q -> q.job.id), [long(3), long(2)])
+  assertEq(o.queued.map(q -> q.position), [1, 2])
+  assertEq(o.recent.map(j -> j.id), [long(6), long(5)])
+
+@test("top: the header shows the memory budget held, reserved, measured and nominated, and the machine's memory")
+headerMemory()
+  val s = st(Some(ReservationView("rel", 0, 3600000)), [NominationView(3, 8 * G, [4])])
+  val text = screen(drawn(withOverview(top.overviewOf(listing(), s))))
+  assert(text.contains("6.0G/10G"), text)
+  assert(text.contains("reserved 4.0G   measured 6.0G   nominated 8.0G for #3"), text)
+  assert(text.contains("machine 18G available, pressure normal"), text)
+  assert(text.contains("reserved for rel (1:00:00 left)"), text)
+  assert(!text.contains("units"), text)
+
+@test("top: STATE says why a queued job waits without its detail, borrowing for a borrower, and how an ended job ended")
+stateCells()
+  val text = screen(drawn(withOverview(top.overviewOf(listing(), st()))))
+  assert(text.contains("#2 blocked"), text)
+  assert(!text.contains("needs 8G"), text)
+  assert(text.contains("#1 nominated"), text)
+  assert(text.contains("borrowing"), text)
+  assert(text.contains("timeout"), text)
+  assert(text.contains("LEVEL"), text)
+  assert(text.contains("urgent"), text)
+
+@test("top: whyText cuts the detail in brackets and keeps a reason without one whole")
+whyTextCuts()
+  assertEq(top.whyText("blocked (needs 8G, 4G free)"), "blocked")
+  assertEq(top.whyText("after #3"), "after #3")
+  assertEq(top.whyText(""), "")
+
+@test("top: p holds a queued job and releases a held one; a running job is not held")
+holdKey()
+  val app = withOverview(top.overviewOf(listing(), st()))
+  val _ = drawn(app)
+  // the first line is running job 1
+  assertEq(app.handle(KeyPress(Char('p'), 0)), Stay)
+  assert(app.message.contains("only a queued job"), app.message)
+  val _ = app.handle(KeyPress(Down, 0))
+  val _ = app.handle(KeyPress(Down, 0))
+  app.handle(KeyPress(Char('p'), 0)) match
+    Ask(Request.Hold(id), _) -> assertEq(id, long(3))
+    other -> fail(s"p asks to hold job 3, not $other")
+  val held = withOverview(top.overviewOf([tj(7, "held")], st()))
+  val _ = drawn(held)
+  held.handle(KeyPress(Char('p'), 0)) match
+    Ask(Request.Release(id), _) -> assertEq(id, long(7))
+    other -> fail(s"p asks to release job 7, not $other")
+
+@test("top: k asks first, and y kills the selected job")
+killKey()
+  val app = withOverview(top.overviewOf(listing(), st()))
+  val _ = drawn(app)
+  assertEq(app.handle(KeyPress(Char('k'), 0)), Stay)
+  val _ = drawn(app)
+  assertEq(app.handle(KeyPress(Char('y'), 0)), KillJob(1))
+
+@test("top: an ended job is not killed")
+killEnded()
+  val app = withOverview(top.overviewOf([tj(5, "ended", outcome = "exit")], st()))
+  val _ = drawn(app)
+  assertEq(app.handle(KeyPress(Char('k'), 0)), Stay)
+  assert(app.message.contains("already ended"), app.message)
+
+@test(
+  "top: a page of the log's jobs starts after the job it is asked for, or at the latest, and says how many are left"
+)
+pages()
+  val all = (5 .. 1 by -1).map(i -> tj(long(i), "ended", outcome = "exit")).toVector
+  val ids = (p: Page) -> p.jobs.map(j -> j.id)
+  assertEq(ids(top.pageOf(all, None, 2)), [long(5), long(4)])
+  assertEq(top.pageOf(all, None, 2).left, 3)
+  assertEq(ids(top.pageOf(all, Some(4), 2)), [long(3), long(2)])
+  assertEq(top.pageOf(all, Some(1), 5), Page([], 0))
+  assertEq(ids(top.pageOf(all, Some(99), 2)), [long(5), long(4)])
+
+@test("top: the event log's ended jobs, the latest ending first; other events are skipped and no outcome is lost")
+endedJobsOfALog()
+  val dir = fs.createTempDir("marshal-top-history-").ok.get
+  val log = dir + "/events.v7.jsonl"
+  val line = (ts: long, event: string, id: long, outcome: string) ->
+    s"{\"ts\":$ts,\"event\":\"$event\",\"id\":$id,\"seq\":$id,\"level\":\"normal\",\"state\":\"ended\",\"owner\":\"o\",\"kind\":\"\",\"label\":\"\",\"argv\":[\"true\"],\"dir\":\"/w\",\"log\":\"/l\",\"resv\":1,\"resvFrom\":\"given\",\"outcome\":\"$outcome\"}"
+  val text = [
+    line(1, "submitted", 1, ""),
+    line(2, "finished", 1, "exit"),
+    line(3, "timeout", 2, "timeout"),
+    line(4, "lost", 3, ""),
+    "not json"
+  ].mkString("\n") + "\n"
+  fs.writeText(log, text).ok.get
+  val jobs = top.endedJobs(log).ok.get
+  assertEq(jobs.map(j -> j.id), [long(3), long(2), long(1)])
+  assertEq(jobs.map(j -> j.outcome), ["lost", "timeout", "exit"])
+  assertEq(top.endedJobs(dir + "/none.jsonl").ok.get.length, 0)
+  val _ = fs.removeDirAll(dir)
+
+@test("top: End on the last job loads the earlier jobs from the history")
+endLoadsHistory()
+  val app = withOverview(top.overviewOf(listing(), st()))
+  val older = (40 .. 7 by -1).map(i -> tj(long(i), "ended", outcome = "exit")).toVector
+  app.history = Some((before, limit) -> Ok(top.pageOf(older, before, limit)))
+  val _ = drawn(app)
+  // the first key only shows the hidden highlight; the second moves it
+  val _ = app.handle(KeyPress(End, 0))
+  val _ = app.handle(KeyPress(End, 0))
+  val _ = drawn(app)
+  assertEq(app.selected().map(j -> j.id), Some(long(7)))

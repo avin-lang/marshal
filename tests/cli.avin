@@ -1,0 +1,102 @@
+module tests
+
+// The command line's parsing of a submission, its usage and its help, without a daemon.
+import dev.avinlang.marshal.cli
+
+parsed(args: string*) -> Result[
+  dev.avinlang.marshal.protocol.Spec,
+  string
+] = cli.parseSubmission(args.toVector, "/w", Map())
+
+@test("cli: the usage names every command, and each has help of its own")
+usageNamesEveryCommand()
+  for name in [
+    "daemon",
+    "run",
+    "submit",
+    "ls",
+    "status",
+    "kill",
+    "wait",
+    "tail",
+    "stop",
+    "restart",
+    "reserve",
+    "unreserve",
+    "hold",
+    "release",
+    "pause",
+    "resume",
+    "top",
+    "version"
+  ]
+    assert(cli.usage.contains(s"marshal $name"), name)
+    assert(cli.commandHelp(name).isDefined, name)
+  assertEq(cli.commandHelp("units"), None)
+  for flag in [
+    "--critical",
+    "--urgent",
+    "--low",
+    "--owner",
+    "--kind",
+    "--label",
+    "--mem",
+    "--deadline",
+    "--dir",
+    "--after"
+  ]
+    assert(cli.usage.contains(flag), flag)
+
+@test("cli: --help asks for help only before --")
+asksHelpBeforeDashes()
+  assert(cli.asksHelp("run", ["--help"]), "--help")
+  assert(cli.asksHelp("run", ["--mem", "2G", "-h"]), "-h")
+  assert(!cli.asksHelp("run", ["--", "ls", "--help"]), "after --")
+
+@test("cli: a submission's level, owner, kind, memory and deadline")
+submissionFields()
+  val s = parsed(
+    "--urgent",
+    "--owner",
+    "rel",
+    "--kind",
+    "gate/full",
+    "--mem",
+    "20G",
+    "--deadline",
+    "30m",
+    "--label",
+    "a note",
+    "--",
+    "make",
+    "test"
+  ).ok.get
+  assertEq(s.level, "urgent")
+  assertEq(s.owner, "rel")
+  assertEq(s.kind, "gate/full")
+  assertEq(s.mem, 20 * G)
+  assertEq(s.deadlineMs, long(30 * 60000))
+  assertEq(s.label, "a note")
+  assertEq(s.argv, ["make", "test"])
+  val plain = parsed("--", "true").ok.get
+  assertEq(plain.level, "normal")
+  assertEq(plain.mem, long(-1))
+
+@test("cli: --after, --after-ok and --after-any take ids; the two kinds of wait do not mix")
+submissionAfter()
+  val s = parsed("--after", "3,4", "--", "true").ok.get
+  assertEq(s.after, [long(3), long(4)])
+  assert(!s.afterAny, "--after waits for success")
+  assert(parsed("--after-any", "3", "--", "true").ok.get.afterAny, "--after-any")
+  assert(parsed("--after", "x", "--", "true").isErr, "not an id")
+  assert(parsed("--after-ok", "3", "--after-any", "4", "--", "true").isErr, "both kinds")
+
+@test("cli: a submission is refused for two levels, a bad kind, a bad size, an unknown option or no command")
+submissionRefused()
+  assert(parsed("--urgent", "--low", "--", "true").err.get.contains("one level"), "two levels")
+  assert(parsed("--kind", "a/b/c", "--", "true").isErr, "two subcategory levels")
+  assert(parsed("--mem", "lots", "--", "true").err.get.contains("--mem"), "bad size")
+  assert(parsed("--units", "2", "--", "true").err.get.contains("unknown option `--units`"), "removed option")
+  assert(parsed("--quick", "--", "true").err.get.contains("unknown option"), "removed option")
+  assert(parsed("--mem", "1G").isErr, "no command")
+  assert(parsed("make").err.get.contains("after --"), "command before --")
