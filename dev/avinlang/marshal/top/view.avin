@@ -250,6 +250,30 @@ columnsFor(width: int, startedWidth: int, idWidth: int = IdMin) -> Vector[Column
     width
   )
 
+// Which of `cols` fit whole in `width` cells: the columns of fixed width from the left while each
+// fits, with the blank before it; the first that does not, and every column of fixed width after it,
+// are left out, so the rightmost (the least needed) go first and none is drawn cut. The flexible and
+// fit columns (OWNER, LABEL, COMMAND) are left to the table, which narrows or leaves them out itself.
+wholeColumns(cols: Vector[Column], width: int) -> Vector[bool]
+  val out = Vector.newBuilder[bool]()
+  var used = 0
+  var full = false
+  for c in cols
+    if c.fit || c.width <= 0
+      out.addOne(true)
+      continue
+    val need = if used == 0 then c.width else c.width + 1
+    if !full && used + need <= width
+      used += need
+      out.addOne(true)
+    else
+      full = true
+      out.addOne(false)
+  out.result()
+
+// `all` without the entries `keep` says no to.
+keptOf[T](all: Vector[T], keep: Vector[bool]) -> Vector[T] = all.zip(keep).filter(p -> p.1).map(p -> p.0)
+
 // The ID column's width for the cells of `rows` (each row's first cell is its job id): the widest id
 // drawn, and at least `IdMin`. The cells it takes beyond `IdMin` come out of the flexible columns'
 // room, so the screen widths above are unchanged.
@@ -695,8 +719,12 @@ class App(val sock: string)
       val full = shown.map(l -> allCells(l, since, zone, today, area.w))
       val rows = full.map(r -> onScreen(r, area.w))
       val startedWidth = if full.exists(r -> r(StartedColumn).text.charCount > 7) then 11 else 7
-      val base = columnsFor(area.w, startedWidth, idWidthOf(full))
-      val drawing = Table(withLabelColumn(base))
+      // a column of fixed width is drawn whole or not at all, since a cut number reads as another;
+      // the scrollbar's column is kept out of the room while the lines overflow the rows
+      val listed = if shown.length > area.h - 1 && area.h > 1 && area.w >= 2 then area.w - 1 else area.w
+      val chosen = columnsFor(area.w, startedWidth, idWidthOf(full))
+      val whole = wholeColumns(chosen, listed)
+      val drawing = Table(withLabelColumn(keptOf(chosen, whole)))
       // a bar down the right edge while the lines overflow the rows, over the lines loaded
       drawing.scrollbar = Some(Scrollbar())
       drawing.selected = table.selected
@@ -705,7 +733,7 @@ class App(val sock: string)
       drawing.drawSpans(
         g,
         area,
-        rows.zip(shown).map(p -> withLabelCell(p.0, ownerText(p.1.job), p.1.job.label))
+        rows.zip(shown).map(p -> withLabelCell(keptOf(p.0, whole), ownerText(p.1.job), p.1.job.label))
       )
       table.selected = drawing.selected
       table.offset = drawing.offset
