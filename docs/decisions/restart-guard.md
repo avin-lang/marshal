@@ -19,7 +19,7 @@ tests:
 - **Can be lost, case 1**: a job that ends between the daemon's last look (`settle`) and `exec` is
   reaped by a thread of the old image, its exit status goes with that image, and the new one
   records it `lost` (exit 125). The window is the few file writes before `exec`: milliseconds. It
-  is the gap in Avin already recorded in `decisions.md` under Restart ("Known gaps in Avin").
+  is the gap in Avin already recorded in [restart.md](restart.md) ("Known gaps in Avin").
 - **Can be lost, case 2**: once `exec` has succeeded there is no way back. A new program that
   exits while starting (`run`: a `config.json` it refuses, a take-slot directory that is not one, a
   socket it cannot bind) or that crashes ends the daemon, and every running job is then orphaned
