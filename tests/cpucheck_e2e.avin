@@ -1,0 +1,83 @@
+module tests
+
+// The soft CPU check end to end, through the executable under test, with the cores every running job
+// is measured using given by the test (`$MARSHAL_TEST_CORES` names a file holding them): a normal and
+// a low job held with their WHY and `waiting` event, an urgent job passing, the start in order once
+// cores free up, `marshal audit`'s count, and `"cpu_limit": "off"`.
+import avin.fs
+import avin.threads
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.marshal.protocol.JobView
+
+// A 10G budget and a limit of 2 cores.
+val CcConfig: string = "{\"memory\": \"10G\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\", \"cpu_limit\": 2}"
+
+// A home with `config` whose daemon reads every running job's cores from the file `cores` in it,
+// starting at `cores`.
+private ccHome(cores: string, config: string = CcConfig) -> string
+  val home = newHome(config)
+  ccCores(home, cores)
+  home
+
+// Sets the cores every running job of the daemon of `home` is measured using.
+private ccCores(home: string, cores: string) =
+  fs.writeText(home + "/cores.tmp", cores).flatMap(_ -> fs.rename(home + "/cores.tmp", home + "/cores")).ok.get
+
+private cm(home: string, args: string*) -> Ran = mWith(home, [("MARSHAL_TEST_CORES", home + "/cores")], args*)
+
+private ccSubmit(home: string, args: string*) -> long
+  val r = cm(home, (["submit"] ++ args.toVector)*)
+  assert(r.code == 0, r.out)
+  idIn(r.out)
+
+private ccView(home: string, id: long) -> JobView
+  val r = cm(home, "status", id.toString(), "--json")
+  assert(r.code == 0, r.out)
+  json.decode[JobView](r.out.trim).ok.get
+
+@test(
+  "cpu check e2e: normal and low jobs wait while the running jobs use the limit, urgent passes, and they start in order once cores free up"
+)
+ccE2eHoldsThenStarts()
+  val home = ccHome("2.5")
+  defer cleanUp(home)
+  val a = ccSubmit(home, "--mem", "1G", "--", "sleep", "300")
+  assert(within(10000, () -> ccView(home, a).state == "running"), cm(home, "ls").out)
+  val b = ccSubmit(home, "--mem", "1G", "--", "sleep", "300")
+  val low = ccSubmit(home, "--low", "--mem", "1G", "--", "sleep", "300")
+  assert(within(10000, () -> ccView(home, b).why == "blocked (cpu: 2.5 of 2 cores busy)"), ccView(home, b).why)
+  assert(within(10000, () -> ccView(home, low).why == "blocked (cpu: 2.5 of 2 cores busy)"), ccView(home, low).why)
+  val waited = events(home).filter(
+    e -> e.get("id").flatMap(v -> v.asLong) == Some(b) && e("event").asString == Some("waiting")
+  )
+  assert(waited.exists(e -> e.get("why_kind").flatMap(v -> v.asString) == Some("cpu")), eventsOf(home, b).mkString(","))
+  // an urgent job ignores the check
+  val u = ccSubmit(home, "--urgent", "--mem", "1G", "--", "sleep", "300")
+  assert(within(10000, () -> ccView(home, u).state == "running"), cm(home, "ls").out)
+  threads.sleep(millis(2500))
+  assertEq(ccView(home, b).state, "queued")
+  assertEq(ccView(home, low).state, "queued")
+  assertEq(ccView(home, b).why, "blocked (cpu: 5 of 2 cores busy)")
+  // cores free up: the normal job starts, then the low one, neither as a borrower
+  ccCores(home, "0.4")
+  assert(within(15000, () -> ccView(home, low).state == "running"), cm(home, "ls").out)
+  val vb = ccView(home, b)
+  val vl = ccView(home, low)
+  assertEq(vb.state, "running")
+  assert(vb.startedAt <= vl.startedAt, s"${vb.startedAt} > ${vl.startedAt}")
+  assert(!vb.borrower && !vl.borrower, "borrowing")
+  // the audit counts the waits by the kind of WHY they waited with: the normal job's was the CPU (the
+  // low one's last WHY may be `starting`, from the pass after the normal job was first measured)
+  val r = cm(home, "audit")
+  assertEq(r.code, 0)
+  assert(r.out.contains("waited on: cpu "), r.out)
+
+@test("cpu check e2e: with cpu_limit off, jobs start whatever their cores")
+ccE2eOff()
+  val home = ccHome("50", "{\"memory\": \"10G\", \"cpu_limit\": \"off\"}")
+  defer cleanUp(home)
+  val a = ccSubmit(home, "--mem", "1G", "--", "sleep", "300")
+  assert(within(10000, () -> ccView(home, a).state == "running"), cm(home, "ls").out)
+  val b = ccSubmit(home, "--mem", "1G", "--", "sleep", "300")
+  assert(within(10000, () -> ccView(home, b).state == "running"), cm(home, "ls").out)

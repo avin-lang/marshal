@@ -115,8 +115,9 @@ alive(state: string) -> bool = state == "running" || state == "stopping"
 
 // The scheduler's view of a job not running; `held` holds it whatever its own state (a paused queue).
 // Its seq is twice its id, leaving the odd numbers for take-slot's waiters (`waiterJob`). `gateShut`
-// says its quiet gate is shut (`--quiet-load`).
-schedJob(j: Job, held: bool, gateShut: bool = false) -> sched.Job =
+// says its quiet gate is shut (`--quiet-load`); `cores` what the CPU check counts it using from its
+// start until it is measured (`sched.Job`).
+schedJob(j: Job, held: bool, gateShut: bool = false, cores: long = -1) -> sched.Job =
   sched.Job(
     j.id,
     j.id * 2,
@@ -129,7 +130,8 @@ schedJob(j: Job, held: bool, gateShut: bool = false) -> sched.Job =
     j.state != "waiting",
     j.owner,
     false,
-    gateShut
+    gateShut,
+    cores
   )
 
 // Whether job `j` waits at its quiet gate: a `--quiet-load` job not started that a pass found would
@@ -188,8 +190,8 @@ sizingOf(j: Job) -> sched.Sizing =
     if probing(j) then 0 else j.resv
   ) else sched.Settling
 
-// The scheduler's view of a running job.
-schedRunning(j: Job) -> sched.Running =
+// The scheduler's view of a running job; `cores` what the CPU check counts it using (`sched.Running`).
+schedRunning(j: Job, cores: long = -1) -> sched.Running =
   sched.Running(
     schedJob(j, false),
     j.startedAt,
@@ -198,8 +200,13 @@ schedRunning(j: Job) -> sched.Running =
     j.state == "stopping",
     false,
     j.peak,
-    sizingOf(j)
+    sizingOf(j),
+    cores
   )
+
+// What the CPU check counts a job using, in hundredths of a core: `now`, what its run was last
+// measured using, once it has been; until then `expected`, what it is expected to use (-1 unknown).
+countedCores(now: long, expected: long) -> long = if now >= 0 then now else expected
 
 // The scheduler's view of the live take-slot run `pid`, first seen at `since` and measured using
 // `measured` bytes: a normal run by its arrival that reserves `defaultMem`, so it is charged
@@ -320,7 +327,8 @@ afterSays(after: Vector[long], afterAny: bool, ended: (long) -> Option[bool]) ->
 // different amount free) is no change of reason: the empty string for none, else `held`, `after`, `paused`,
 // `pressure`, `disk`, `landing`, `nominated`, `exclusive`, `take-slot`, `cannot fit` (more than
 // marshal could free), `reserved`, `behind higher`, `polite`, `memory` (what running jobs hold),
-// `machine` (the live reading), `quiet` (waiting for quiet, `--quiet-load`) or `starting`.
+// `machine` (the live reading), `cpu` (the soft CPU check), `quiet` (waiting for quiet,
+// `--quiet-load`) or `starting`.
 whyKind(why: string) -> string
   if why.isEmpty then return ""
   val kinds = [
@@ -339,9 +347,22 @@ whyKind(why: string) -> string
     ("polite", "polite"),
     ("waiting for quiet", "quiet"),
     ("blocked (machine", "machine"),
+    ("blocked (cpu", "cpu"),
     ("blocked", "memory")
   ]
   kinds.find(k -> why.startsWith(k.0)).map(k -> k.1).getOrElse("starting")
+
+// Why the soft CPU check holds a job: `blocked (cpu: 19.2 of 18 cores busy)`, the cores marshal's
+// running jobs are counted using against the limit. Where some are not yet measured and nothing is
+// learned of them (each counted as the whole limit), the figure is what the others are counted
+// using, and they are named: `blocked (cpu: 3.2 of 18 cores busy; #12 not measured yet)`.
+cpuWhy(running: Vector[sched.Running], cfg: sched.Config) -> string
+  val unknown = sched.unmeasured(running)
+  val known = running.filter(r -> !r.outside && r.cores >= 0).map(r -> r.cores).sum
+  val waitingOn = if unknown.isEmpty then "" else "; " + unknown.map(
+    r -> s"#${r.job.id}"
+  ).mkString(", ") + " not measured yet"
+  s"blocked (cpu: ${marshal.formatCores(known)} of ${marshal.formatCores(cfg.cpuLimit)} cores busy$waitingOn)"
 
 // What the room a job is charged in a size a person reads.
 private sizeText(bytes: long) -> string = marshal.roundSize(if bytes > 0 then bytes else 0)
@@ -408,5 +429,8 @@ whyOf(
   val untouched = running.map(r -> if sched.holding(r) > r.measured then sched.holding(r) - r.measured else 0).sum
   val machine = reading.available - untouched - others
   if machine < j.resv + cfg.memFloor then return s"blocked (machine: ${sizeText(machine)} free$takeSlot)"
+  // the soft CPU check is named last of the reasons: memory is the hard limit, and a job held by both
+  // says memory, so that a new job's first unmeasured seconds do not flip every queued job's WHY
+  if sched.cpuHeld(j, running, cfg) then return cpuWhy(running, cfg)
   for b in blocker.toList do return s"behind #$b"
   "starting"
