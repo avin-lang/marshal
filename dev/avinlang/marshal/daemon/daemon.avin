@@ -51,7 +51,7 @@ import dev.avinlang.marshal.protocol.{Amend, Rerun, Polite, Kinds}
 import dev.avinlang.marshal.ledger
 import dev.avinlang.marshal.remote
 import dev.avinlang.marshal.sched
-import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Evict}
+import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Unnominate, Evict}
 import dev.avinlang.marshal.takeslot
 import dev.avinlang.marshal.protocol.{HolderView, TakeSlotView}
 
@@ -413,7 +413,19 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.eligibleSince = t
     jobs(id) = j
     record("submitted", j)
-    Submitted(viewOf(j), note)
+    val warning = memWarning(spec, id)
+    Submitted(viewOf(j), if note.isEmpty then warning else if warning.isEmpty then note else s"$note\n$warning")
+
+  // The warning for a `--mem` more than marshal could free now with all its own jobs gone
+  // (`sched.roomWithout`): the job is queued all the same, and waits, holding nothing back, until it
+  // could fit. Empty for none.
+  memWarning(spec: Spec, id: long) -> string
+    if spec.mem < 0 then return ""
+    val cfg = sched.Config(budgetNow(self), config.memFloor, config.killFloor)
+    val room = sched.roomWithout(schedRunningAll(), schedReading(), cfg)
+    if spec.mem <= room then return ""
+    val most = marshal.roundSize(larger(room, 0))
+    s"marshal: warning: --mem ${marshal.roundSize(spec.mem)} is more than marshal could free now (at most $most); job $id waits until it fits"
 
   // ---- starting, stopping, ending ----
 
@@ -803,6 +815,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         Nominate(id, memory) ->
           nominations = nominations.filter(n -> n.id != id) ++ [NominationView(id, memory, victims.getOrElse(id, []))]
           dirty = true
+        Unnominate(id) ->
+          nominations = nominations.filter(n -> n.id != id)
+          dirty = true
         Evict(id) ->
           evictAfter = t + config.evictIntervalMs
           stopJob(jobs(id), learn.Evicted, config.preemptGraceMs)
@@ -935,7 +950,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         dirty = true
         // one event for a change of reason, none for a change of wording within it
         if changed then record("waiting", j, [("why_kind", Json.str(kind))])
-      if sched.eligible(sj) && blocker.isEmpty then blocker = Some(sj.id)
+      // a job that cannot fit at all holds back nothing (`sched.couldFit`)
+      if sched.eligible(sj) && blocker.isEmpty && sched.couldFit(sj, running, r, cfg) then blocker = Some(sj.id)
 
   // A `stop --wait` once nothing runs, and a `restart --wait` once no critical or exclusive job runs.
   checkMoments()

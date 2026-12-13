@@ -18,6 +18,14 @@ module dev.avinlang.marshal.sched
 //   preempt: the smallest prefix of them, lowest level then newest start first, that makes it fit,
 //   then each spared again in reverse whose survival still lets it fit. The room it will take is
 //   then nominated for it, so no borrower refills it while they stop.
+// - A nomination stands only for that one job, and only while it would fit once the jobs already
+//   stopping are gone. Every other nomination is dropped in the pass that finds it: a held, unready,
+//   started or ended job's, a job's no longer first, and a job's whose victims have gone while it
+//   still does not fit.
+// - A job that could not fit even with every job marshal started gone and no room nominated
+//   (`couldFit`) waits without holding back the jobs after it: it is not first for the rule above,
+//   it preempts nothing, and the jobs after it start as non-borrowers. Once the memory outside
+//   marshal falls far enough that it could fit, it is first again.
 // - A job preempted or evicted once (`noBorrow`) never starts as a borrower again.
 // - An exclusive job is charged the whole budget and starts only when nothing runs; while it runs
 //   nothing starts.
@@ -110,12 +118,14 @@ data Nomination(id: long, memory: long)
 // What the daemon does. `Start` starts a job, recording whether it is a borrower. `Preempt` ends a
 // running job (SIGTERM, SIGKILL after the grace, requeued with `noBorrow`) for waiting job `forJob`.
 // `Nominate` sets the room held for waiting job `id` to `memory`, what it is charged when it starts
-// (`charge`). `Evict` ends one running job under pressure (requeued once with `noBorrow`). The
-// daemon drops a job's nomination when it starts or leaves the queue.
+// (`charge`). `Unnominate` drops the room held for job `id`. `Evict` ends one running job under
+// pressure (requeued once with `noBorrow`). The daemon also drops a job's nomination when it starts
+// or leaves the queue.
 data Action
   Start(id: long, borrower: bool)
   Preempt(id: long, forJob: long)
   Nominate(id: long, memory: long)
+  Unnominate(id: long)
   Evict(id: long)
 
 // A level's place in the order: higher goes first.
@@ -236,6 +246,25 @@ fits(
   val landingOk = j.level != Critical || reading.landingFree
   accounting && live && reading.diskOk && exclusiveOk && landingOk
 
+// The most memory any one job could reserve now with every job marshal started gone and no room
+// nominated: the budget less what take-slot's runs (`outside`) hold, and the machine's available
+// memory, with what marshal's jobs are measured using returned to it, less what take-slot's runs
+// reserved but have not touched and the floor. The rest of the machine is not marshal's to free.
+roomWithout(running: Vector[Running], reading: Reading, cfg: Config) -> long
+  val kept = running.filter(r -> r.outside)
+  val freed = running.filter(r -> !r.outside).map(r -> r.measured).sum
+  val untouched = kept.map(r -> larger(0, holding(r) - r.measured)).sum
+  val books = cfg.budget - kept.map(r -> held(r)).sum
+  val machine = reading.available + freed - untouched - cfg.memFloor
+  if books < machine then books else machine
+
+// Whether `j` could fit at all now, were every job marshal started gone and no room nominated
+// (`roomWithout`). Only memory is asked: exclusivity, the landing lane and the disk are waits that
+// end, and a job waiting on them still holds back the jobs after it. An exclusive job asks for its
+// own reservation here, as in the live check.
+couldFit(j: Job, running: Vector[Running], reading: Reading, cfg: Config) -> bool =
+  j.resv <= roomWithout(running, reading, cfg)
+
 // The order preemption victims are taken in: lowest level first, then newest start first.
 victimOrder(a: Running, b: Running) -> int
   if a.job.level != b.job.level then return rank(a.job.level) - rank(b.job.level)
@@ -309,6 +338,14 @@ evictOne(running: Vector[Running]) -> Option[Running] =
 // `reservation` is the owner reservation standing now, if any (`Reservation`): its owner's jobs are
 // taken first, and another owner's job that starts is a borrower whether or not a job waits ahead of
 // it. Outside a reservation no job that started normally is ever preempted.
+//
+// Every pass prunes the nominations, so no path can leave one standing (the daemon's own drops,
+// when a job starts or ends, only come sooner): the
+// nominations of jobs not eligible and queued go first, before any other action (so even a pass
+// under pressure drops them); a job that cannot fit at all loses its own as it is passed over; and at
+// the end every nomination but the first blocked job's, kept only while it would fit once the jobs
+// already stopping are gone, is dropped. A head job that cannot fit therefore never stalls the
+// queue: its room goes and it holds nothing back.
 decide(
     jobs: Vector[Job],
     running: Vector[Running],
@@ -319,14 +356,20 @@ decide(
     evictAfter: long = 0,
     reservation: Option[Reservation] = None
 ) -> Vector[Action]
-  if reading.pressure == PressureCritical || reading.available < cfg.killFloor
-    if now < evictAfter then return []
-    return evictOne(running).map(r -> Evict(r.job.id)).toList.toVector
-  if reading.pressure == PressureWarn then return []
   val out = Buffer[Action]()
+  val waiting = jobs.filter(j -> eligible(j) && !j.outside).map(j -> j.id)
+  for n in nominated
+    if !waiting.contains(n.id) then out += Unnominate(n.id)
+  var noms = nominated.filter(n -> waiting.contains(n.id))
+  if reading.pressure == PressureCritical || reading.available < cfg.killFloor
+    if now >= evictAfter
+      for r in evictOne(running).toList do out += Evict(r.job.id)
+    return out.toVector
+  if reading.pressure == PressureWarn then return out.toVector
   var live = running
-  var noms = nominated
   var blockedAhead = false
+  // the one job whose nomination stands after this pass
+  var kept: long = -1
   for j in passOrder(jobs.filter(eligible), reservation)
     // a waiter marshal cannot start (take-slot's) holds back everything after it in the order
     if j.outside then break
@@ -338,18 +381,38 @@ decide(
       live = live ++ [Running(j, now, 0, borrowing)]
       noms = noms.filter(n -> n.id != j.id)
       continue
-    if !blockedAhead
-      val victims = minimalVictims(j, live, noms, reading, cfg, reservation)
-      if victims.nonEmpty
-        for v in victims do out += Preempt(v.job.id, j.id)
-        // The nomination is the room `j` takes when it starts, not the memory its victims hold. Once
-        // they are gone `j` fits by construction, so that room is free; were only the victims' memory
-        // held, a borrower could start in the rest during their grace, `j` would no longer fit, and
-        // each grace could repeat that, so its wait would have no bound (I3).
-        val total = charge(j, cfg)
-        out += Nominate(j.id, total)
-        val ids = victims.map(v -> v.job.id)
-        live = live.map(r -> if ids.contains(r.job.id) then stopped(r) else r)
-        noms = noms.filter(n -> n.id != j.id) ++ [Nomination(j.id, total)]
+    if blockedAhead then continue
+    val nominatedNow = noms.exists(n -> n.id == j.id)
+    // a job that could not fit with all of marshal's own work gone holds no room and holds back
+    // nothing: waiting on it would wait on memory marshal cannot free (I3)
+    if !couldFit(j, live, reading, cfg)
+      if nominatedNow
+        out += Unnominate(j.id)
+        noms = noms.filter(n -> n.id != j.id)
+      continue
+    val victims = minimalVictims(j, live, noms, reading, cfg, reservation)
+    if victims.nonEmpty
+      for v in victims do out += Preempt(v.job.id, j.id)
+      // The nomination is the room `j` takes when it starts, not the memory its victims hold. Once
+      // they are gone `j` fits by construction, so that room is free; were only the victims' memory
+      // held, a borrower could start in the rest during their grace, `j` would no longer fit, and
+      // each grace could repeat that, so its wait would have no bound (I3).
+      val total = charge(j, cfg)
+      out += Nominate(j.id, total)
+      val ids = victims.map(v -> v.job.id)
+      live = live.map(r -> if ids.contains(r.job.id) then stopped(r) else r)
+      noms = noms.filter(n -> n.id != j.id) ++ [Nomination(j.id, total)]
+      kept = j.id
+    elif nominatedNow
+      // its room stands while the jobs already stopping are what it waits for; once they are gone
+      // and it still does not fit, the room is stale and goes now, so the jobs after it may use it
+      val stopping = live.filter(r -> r.stopping).map(r -> r.job.id)
+      if fits(j, live, stopping, noms, reading, cfg)
+        kept = j.id
+      else
+        out += Unnominate(j.id)
+        noms = noms.filter(n -> n.id != j.id)
     blockedAhead = true
+  for n in noms
+    if n.id != kept then out += Unnominate(n.id)
   out.toVector

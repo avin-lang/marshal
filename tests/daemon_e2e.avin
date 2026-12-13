@@ -10,7 +10,7 @@ import avin.signal
 import avin.threads
 import avin.time.millis
 import dev.avinlang.json
-import dev.avinlang.marshal.protocol.JobView
+import dev.avinlang.marshal.protocol.{JobView, StatusView}
 
 val SmallConfig: string = "{\"memory\": \"10G\", \"preempt_grace\": \"1s\", \"evict_interval\": \"1s\", \"kill_grace\": \"1s\"}"
 
@@ -220,3 +220,67 @@ lsColumns()
   assert(heading.contains("DESCRIPTION") && !heading.contains("LABEL"), lines(0))
   val row = lines.find(l -> l.contains("first job")).get.split(" ").filter(w -> w.nonEmpty).toVector
   assertEq(row.take(3), [a.toString(), "ann", "gate"])
+
+// The daemon's status, as `status --json` gives it.
+overview(home: string) -> StatusView
+  val r = m(home, "status", "--json")
+  assert(r.code == 0, r.out)
+  json.decode[StatusView](r.out.trim).ok.get
+
+@test(
+  "daemon: a job that cannot fit even with marshal's jobs gone is warned of at submit, says so, holds nothing back, and runs once it could"
+)
+cannotFitHoldsNothingBack()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  // 6G available, less the 2G floor: at most about 4G could be freed
+  setPressure(home, 1, 0, 6 * G)
+  val first = sleeper(home, "--mem", "1G")
+  assert(reaches(home, first, "running"), "the first job runs")
+  assert(within(20000, () -> overview(home).available == 6 * G), "the daemon has read the machine")
+  val r = m(home, "submit", "--mem", "5G", "--", "sleep", "300")
+  assertEq(r.code, 0)
+  val warnings = r.out.lines.filter(l -> l.startsWith("marshal: warning:")).toVector
+  assertEq(warnings.length, 1)
+  assert(
+    warnings(0).startsWith("marshal: warning: --mem 5.0G is more than marshal could free now (at most 4"),
+    warnings(0)
+  )
+  val big = idIn(r.out)
+  assert(warnings(0).endsWith(s"job $big waits until it fits"), warnings(0))
+  // one that fits is not warned of, and starts past it as a non-borrower
+  val small = m(home, "submit", "--mem", "1G", "--", "sleep", "300")
+  assert(!small.out.contains("warning"), small.out)
+  val later = idIn(small.out)
+  assert(reaches(home, later, "running"), m(home, "ls").out)
+  assert(!view(home, later).borrower, "a job behind one that cannot fit does not borrow")
+  val why = view(home, big).why
+  assert(why.startsWith("cannot fit now (needs 5.0G, at most 4"), why)
+  assert(why.endsWith(" could be freed)"), why)
+  assertEq(overview(home).nominations.length, 0)
+  // once the machine has the room, it runs
+  setPressure(home, 1, 0, 10 * G)
+  assert(reaches(home, big, "running"), m(home, "ls").out)
+
+@test("daemon: holding a job drops the room nominated for it at once, and a job after it starts in that room")
+holdDropsNomination()
+  val home = newHome(
+    "{\"memory\": \"10G\", \"preempt_grace\": \"30s\", \"evict_interval\": \"1s\", \"kill_grace\": \"1s\"}"
+  )
+  defer cleanUp(home)
+  val a = sleeper(home, "--mem", "2G")
+  assert(reaches(home, a, "running"), "a runs")
+  val b = sleeper(home, "--mem", "9G")
+  // c ignores the SIGTERM of its preemption, so it stops for the whole 30s grace
+  val c = submitted(home, "--mem", "3G", "--", "perl", "-e", "$SIG{TERM} = 'IGNORE'; sleep 300")
+  assert(reaches(home, c, "running"), "c borrows")
+  assertEq(m(home, "kill", a.toString()).code, 0)
+  assert(within(20000, () -> overview(home).nominations.exists(n -> n.id == b)), m(home, "ls").out)
+  assertEq(m(home, "hold", b.toString()).code, 0)
+  assertEq(overview(home).nominations.length, 0)
+  assertEq(view(home, b).why, "held")
+  // c still stops, holding 3G: beside it, a 1G job fits, which b's 9G nomination would have refused
+  val d = sleeper(home, "--mem", "1G")
+  assert(reaches(home, d, "running", 10000), m(home, "ls").out)
+  assert(!view(home, d).borrower, "nothing eligible waits ahead of it")
+  assertEq(view(home, c).state, "stopping")

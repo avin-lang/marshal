@@ -23,9 +23,23 @@ clock, and the e2e ones against a real daemon.
 - **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
 - **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
   for longer than one scheduler tick plus the preemption grace. (Such a job is a borrower of J and
-  is preempted the moment J would fit without it.)
-- **I4 First come, first served within a level.** If A is ahead of B, both eligible, and neither
-  borrows, A starts no later than B.
+  is preempted the moment J would fit without it.) This binds while J **could fit**: while
+  `J.resv ≤ room₀`, where `room₀` is the most any one job could reserve with every job marshal
+  started gone and nothing nominated — the budget less what take-slot's runs hold, and the
+  available memory plus what marshal's jobs are measured using, less what take-slot's runs
+  reserved but have not touched and less `mem_floor` (`sched.roomWithout`). A J that could not fit
+  waits on memory marshal cannot free, so it holds back nothing: it blocks no job behind it (they
+  start as non-borrowers), preempts nothing, holds no nomination, and its WHY reads
+  `cannot fit now (needs 40G, at most 34G could be freed)`. The moment the memory outside marshal
+  falls so that it could fit, it blocks and preempts as any job does, so its wait stays bounded by
+  marshal's own work once the machine has the room.
+- **I3a No standing nomination.** A nomination exists only for the first eligible job in order that
+  could fit and does not fit, and only while it would fit once the jobs already stopping are gone.
+  A job held, made unready, killed, started or ended, a job no longer first, and a job whose victims
+  have gone while it still does not fit lose theirs in the next pass. So no nomination outlives
+  what it was for, and a head job that cannot fit never stalls the queue.
+- **I4 First come, first served within a level.** If A is ahead of B, both eligible, neither
+  borrows, and A could fit (I3), A starts no later than B.
 - **I5 No decision rests on a duration.** The admission function takes no duration, ETA or deadline
   as input. This is checked structurally: `decide` has no such parameter.
 - **I6 Preemption is minimal.** Preempting for J kills only borrowers of J, only when their removal
@@ -109,7 +123,9 @@ Config   { budget (polite applied), memFloor, killFloor, evictInterval }
 The amount held is the waiting job's own reservation, not just its victims' memory. Holding only
 the victims' memory would let a borrower take the remaining slack during the grace, so the job
 would no longer fit, and that could repeat every grace with I3 unbounded. The scheduler core found
-this and implements the job's own reservation.
+this and implements the job's own reservation. `decide` is the one place nominations are dropped
+(I3a, action `unnominate`): a nomination left standing once its victims had gone, for a job that
+then still did not fit, once held every job behind it for 40 minutes (0.6.3).
 
 ### 3.2 One pass
 
@@ -118,6 +134,7 @@ The daemon runs `decide` on every event (submit, end, release, amend, measuremen
 
 ```
 decide(jobs, running, nominated, reading, cfg) -> actions:
+  unnominate every job not eligible and queued     // I3a, even under pressure
   if reading.pressure == critical or reading.available < cfg.killFloor:
       return evictOne()                              // 3.5; nothing starts this pass
   if reading.pressure == warn: return []             // I2
@@ -126,10 +143,15 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
       if J.noBorrow and blockedAhead: continue       // anti-churn: it never borrows again
       if fits(J, room(excluding J's own nomination)):
           start(J, borrower = blockedAhead); continue
-      if not blockedAhead:                           // only the first blocked job preempts
-          V = minimalVictims(J)
-          if V != none: preempt(V); nominate(J, J.resv)
+      if blockedAhead: continue                      // only the first blocked job preempts
+      if not couldFit(J):                            // I3: more than marshal could free
+          unnominate(J); continue                    // it blocks nothing
+      V = minimalVictims(J)
+      if V != none: preempt(V); nominate(J, J.resv); keep J's nomination
+      elif J nominated and fits(J, with the stopping jobs gone): keep J's nomination
+      else: unnominate(J)                            // stale: its victims are gone (I3a)
       blockedAhead = true                            // later jobs may still borrow what is left
+  unnominate every nomination not kept               // I3a: one at most stands
   return actions
 
 fits(J, room) = accounting(J) and live(J) and diskOk and exclusiveOk(J)
@@ -178,6 +200,10 @@ alone on macOS, and the record says so.
 
 - **Larger than the machine.** `--mem` above the budget is refused at submit (exit 2). A learned
   peak above the budget is capped at the budget: the job ran once, so it can run alone.
+- **Larger than marshal could free now.** A `--mem` within the budget but above `room₀` (I3) at
+  submit is accepted, and the client prints one line to stderr: `marshal: warning: --mem 40G is
+  more than marshal could free now (at most 34G); job 21 waits until it fits`. The job waits with
+  the WHY `cannot fit now (…)`, holding nothing back, until the memory outside marshal falls.
 - **Critical needing the whole machine.** It heads the order. Nothing behind it starts except as a
   borrower. When the jobs that started before it end, the borrowers are preempted and it starts.
   Its wait is bounded by the deadlines of the non-borrowers running when it arrived, plus
@@ -534,7 +560,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `--retries`, `--retry-delay` | drop: refused (exit 2) | retrying on failure is the caller's policy; marshal requeues only what it killed itself. Drops the waiting-to-retry state |
 | `run-type`, `train` | drop: print the replacement, exit 2 | see below |
 | `wait`, `events` | keep | `landing-done` becomes `critical-done`; filter `kind=` keeps its name (the new kind) and `level=` is added; new events `preempted`, `requeued`, `evicted`, `oom` |
-| `ls` | keep | `--lane` becomes `--level`; `--kind` filters by the new kind; columns lose UNITS and FROM; KIND shows the kind; gain LEVEL and a WHY for each queued job (`blocked (needs 20G, 12G free)`, `behind #12`, `pressure (warn)`, `nominated (preempting #31)`, `after #5`, `held`) |
+| `ls` | keep | `--lane` becomes `--level`; `--kind` filters by the new kind; columns lose UNITS and FROM; KIND shows the kind; gain LEVEL and a WHY for each queued job (`blocked (needs 20G, 12G free)`, `cannot fit now (needs 40G, at most 34G could be freed)`, `behind #12`, `pressure (warn)`, `nominated (preempting #31)`, `after #5`, `held`) |
 | `kill` (+ `--owner`, `--label`, `--all`) | keep | `--include-landing` becomes `--include-critical` |
 | `rerun` | keep | |
 | `clean` | keep | also removes the `runs/`, `steps/` and `typed/` directories 0.5 left behind |
