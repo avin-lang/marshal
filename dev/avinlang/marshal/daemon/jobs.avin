@@ -131,7 +131,8 @@ schedJob(j: Job, held: bool, gateShut: bool = false, cores: long = -1) -> sched.
     j.owner,
     false,
     gateShut,
-    cores
+    cores,
+    j.preemptions + j.evictions
   )
 
 // Whether job `j` waits at its quiet gate: a `--quiet-load` job not started that a pass found would
@@ -326,7 +327,8 @@ afterSays(after: Vector[long], afterAny: bool, ended: (long) -> Option[bool]) ->
 // The kind of reason a WHY gives, so that a change of wording within one kind (another blocker, a
 // different amount free) is no change of reason: the empty string for none, else `held`, `after`, `paused`,
 // `pressure`, `disk`, `landing`, `nominated`, `exclusive`, `take-slot`, `cannot fit` (more than
-// marshal could free), `reserved`, `behind higher`, `polite`, `memory` (what running jobs hold),
+// marshal could free), `preempted` (a job stopped before, held back as a borrower: `sched.reborrows`),
+// `behind higher`, `polite`, `memory` (what running jobs hold),
 // `machine` (the live reading), `cpu` (the soft CPU check), `quiet` (waiting for quiet,
 // `--quiet-load`) or `starting`.
 whyKind(why: string) -> string
@@ -342,7 +344,9 @@ whyKind(why: string) -> string
     ("exclusive", "exclusive"),
     ("behind take-slot", "take-slot"),
     ("cannot fit", "cannot fit"),
-    ("reserved for", "reserved"),
+    ("preempted", "preempted"),
+    ("evicted", "preempted"),
+    ("stopped", "preempted"),
     ("behind #", "behind higher"),
     ("polite", "polite"),
     ("waiting for quiet", "quiet"),
@@ -367,12 +371,22 @@ cpuWhy(running: Vector[sched.Running], cfg: sched.Config) -> string
 // What the room a job is charged in a size a person reads.
 private sizeText(bytes: long) -> string = marshal.roundSize(if bytes > 0 then bytes else 0)
 
+// How a job marshal stopped `preemptions` and `evictions` times was stopped, as a WHY starts it:
+// `preempted once`, `evicted once`, `preempted 2 times`, or `stopped 3 times` where it was both.
+stopsPhrase(preemptions: int, evictions: int) -> string
+  val n = preemptions + evictions
+  val what = if evictions == 0 then "preempted" else if preemptions == 0 then "evicted" else "stopped"
+  if n <= 1 then s"$what once" else s"$what $n times"
+
 // Why queued job `j` has not started, after a pass that did not start it: `ls`'s WHY. `held` and
 // `paused` are the job's hold and the queue's; `firstAfter` the first of its `after` jobs not ended;
 // `nomination` the room held for it, with the jobs it preempted; `blocker` the first eligible job
 // ahead of it that did not start; `reservedFor` the owner of the reservation standing, if any;
 // `polite` whether `cfg.budget` is polite mode's share, which a job blocked by it is told against
 // what running jobs hold now (`sched.held`), not what they reserved when they started.
+// `blockerOwner` is the blocker's owner, and `stopped` how a job stopped before was stopped
+// (`stopsPhrase`; by `j.stops` as preemptions where empty): a job stopped before that waits as a
+// borrower names the job that could stop it again (`sched.reborrows`).
 whyOf(
     j: sched.Job,
     state: string,
@@ -385,7 +399,9 @@ whyOf(
     cfg: sched.Config,
     blocker: Option[long],
     reservedFor: Option[string],
-    polite: bool = false
+    polite: bool = false,
+    blockerOwner: string = "",
+    stopped: string = ""
 ) -> string
   if state == "held" then return "held"
   for id in firstAfter.toList do return s"after #$id"
@@ -413,9 +429,14 @@ whyOf(
     if b < 0 then return s"behind take-slot (pid ${-b})"
   val borrows = blocker.isDefined || reservedFor.exists(o -> o != j.owner)
   if j.noBorrow && borrows
-    for o in reservedFor.toList
-      if o != j.owner then return s"reserved for $o"
-    for b in blocker.toList do return s"behind #$b"
+    val was = if stopped.nonEmpty then stopped else stopsPhrase(j.stops, 0)
+    // the job passed over that could preempt it, were it to start as a borrower now
+    for b in blocker.toList
+      val whose = if blockerOwner.nonEmpty then s" ($blockerOwner)" else ""
+      return s"$was; waits while #$b$whose waits"
+    // nothing could preempt it, but it has been stopped as often as a borrower may be
+    if !sched.reborrows(j, false)
+      for o in reservedFor.toList do return s"$was; reserved for $o"
   val held = running.map(r -> sched.held(r)).sum
   val others = noms.filter(n -> n.id != j.id).map(n -> n.memory).sum
   val free = cfg.budget - held - others

@@ -203,11 +203,13 @@ A job starts when its reservation fits the budget beside what running jobs hold 
 When the first job in order does not fit, later jobs that do fit may still start, as **borrowers**:
 `ls` shows them `borrowing`. The moment the job they passed would fit without them, marshal
 **preempts** the fewest borrowers that make room (lowest level, then newest first): SIGTERM to the
-whole job, SIGKILL after `preempt_grace`, then back in the queue in its original place, never to
-borrow again. The room is held for the waiting job (`nominated`) so nothing else takes it.
+whole job, SIGKILL after `preempt_grace`, then back in the queue in its original place. The room is
+held for the waiting job (`nominated`) so nothing else takes it. A preempted job borrows again only
+while no job that could preempt it waits, so it is never preempted twice for work already waiting.
 
-**A job that started normally is never killed to make room.** Only borrowers are preemptible, and a
-job is preempted at most once. Nothing decides on a guessed duration: the order and the memory are
+**A job that started normally is never killed to make room.** Only borrowers are preemptible.
+Outside a reservation a job is preempted at most once; under one, at most three times, after which
+it waits for the window to end. Nothing decides on a guessed duration: the order and the memory are
 all.
 
 **Eviction.** When the machine's memory pressure turns critical, or free memory falls below
@@ -246,7 +248,8 @@ marshal run --exclusive --quiet-load auto --owner sysl --kind bench -- ./bench.s
 most 24h; it ends by itself, or with `unreserve`). While it stands, every job of another owner that
 starts starts as a borrower, so the reserving owner's jobs preempt them when they need the room. The
 machine stays busy between a release's jobs, and a release job never waits on another owner's job.
-Jobs already running when the window opens finish normally.
+Jobs already running when the window opens finish normally. A job the owner's work preempted
+borrows again as soon as none of the owner's jobs waits (at most three times).
 
 ## Reading the queue
 
@@ -259,9 +262,10 @@ why it has not started:
 | `blocked (needs 20G, 12G free)` | its reservation does not fit the budget beside what runs |
 | `blocked (machine: 6G free)` | the budget has room, but the machine's free memory does not |
 | `blocked (cpu: 19.2 of 18 cores busy)` | a normal or low job: marshal's running jobs use `cpu_limit` cores; `; #12 not measured yet` names a job counted at the whole limit until it is measured |
-| `behind #12` | a job ahead of it waits, and it may not borrow (it was preempted once) |
+| `behind #12` | a job ahead of it waits and holds it back |
 | `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
-| `reserved for sysl` | a reservation stands for another owner, and it may not borrow |
+| `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would start as a borrower that job #12 could preempt again, so it waits until #12 no longer does |
+| `preempted 3 times; reserved for sysl` | it has been stopped as often as a borrower may be, and waits for another owner's reservation to end |
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
 | `disk low` | free disk is under `disk_min` |
 | `exclusive #7 running`, `exclusive: 3 running` | an exclusive job runs, or this exclusive job waits for the machine to empty |

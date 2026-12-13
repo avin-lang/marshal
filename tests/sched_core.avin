@@ -145,7 +145,7 @@ scI6MinimalPreemption()
   val grown = scRun(scJob(7, Normal, 4), 50, measuredG = 12, borrower = true)
   assertEq(scDecide([gate], [old, grown, newer]), [Preempt(7, 1), Nominate(1, 12 * scG)])
 
-@test("sched core I7: a job preempted once never starts as a borrower, so it is never preempted twice")
+@test("sched core I7: outside a reservation a job preempted once never borrows again, so is never preempted twice")
 scI7AtMostOnce()
   val r = [scRun(scJob(9, Normal, 16), 0)]
   val head = scJob(1, Urgent, 20)
@@ -286,9 +286,10 @@ scReservePreempts()
   val b = scRun(scOwned(1, Urgent, 20, "other"), 60, borrower = true)
   val j = scOwned(2, Normal, 20, "rel", since = 80)
   assertEq(scReserved([j], [b]), [Preempt(1, 2), Nominate(2, 20 * scG)])
-  // the preempted job, back with noBorrow, does not start beside the owner's while the window stands
+  // the preempted job, back with noBorrow, borrows again beside the owner's once no job of the owner
+  // waits (tests/reborrow.avin)
   val back = scOwned(1, Urgent, 4, "other", since = 90, noBorrow = true)
-  assertEq(scReserved([back], [scRun(j, 90)]), [])
+  assertEq(scReserved([back], [scRun(j, 90)]), [Start(1, true)])
 
 @test("sched core reservation: a job running before the window opened is never preempted")
 scReserveSparesEarlier()
@@ -559,7 +560,12 @@ private scFits(j: Job, running: Vector[Running], gone: Vector[long], noms: Vecto
     && reading.available + freed - untouched - nominated >= j.resv + scCfg.memFloor
     && !exclusiveLeft && (!j.exclusive || !anyLeft)
 
-private scAheadOf(a: Job, b: Job) -> bool = sched.ahead(a, b)
+// Whether `a` comes before `b` in a pass: by the order, and under `reservation` the reserving owner's
+// jobs first.
+private scAheadOf(a: Job, b: Job, reservation: Option[sched.Reservation] = None) -> bool = reservation match
+  None -> sched.ahead(a, b)
+  Some(v) ->
+    if (a.owner == v.owner) != (b.owner == v.owner) then a.owner == v.owner else sched.ahead(a, b)
 
 private scPick(rng: Random, n: int) -> int = rng.nextInt(n)
 
@@ -571,7 +577,8 @@ private scCheckPass(
     running: Vector[Running],
     noms: Vector[Nomination],
     reading: Reading,
-    evicting: bool
+    evicting: bool,
+    reservation: Option[sched.Reservation] = None
 ) -> unit
   val eligible = jobs.filter(j -> sched.eligible(j))
   var cur = running
@@ -591,10 +598,16 @@ private scCheckPass(
         // I4: a non-borrower starts only once every eligible job ahead of it has, or could not fit
         if !borrower
           for x in eligible
-            if scAheadOf(x, j) && sched.couldFit(x, running, reading, scCfg)
+            if scAheadOf(x, j, reservation) && sched.couldFit(x, running, reading, scCfg)
               assert(started.contains(x.id), s"step $step: job $id started before job ${x.id}")
-        // I7
-        if borrower then assert(!j.noBorrow, s"step $step: job $id borrowed again after a preemption")
+        // I7: a job stopped before borrows only while no job that could preempt it waits, and only
+        // while it has been stopped fewer than `MaxStops` times
+        if borrower && j.noBorrow
+          assert(j.stops < sched.MaxStops, s"step $step: job $id borrowed again after ${j.stops} stops")
+          for x in eligible
+            val could = !sched.sitsOut(x, reservation) && sched.couldFit(x, running, reading, scCfg)
+            if x.id != id && scAheadOf(x, j, reservation) && could
+              assert(started.contains(x.id), s"step $step: job $id borrowed again while job ${x.id} waits")
         started += id
         cur = cur ++ [Running(j, 0, 0, borrower)]
         curNoms = curNoms.filter(n -> n.id != id)
@@ -623,7 +636,10 @@ private scCheckPass(
     val v = victims.toVector
     for id in v
       val r = stateAtPreempt.find(x -> x.job.id == id).get
-      assert(!r.stopping && sched.preemptible(r, j), s"step $step: job $id is no borrower of job ${j.id}")
+      assert(
+        !r.stopping && sched.preemptibleUnder(r, j, reservation),
+        s"step $step: job $id is no borrower of job ${j.id}"
+      )
       assert(
         !scFits(j, stateAtPreempt, stopping ++ v.filter(x -> x != id), nomsAtPreempt, reading),
         s"step $step: job $id need not have died"
@@ -635,30 +651,49 @@ private scCheckPass(
   // I3: the first eligible job not started, if its borrowers' removal would make it fit, preempts
   // (or its victims are already stopping)
   if !evicting && reading.pressure != PressureWarn
-    val waiting = sched.inOrder(eligible).filter(
-      j -> !started.contains(j.id) && sched.couldFit(j, running, reading, scCfg)
+    val waiting = sched.passOrder(eligible, reservation).filter(
+      j -> !started.contains(j.id) && !sched.sitsOut(j, reservation) && sched.couldFit(j, running, reading, scCfg)
     )
     if waiting.nonEmpty
       val j = waiting(0)
       val atJ = running ++ eligible.filter(
-        x -> started.contains(x.id) && scAheadOf(x, j)
+        x -> started.contains(x.id) && scAheadOf(x, j, reservation)
       ).map(x -> Running(x, 0, 0, false))
       val stopping = atJ.filter(r -> r.stopping).map(r -> r.job.id)
-      val borrowers = atJ.filter(r -> !r.stopping && sched.preemptible(r, j)).map(r -> r.job.id)
+      val borrowers = atJ.filter(r -> !r.stopping && sched.preemptibleUnder(r, j, reservation)).map(r -> r.job.id)
       val nomsAtJ = noms.filter(n -> !started.contains(n.id))
       if scFits(j, atJ, stopping ++ borrowers, nomsAtJ, reading) && !scFits(j, atJ, stopping, nomsAtJ, reading)
         assertEq(preemptFor, j.id)
 
 @test("sched core property: random submits, ends, readings and growth keep I1, I3, I4, I6 and I7")
 scProperty()
-  val rng = Random(20261212)
+  val run = scPropertyRun(20261212, None)
+  // outside a reservation a job stopped once never borrows again, so none is preempted twice
+  assertEq(run.reborrows, 0)
+
+@test("sched core property: the same under a reservation, with owners, and stopped jobs borrowing again")
+scPropertyReserved()
+  val run = scPropertyRun(20261213, Some(sched.Reservation("rel", 1000)))
+  assert(run.reborrows > 10, s"only ${run.reborrows} starts as a borrower again")
+
+// What a randomized run did: how many times a job stopped before started again as a borrower.
+private data ScRun(reborrows: int)
+
+// A randomized run of 4000 events from `seed`, every pass checked by `scCheckPass`; under
+// `reservation` the jobs belong to its owner or to one of two others.
+private scPropertyRun(seed: long, reservation: Option[sched.Reservation]) -> ScRun
+  val rng = Random(seed)
   val sizes: Vector[long] = [1, 2, 4, 6, 8, 12, 16, 20, 32]
   val levels: Vector[Level] = [Low, Normal, Normal, Urgent, Critical]
+  val owners: Vector[string] = ["rel", "a", "b"]
   var jobs: Vector[Job] = []
   var running: Vector[Running] = []
   var noms: Vector[Nomination] = []
   val preempted = Buffer[long]()
   val evicted = Buffer[long]()
+  // the jobs whose stop now under way is a preemption
+  var lastPreempted: Vector[long] = []
+  var reborrows = 0
   var now: long = 1000
   var evictAfter: long = 0
   var nextId: long = 1
@@ -673,9 +708,10 @@ scProperty()
     val e = rng.nextInt(100)
     if e < 30
       val ex = rng.nextInt(100) < 3
-      jobs = jobs ++ [
-        Job(nextId, nextId, levels(scPick(rng, levels.length)), sizes(scPick(rng, sizes.length)) * scG, now, ex)
-      ]
+      val level = levels(scPick(rng, levels.length))
+      val size = sizes(scPick(rng, sizes.length)) * scG
+      val owner = if reservation.isEmpty then "" else owners(scPick(rng, owners.length))
+      jobs = jobs ++ [Job(nextId, nextId, level, size, now, ex, owner = owner)]
       nextId = nextId + 1
     else if e < 48
       val live = running.filter(r -> !r.stopping)
@@ -683,11 +719,17 @@ scProperty()
         val gone = live(scPick(rng, live.length)).job.id
         running = running.filter(r -> r.job.id != gone)
     else if e < 63
-      // every job being stopped is gone; one preempted, or evicted the first time, is requeued
+      // every job being stopped is gone; one preempted, or evicted the first time, is requeued with
+      // its stops counted
       for r in running.filter(r -> r.stopping)
-        val again = preempted.contains(r.job.id) || evicted.count(x -> x == r.job.id) == 1
+        val id = r.job.id
+        val again = lastPreempted.contains(id) || evicted.count(x -> x == id) == 1
         if again
-          jobs = jobs ++ [Job(r.job.id, r.job.seq, r.job.level, r.job.resv, now, r.job.exclusive, true)]
+          val stops = preempted.count(x -> x == id) + evicted.count(x -> x == id)
+          jobs = jobs ++ [
+            Job(id, r.job.seq, r.job.level, r.job.resv, now, r.job.exclusive, true, owner = r.job.owner, stops = stops)
+          ]
+        lastPreempted = lastPreempted.filter(x -> x != id)
       running = running.filter(r -> !r.stopping)
     else if e < 78
       if running.nonEmpty
@@ -704,8 +746,8 @@ scProperty()
     for r in running do inUse = inUse + r.measured
     val reading = Reading(pressure, 44 * scG - outside - inUse)
     val evicting = pressure == PressureCritical || reading.available < scCfg.killFloor
-    val actions = sched.decide(jobs, running, noms, reading, scCfg, now, evictAfter)
-    scCheckPass(step, actions, jobs, running, noms, reading, evicting)
+    val actions = sched.decide(jobs, running, noms, reading, scCfg, now, evictAfter, reservation)
+    scCheckPass(step, actions, jobs, running, noms, reading, evicting, reservation)
     for a in actions
       a match
         Start(id, borrower) ->
@@ -714,16 +756,21 @@ scProperty()
           running = running ++ [Running(j, now, 0, borrower)]
           noms = noms.filter(n -> n.id != id)
           starts = starts + 1
+          if borrower && j.noBorrow then reborrows = reborrows + 1
         Preempt(id, _) ->
-          // I7: never twice
-          assert(!preempted.contains(id), s"step $step: job $id preempted twice")
+          // I7: never twice outside a reservation; under one, never more than `MaxStops` times
+          val times = preempted.count(x -> x == id)
+          if reservation.isEmpty then assert(times == 0, s"step $step: job $id preempted twice")
+          assert(times < sched.MaxStops, s"step $step: job $id preempted ${times + 1} times")
           preempted += id
+          lastPreempted = lastPreempted ++ [id]
           preemptions = preemptions + 1
           running = running.map(r -> if r.job.id == id then sched.stopped(r) else r)
         Nominate(id, memory) -> noms = noms.filter(n -> n.id != id) ++ [Nomination(id, memory)]
         Unnominate(id) -> noms = noms.filter(n -> n.id != id)
         Evict(id) ->
           evicted += id
+          lastPreempted = lastPreempted.filter(x -> x != id)
           evictions = evictions + 1
           evictAfter = now + 10
           running = running.map(r -> if r.job.id == id then sched.stopped(r) else r)
@@ -733,3 +780,4 @@ scProperty()
   assert(starts > 500, s"only $starts starts")
   assert(preemptions > 10, s"only $preemptions preemptions")
   assert(evictions > 10, s"only $evictions evictions")
+  ScRun(reborrows)

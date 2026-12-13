@@ -1,0 +1,214 @@
+module tests
+
+// A job marshal stopped before (preempted or evicted, `noBorrow`) borrows again only while no job
+// that could preempt it waits, and never once stopped `sched.MaxStops` times (design 3.2, I7): the
+// core's rule under a reservation and outside one, its neighbours, and the WHY that names the job it
+// waits on. The live incident: a reservation for `rel0201` whose jobs had preempted 17 borrowers
+// held every one of them for the whole window, with the owner's jobs all running and 39G free.
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Config, Start, Preempt, Nominate}
+import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical}
+
+// A job of `owner`, stopped `stops` times before (so with `noBorrow`) where `stops` is above 0.
+private rbJob(id: long, level: Level, resvG: long, owner: string, since: long = 0, stops: int = 0) -> Job =
+  Job(id, id, level, resvG * scG, since, noBorrow = stops > 0, owner = owner, stops = stops)
+
+// A reservation for `rel` opened at 50.
+private val rbRel: Option[sched.Reservation] = Some(sched.Reservation("rel", 50))
+
+private rbDecide(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    reservation: Option[sched.Reservation] = rbRel,
+    cfg: Config = scCfg,
+    now: long = 100
+) -> Vector[sched.Action] = sched.decide(jobs, running, [], scCalm(), cfg, now, 0, reservation)
+
+@test("reborrow: the live incident, preempted borrowers start again once the owner's jobs all run or are done")
+rbIncident()
+  // three borrowers of other owners started inside the window
+  val b1 = scRun(rbJob(1, Normal, 6, "dev"), 60, borrower = true)
+  val b2 = scRun(rbJob(2, Normal, 6, "web"), 61, borrower = true)
+  val b3 = scRun(rbJob(3, Low, 6, "web"), 62, borrower = true)
+  // the owner's job needs 24G of the 32G: the fewest borrowers that make room go, lowest level first
+  val r1 = rbJob(10, Normal, 24, "rel", since = 80)
+  assertEq(rbDecide([r1], [b1, b2, b3], now = 80), [Preempt(3, 10), Preempt(2, 10), Nominate(10, 24 * scG)])
+  // back in the queue, stopped once; while the owner's job runs there is no room for them
+  val back2 = rbJob(2, Normal, 6, "web", since = 90, stops = 1)
+  val back3 = rbJob(3, Low, 6, "web", since = 90, stops = 1)
+  assertEq(rbDecide([back2, back3], [b1, scRun(r1, 90)]), [])
+  // with room beside the owner's running job, and no job of the owner waiting, they borrow again
+  val small = rbJob(10, Normal, 12, "rel", since = 80)
+  assertEq(rbDecide([back2, back3], [b1, scRun(small, 90)]), [Start(2, true), Start(3, true)])
+  // the owner's jobs done, they borrow again too: the window does not hold them for its length
+  assertEq(rbDecide([back2, back3], [b1]), [Start(2, true), Start(3, true)])
+
+@test("reborrow: a job stopped before is held while a job of the reserving owner waits blocked")
+rbHeldWhileOwnerWaits()
+  // a job of another owner from before the window holds 16G: the owner's 20G job waits, preempting nothing
+  val before = scRun(rbJob(9, Normal, 16, "x"), 10)
+  val owner = rbJob(5, Normal, 20, "rel", since = 80)
+  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  assertEq(rbDecide([owner, back], [before]), [])
+  // a fresh job of the same size borrows: only a job stopped before is held
+  assertEq(rbDecide([owner, rbJob(3, Normal, 4, "dev", since = 90)], [before]), [Start(3, true)])
+  // a critical job stopped before is held the same: the owner's job of any level could preempt it
+  assertEq(rbDecide([owner, rbJob(4, Critical, 4, "dev", since = 90, stops = 1)], [before]), [])
+
+@test("reborrow: a held or unready job of the owner holds nothing back")
+rbOwnerNotEligible()
+  val before = scRun(rbJob(9, Normal, 16, "x"), 10)
+  val owner = rbJob(5, Normal, 20, "rel", since = 80)
+  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  val held = Job(owner.id, owner.seq, owner.level, owner.resv, owner.eligibleSince, held = true, owner = "rel")
+  assertEq(rbDecide([held, back], [before]), [Start(2, true)])
+  val unready = Job(owner.id, owner.seq, owner.level, owner.resv, owner.eligibleSince, ready = false, owner = "rel")
+  assertEq(rbDecide([unready, back], [before]), [Start(2, true)])
+
+@test("reborrow: an owner's job that could not fit with marshal's work gone preempts nothing and holds nothing back")
+rbOwnerCannotFit()
+  val owner = rbJob(5, Normal, 40, "rel", since = 80)
+  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  assertEq(rbDecide([owner, back], []), [Start(2, true)])
+
+@test("reborrow: an owner's job starting in the same pass is not waiting")
+rbOwnerStartsFirst()
+  val owner = rbJob(5, Low, 8, "rel", since = 95)
+  val back = rbJob(2, Urgent, 4, "dev", since = 90, stops = 1)
+  assertEq(rbDecide([back, owner], []), [Start(5, false), Start(2, true)])
+
+@test("reborrow: under a reservation a blocked job of another owner ahead of it holds it back")
+rbHeldBehindBlockedAhead()
+  val before = scRun(rbJob(9, Normal, 16, "x"), 10)
+  // no job of the owner waits, but an urgent job of another owner ahead of it does not fit
+  val head = rbJob(4, Urgent, 20, "web", since = 70)
+  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  assertEq(rbDecide([head, back], [before]), [])
+  // a blocked job behind it in the order does not hold it: that job could not preempt it
+  val after = rbJob(6, Low, 20, "web", since = 70)
+  assertEq(rbDecide([after, back], [before]), [Start(2, true)])
+
+@test(
+  "reborrow: outside a reservation a job stopped before still waits behind a blocked head, and starts as a non-borrower"
+)
+rbOutsideReservation()
+  val before = scRun(rbJob(9, Normal, 16, "x"), 10)
+  val head = rbJob(4, Urgent, 20, "web", since = 70)
+  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  assertEq(rbDecide([head, back], [before], None), [])
+  // with nothing blocked ahead it starts, as a non-borrower nobody can preempt
+  assertEq(rbDecide([back], [before], None), [Start(2, false)])
+  // the bound never holds a job that starts as a non-borrower
+  assertEq(rbDecide([rbJob(2, Normal, 4, "dev", since = 90, stops = 5)], [before], None), [Start(2, false)])
+  // the owner of a standing reservation is not a borrower either, whatever its stops
+  assertEq(rbDecide([rbJob(2, Normal, 4, "rel", since = 90, stops = 5)], [before]), [Start(2, false)])
+
+@test("reborrow: an owner's job the CPU check holds holds back an urgent job stopped before")
+rbOwnerCpuHeld()
+  val cfg = Config(32 * scG, cpuLimit = 1800)
+  // a 2G job of another owner, from before the window, is counted using all 18 cores
+  val busy = Running(rbJob(9, Normal, 2, "x"), 10, 0, false, cores = 1800)
+  val owner = rbJob(5, Normal, 4, "rel", since = 80)
+  val back = rbJob(2, Urgent, 4, "dev", since = 90, stops = 1)
+  // urgent jobs ignore the CPU check, but once cores free up the owner's job may preempt it
+  assertEq(rbDecide([owner, back], [busy], cfg = cfg), [])
+  assertEq(rbDecide([back], [busy], cfg = cfg), [Start(2, true)])
+  // one that could not fit at all holds nothing back here either
+  assertEq(rbDecide([rbJob(5, Normal, 40, "rel", since = 80), back], [busy], cfg = cfg), [Start(2, true)])
+
+@test("reborrow: a job borrowing again is preempted again by a job of the owner that arrives after it started")
+rbPreemptedAgain()
+  val again = scRun(rbJob(2, Normal, 6, "dev", stops = 1), 100, borrower = true)
+  val owner = rbJob(5, Normal, 30, "rel", since = 120)
+  assert(sched.preemptibleUnder(again, owner, rbRel))
+  assertEq(rbDecide([owner], [again], now = 120), [Preempt(2, 5), Nominate(5, 30 * scG)])
+
+@test("reborrow: after MaxStops stops a job sits out the reservation, holding nothing back")
+rbBound()
+  assertEq(sched.MaxStops, 3)
+  // stopped twice it borrows again; three times, it waits for the window to end
+  assertEq(rbDecide([rbJob(2, Normal, 4, "dev", since = 90, stops = 2)], []), [Start(2, true)])
+  val done = rbJob(2, Normal, 4, "dev", since = 90, stops = 3)
+  assertEq(rbDecide([done], []), [])
+  assert(sched.sitsOut(done, rbRel))
+  assert(!sched.sitsOut(done, None))
+  assert(!sched.sitsOut(rbJob(2, Normal, 4, "rel", stops = 3), rbRel))
+  assert(!sched.sitsOut(rbJob(2, Normal, 4, "dev", stops = 2), rbRel))
+  // it holds nothing back: a job stopped before, after it, still borrows
+  assertEq(rbDecide([done, rbJob(3, Low, 4, "dev", since = 95, stops = 1)], []), [Start(3, true)])
+  // nor does it preempt a borrower behind it in the order that started after it waited
+  val later = scRun(rbJob(4, Low, 30, "web"), 95, borrower = true)
+  assertEq(rbDecide([done], [later]), [])
+  // once the window ends it starts as a non-borrower
+  assertEq(rbDecide([done], [], None), [Start(2, false)])
+
+@test("reborrow WHY: a job stopped before names the job that could preempt it, and the bound")
+rbWhy()
+  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  val rel = Some("rel0201")
+  val waits = daemon.whyOf(
+    back,
+    "queued",
+    None,
+    false,
+    scCalm(),
+    [],
+    [],
+    None,
+    scCfg,
+    Some(20167),
+    rel,
+    false,
+    "rel0201",
+    "preempted once"
+  )
+  assertEq(waits, "preempted once; waits while #20167 (rel0201) waits")
+  assertEq(daemon.whyKind(waits), "preempted")
+  // outside a reservation, behind a blocked head of no owner given
+  assertEq(
+    daemon.whyOf(back, "queued", None, false, scCalm(), [], [], None, scCfg, Some(12), None),
+    "preempted once; waits while #12 waits"
+  )
+  // nothing waits that could preempt it: it is told what any job is, here that it starts
+  assertEq(daemon.whyOf(back, "queued", None, false, scCalm(), [], [], None, scCfg, None, rel), "starting")
+  // or the memory it waits for
+  val full = [scRun(rbJob(9, Normal, 30, "x"), 10)]
+  assertEq(
+    daemon.whyOf(back, "queued", None, false, scCalm(), full, [], None, scCfg, None, rel),
+    "blocked (needs 4.0G, 2.0G free)"
+  )
+  // stopped as often as a borrower may be, it says it sits out the reservation
+  val done = rbJob(2, Normal, 4, "dev", since = 90, stops = 3)
+  val sits = daemon.whyOf(
+    done,
+    "queued",
+    None,
+    false,
+    scCalm(),
+    [],
+    [],
+    None,
+    scCfg,
+    None,
+    rel,
+    false,
+    "",
+    "preempted 3 times"
+  )
+  assertEq(sits, "preempted 3 times; reserved for rel0201")
+  assertEq(daemon.whyKind(sits), "preempted")
+  // a fresh job behind the same blocker is told what it waits for as before
+  assertEq(
+    daemon.whyOf(rbJob(3, Normal, 4, "dev"), "queued", None, false, scCalm(), [], [], None, scCfg, Some(12), None),
+    "behind #12"
+  )
+
+@test("reborrow WHY: how a job was stopped, by preemption, eviction or both")
+rbStopsPhrase()
+  assertEq(daemon.stopsPhrase(1, 0), "preempted once")
+  assertEq(daemon.stopsPhrase(0, 1), "evicted once")
+  assertEq(daemon.stopsPhrase(2, 0), "preempted 2 times")
+  assertEq(daemon.stopsPhrase(2, 1), "stopped 3 times")
+  assertEq(daemon.whyKind("evicted once; waits while #4 waits"), "preempted")
+  assertEq(daemon.whyKind("stopped 3 times; reserved for rel"), "preempted")

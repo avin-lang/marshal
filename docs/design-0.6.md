@@ -59,8 +59,12 @@ clock, and the e2e ones against a real daemon.
   shut.)
 - **I6 Preemption is minimal.** Preempting for J kills only borrowers of J, only when their removal
   makes J fit, and never a victim whose survival would still let J fit.
-- **I7 Preemption is at most once.** A job preempted once is never started as a borrower again, so
-  no job is preempted twice.
+- **I7 Preemption is bounded and never repeated for a job already waiting.** A job stopped before
+  (preempted or evicted) starts as a borrower again only while no job that could preempt it waits:
+  no eligible job earlier in the pass that could fit with marshal's work gone. So it is preempted
+  again only for a job that arrived, or became able to fit, after it started. Outside a reservation
+  that is the same as never borrowing again: no job is preempted twice. Under one, a job is
+  preempted at most `MaxStops` (3) times; after that it sits out the window (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
   Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (5.2).
 - **I9 Deadlines.** A job still running at its deadline gets SIGTERM within one tick and SIGKILL
@@ -135,6 +139,7 @@ clock, and the e2e ones against a real daemon.
 ```
 Job      { id, seq, level, resv, exclusive, held, after, eligibleSince,
            noBorrow: bool,            // set when preempted or evicted once
+           stops,                     // times preempted or evicted, for MaxStops (3.2)
            cores,                     // learned peak cores, -1 unknown (3.2a)
            state: queued | waiting | running | stopping | ended }
 Running  { job, startedAt, measured, borrower: bool,
@@ -165,14 +170,18 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
       return evictOne()                              // 3.5; nothing starts this pass
   if reading.pressure == warn: return []             // I2
   blockedAhead = false                               // some eligible job ahead does not fit
-  for J in eligible jobs, by order:
-      if J.noBorrow and blockedAhead: continue       // anti-churn: it never borrows again
+  preemptorWaits = false                             // some job passed over could preempt (I7)
+  for J in eligible jobs, by pass order:             // the reserving owner's first (3.4)
+      borrowing = blockedAhead or (reservation and J.owner != its owner)
+      if J.noBorrow and borrowing and (preemptorWaits or J.stops >= MaxStops):
+          continue                                   // anti-churn: see below
       if cpuHeld(J):                                 // 3.2a: every normal and low job alike
           keep J's nomination if it has one and fits(J, with the stopping jobs gone)
+          if couldFit(J): preemptorWaits = true      // once cores free up it may preempt
           continue                                   // preempts nothing, nominates nothing
       if fits(J, room(excluding J's own nomination)):
           if J.quietGate: awaitQuiet(J); break       // 3.4: it and everything behind it wait
-          start(J, borrower = blockedAhead)          // counted at J.cores until measured
+          start(J, borrower = borrowing)             // counted at J.cores until measured
           continue
       if blockedAhead: continue                      // only the first blocked job preempts
       if not couldFit(J):                            // I3: more than marshal could free
@@ -182,6 +191,7 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
       elif J nominated and fits(J, with the stopping jobs gone): keep J's nomination
       else: unnominate(J)                            // stale: its victims are gone (I3a)
       blockedAhead = true                            // later jobs may still borrow what is left
+      preemptorWaits = true
   unnominate every nomination not kept               // I3a: one at most stands
   return actions
 
@@ -206,6 +216,33 @@ duration; level comes first so a low probe goes before a normal build.
 **Preempt** = SIGTERM to the whole job, SIGKILL after `preempt_grace`, then requeue with its seq
 unchanged, `noBorrow = true`, state `queued`, event `preempted` then `requeued`. Its nomination
 holds the room until the waiting job starts, so no borrower refills it during the grace.
+
+**Anti-churn, not a ban (fixed after 0.6.6).** `noBorrow` exists so that a job is not preempted
+again and again for the same waiting work. As first written, a `noBorrow` job never started as a
+borrower. Under a reservation every other owner's job is a borrower, so that rule held each
+preempted job for the whole window: live, a `--for 8h` release reservation left 17 preempted jobs
+queued with `reserved for rel0201` while the owner's jobs all ran and 39G stood free. The rule now
+asks who could actually preempt the job if it started now. That is a waiting job ahead of it
+(`preemptible`: every job waiting now became eligible before the start) or, under a reservation, a
+waiting job of the reserving owner (`preemptibleUnder`). Each comes earlier in the pass order, and
+one that could not fit even with marshal's work gone preempts nothing (I3). So a `noBorrow` job may
+borrow while no eligible job passed over earlier in the pass could fit with marshal's work gone:
+none blocked (`blockedAhead`) and none held by the CPU check (`preemptorWaits`, `sched.reborrows`).
+Outside a reservation `borrowing` is `blockedAhead`, so nothing changes there. A job that starts this
+way can be preempted again only by a job that arrived or became able to fit after it started. That is
+accepted: the alternative idles the room for hours.
+
+**The bound: `MaxStops` = 3.** Each preemption throws away the victim's run. Under a release
+reservation the owner submits job after job, so a long borrower could otherwise be killed each time
+a new one does not fit. After three stops (preemptions and evictions together) a job no longer
+borrows: under a reservation of another owner it sits out the window (`sched.sitsOut`), passed over
+as if not there. It preempts nothing and holds nothing back, since it could not start if it won the
+room. Three keeps the waste to at most three runs. The job still gets two retries of room the owner
+leaves idle. The owner dislikes killing work that has taken time, and once a job has been killed
+three times, waiting for the window to end is cheaper than a fourth kill. Outside a reservation the
+bound never binds, because `borrowing` already implies a waiting preemptor. A held job's WHY names
+what it waits on: `preempted once; waits while #20167 (rel0201) waits`, or, at the bound,
+`preempted 3 times; reserved for rel0201` (WHY kind `preempted`).
 
 ### 3.2a The soft CPU check
 
@@ -291,9 +328,10 @@ alone on macOS, and the record says so.
   `top`. The reserving owner's jobs then preempt those borrowers as they would any other. So the
   machine stays busy in the gaps between a release's jobs, and a release job never waits on another
   owner's job. Jobs already running when the window opens are not borrowers and finish normally.
-  Precedent: Slurm reservations, made preemptible rather than exclusive. **Outside a reservation, no
-  job that started normally is ever killed to make room.** Only jobs that began as borrowers are
-  preemptible. The owner does not want work that has taken time on the machine killed (the reason
+  A job the owner's work preempted borrows again once none of the owner's jobs waits, at most
+  `MaxStops` times (3.2, I7). Precedent: Slurm reservations, made preemptible rather than
+  exclusive. **Outside a reservation, no job that started normally is ever killed to make room.**
+  Only jobs that began as borrowers are preemptible. The owner does not want work that has taken time on the machine killed (the reason
   open point 6 is decided no).
 - **Exclusive.** `--exclusive` reserves the whole budget and starts only when nothing runs; while
   it runs nothing starts. It is ordered like any job of its level, so a normal exclusive job waits
@@ -802,8 +840,10 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 `--landing` refused rather than aliased (section 8) and the two `tui` items in the plan (section 11).**
 
 1. **Do requeued jobs keep their place?** Recommend **yes**: same seq, with `noBorrow`. A
-   preempted job did nothing wrong. Sending it to the back would punish it twice, and it starts only
-   when it is not borrowing anyway.
+   preempted job did nothing wrong. Sending it to the back would punish it twice. It starts as a
+   borrower only while no job that could preempt it waits, and never after `MaxStops` stops (3.2).
+   That keeps it from being preempted again for work already waiting. It is not barred for a whole
+   reservation.
 2. **Default reservation for a never-seen command.** Recommend **8G** (`default_mem`, about a
    seventh of 56G). It is roomy enough for most builds. A larger unknown job is caught by the live
    charge (3.5) and corrected on its first run, and `--mem` states a known need.

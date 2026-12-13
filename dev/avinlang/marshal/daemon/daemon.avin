@@ -1013,7 +1013,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
     val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector ++ schedWaiters()
     var blocker: Option[long] = None
-    for sj in sched.passOrder(waiting, res.map(v -> sched.Reservation(v.owner, v.since)))
+    var blockerOwner = ""
+    val reservation = res.map(v -> sched.Reservation(v.owner, v.since))
+    for sj in sched.passOrder(waiting, reservation)
       // a take-slot waiter has no WHY of its own, but holds back the jobs after it
       if sj.outside
         if blocker.isEmpty then blocker = Some(sj.id)
@@ -1032,7 +1034,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         cfg,
         blocker,
         res.map(v -> v.owner),
-        cfg.budget < config.budget
+        cfg.budget < config.budget,
+        blockerOwner,
+        stopsPhrase(j.preemptions, j.evictions)
       )
       // a job that would start but waits at its quiet gate says how its wait stands
       val t = now()
@@ -1047,7 +1051,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         // one event for a change of reason, none for a change of wording within it
         if changed then record("waiting", j, [("why_kind", Json.str(kind))])
       // a job that cannot fit at all holds back nothing (`sched.couldFit`)
-      if sched.eligible(sj) && blocker.isEmpty && sched.couldFit(sj, running, r, cfg) then blocker = Some(sj.id)
+      // nor does one that sits out the reservation (`sched.sitsOut`)
+      val standing = sched.eligible(sj) && !sched.sitsOut(sj, reservation)
+      if standing && blocker.isEmpty && sched.couldFit(sj, running, r, cfg)
+        blocker = Some(sj.id)
+        blockerOwner = sj.owner
 
   // A `stop --wait` once nothing runs, and a `restart --wait` once no critical or exclusive job runs.
   checkMoments()
