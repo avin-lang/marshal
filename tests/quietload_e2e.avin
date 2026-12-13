@@ -1,0 +1,205 @@
+module tests
+
+// `--quiet-load` end to end, through the executable under test, with the load average the daemon
+// reads given by the test (`$MARSHAL_TEST_LOAD` names a file holding it): the wait at the gate and its
+// WHY, the jobs behind it held back, the start once the load has settled, the start at the end of the
+// longest wait marked noisy, a load that rises during the run, a load that cannot be read, a job
+// ahead of it and a hold taking it off the gate, the log's lines, the JSON and the ended event.
+import avin.fs
+import avin.threads
+import avin.time.millis
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal.protocol.JobView
+
+// A 10G budget and a settle period of 2s, so a test waits seconds, not minutes.
+val QeConfig: string = "{\"memory\": \"10G\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\", \"quiet_settle\": \"2s\"}"
+
+// A home whose daemon reads its load from the file `load` in it, starting at `load`.
+private qeHome(load: string) -> string
+  val home = newHome(QeConfig)
+  qeLoad(home, load)
+  home
+
+// Sets the load the daemon of `home` reads.
+private qeLoad(home: string, load: string) =
+  fs.writeText(home + "/load.tmp", load).flatMap(_ -> fs.rename(home + "/load.tmp", home + "/load")).ok.get
+
+// The command line against `home`, its daemon reading the test's load.
+private qm(home: string, args: string*) -> Ran = mWith(home, [("MARSHAL_TEST_LOAD", home + "/load")], args*)
+
+private qeSubmit(home: string, args: string*) -> long
+  val r = qm(home, (["submit"] ++ args.toVector)*)
+  assert(r.code == 0, r.out)
+  idIn(r.out)
+
+private qeView(home: string, id: long) -> JobView
+  val r = qm(home, "status", id.toString(), "--json")
+  assert(r.code == 0, r.out)
+  json.decode[JobView](r.out.trim).ok.get
+
+// The ended event of job `id`.
+private qeEnded(home: string, id: long) -> Json =
+  events(home).filter(
+    e -> e.get("id").flatMap(v -> v.asLong) == Some(id) && e("event").asString == Some("finished")
+  ).last
+
+@test("quiet-load e2e: it waits while the load is high, holding back the jobs behind it, and starts once it settles")
+qeWaitsThenStarts()
+  val home = qeHome("18.2")
+  defer cleanUp(home)
+  val id = qeSubmit(home, "--exclusive", "--quiet-load", "6", "--mem", "1G", "--", "sleep", "5")
+  assert(
+    within(10000, () -> qeView(home, id).why.startsWith("waiting for quiet (load 18.2 > 6, ")),
+    qeView(home, id).why
+  )
+  assert(qeView(home, id).why.endsWith(" of 10m)"), qeView(home, id).why)
+  val behind = qeSubmit(home, "--mem", "1G", "--", "sleep", "300")
+  threads.sleep(millis(3000))
+  assertEq(qeView(home, behind).state, "queued")
+  assertEq(qeView(home, behind).why, s"behind #$id")
+  assertEq(qeView(home, id).state, "queued")
+  assert(eventsOf(home, id).contains("waiting"), eventsOf(home, id).mkString(","))
+  // quiet: it settles for 2s, then starts
+  qeLoad(home, "2.5")
+  assert(within(15000, () -> qeView(home, id).state == "running"), qm(home, "ls").out)
+  val v = qeView(home, id)
+  assertEq(v.load.get.late, false)
+  assert(v.load.get.waitedMs >= 2000, s"${v.load.get.waitedMs}")
+  assert(within(15000, () -> qeView(home, id).state == "ended"), qm(home, "ls").out)
+  val e = qeView(home, id)
+  assertEq(e.outcome, "exit")
+  assertEq(e.why, "quiet: other load max 2.5, at most 6")
+  assert(e.load.get.samples >= 1, s"${e.load.get.samples}")
+  assertEq(e.load.get.min, 250)
+  assertEq(e.load.get.max, 250)
+  assert(!e.load.get.noisy, "quiet")
+  assert(logOf(home, id).contains("marshal: quiet after waiting "), logOf(home, id))
+  assert(
+    logOf(home, id).contains(
+      "marshal: load during run min/mean/max = 2.5/2.5/2.5 (other load mean/max 2.5/2.5, threshold 6); quiet: "
+    ),
+    logOf(home, id)
+  )
+  // the ended event carries the load record and the verdict
+  val ended = qeEnded(home, id)
+  assertEq(ended("why").asString, Some("quiet: other load max 2.5, at most 6"))
+  assertEq(ended("load")("noisy").asBool, Some(false))
+  assertEq(ended("load")("threshold").asLong, Some(long(600)))
+  // ls shows the verdict as the ended job's WHY, and the job behind it runs now
+  assert(qm(home, "ls").out.contains("quiet: other load max 2.5, at most 6"), qm(home, "ls").out)
+  assert(within(10000, () -> qeView(home, behind).state == "running"), qm(home, "ls").out)
+
+@test("quiet-load e2e: after its longest wait it starts without quiet, and its run is noisy")
+qeGivesUp()
+  val home = qeHome("18.2")
+  defer cleanUp(home)
+  val id = qeSubmit(home, "--exclusive", "--quiet-load", "6", "--quiet-wait", "3s", "--mem", "1G", "--", "true")
+  assert(within(10000, () -> qeView(home, id).why.endsWith(" of 3s)")), qeView(home, id).why)
+  assert(within(15000, () -> qeView(home, id).state == "ended"), qm(home, "ls").out)
+  val v = qeView(home, id)
+  assertEq(v.code, 0)
+  assertEq(v.why, "noisy: started after the 3s quiet wait")
+  assert(v.load.get.late, "late")
+  assert(v.load.get.noisy, "noisy")
+  assert(v.load.get.waitedMs >= 3000, s"${v.load.get.waitedMs}")
+  assert(
+    logOf(home, id).contains(
+      "marshal: starting without quiet: the load did not stay under 6 for the whole 3s quiet wait (load 18.2)"
+    ),
+    logOf(home, id)
+  )
+  assert(logOf(home, id).contains("; noisy: started after the 3s quiet wait\n"), logOf(home, id))
+  // `wait` ends its line with the verdict
+  val w = qm(home, "wait", id.toString())
+  assertEq(w.code, 0)
+  assert(w.out.contains("exited 0") && w.out.trim.endsWith("(noisy: started after the 3s quiet wait)"), w.out)
+
+@test("quiet-load e2e: a load that rises during the run makes it noisy, the exit status unchanged")
+qeNoisyRun()
+  val home = qeHome("1")
+  defer cleanUp(home)
+  val id = qeSubmit(home, "--exclusive", "--quiet-load", "6", "--mem", "1G", "--", "sleep", "8")
+  assert(within(15000, () -> qeView(home, id).state == "running"), qm(home, "ls").out)
+  assert(within(10000, () -> qeView(home, id).load.get.samples >= 1), "sampled at the low load")
+  qeLoad(home, "9.1")
+  // status <id> of the running job gives its load so far
+  assert(
+    within(10000, () -> qm(home, "status", id.toString()).out.contains("; load mean/max ")),
+    qm(home, "status", id.toString()).out
+  )
+  assert(within(20000, () -> qeView(home, id).state == "ended"), qm(home, "ls").out)
+  val v = qeView(home, id)
+  assertEq((v.outcome, v.code), ("exit", long(0)))
+  assert(v.why.startsWith("noisy: other load "), v.why)
+  assert(v.why.endsWith(" > 6"), v.why)
+  assert(v.load.get.noisy, "noisy")
+  assertEq(v.load.get.max, 910)
+  assertEq(v.load.get.min, 100)
+  assertEq(protocolExit(qm(home, "wait", id.toString())), 0)
+  assert(qm(home, "status", id.toString()).out.contains("(noisy: other load "), qm(home, "status", id.toString()).out)
+
+private protocolExit(r: Ran) -> int = r.code
+
+@test("quiet-load e2e: a load that cannot be read never holds the job; its run is noisy, load unread")
+qeUnread()
+  val home = qeHome("not a load")
+  defer cleanUp(home)
+  val id = qeSubmit(home, "--exclusive", "--quiet-load", "6", "--mem", "1G", "--", "sleep", "3")
+  assert(within(15000, () -> qeView(home, id).state == "ended"), qm(home, "ls").out)
+  val v = qeView(home, id)
+  assertEq(v.why, "noisy: load unread")
+  assertEq(v.load.get.samples, 0)
+  assert(
+    logOf(home, id).contains("marshal: starting without a quiet check: the load average cannot be read"),
+    logOf(home, id)
+  )
+  assert(logOf(home, id).contains("marshal: load during run unread; noisy: load unread"), logOf(home, id))
+
+@test("quiet-load e2e: a job ahead of it starts first, and its wait starts afresh when it comes back to the gate")
+qeAheadResets()
+  val home = qeHome("18.2")
+  defer cleanUp(home)
+  val id = qeSubmit(home, "--exclusive", "--quiet-load", "6", "--mem", "1G", "--", "true")
+  assert(within(10000, () -> qeView(home, id).why.startsWith("waiting for quiet")), qeView(home, id).why)
+  threads.sleep(millis(4000))
+  assert(qeView(home, id).load.get.waitedMs >= 3000, "it has waited")
+  val urgent = qeSubmit(home, "--urgent", "--mem", "1G", "--", "sleep", "300")
+  assert(within(10000, () -> qeView(home, urgent).state == "running"), qm(home, "ls").out)
+  assert(within(10000, () -> qeView(home, id).why == "exclusive: 1 running"), qeView(home, id).why)
+  assertEq(qeView(home, id).load.get.waitedMs, 0)
+  assertEq(qm(home, "kill", urgent.toString()).code, 0)
+  assert(within(15000, () -> qeView(home, id).why.startsWith("waiting for quiet")), qeView(home, id).why)
+  assert(qeView(home, id).load.get.waitedMs < 3000, s"a fresh wait: ${qeView(home, id).load.get.waitedMs}")
+
+@test("quiet-load e2e: a held job leaves the gate and holds back nothing; released, it waits again")
+qeHeld()
+  val home = qeHome("18.2")
+  defer cleanUp(home)
+  val id = qeSubmit(home, "--exclusive", "--quiet-load", "6", "--mem", "1G", "--", "true")
+  assert(within(10000, () -> qeView(home, id).why.startsWith("waiting for quiet")), qeView(home, id).why)
+  assertEq(qm(home, "hold", id.toString()).code, 0)
+  val other = qeSubmit(home, "--mem", "1G", "--", "sleep", "300")
+  assert(within(10000, () -> qeView(home, other).state == "running"), qm(home, "ls").out)
+  assertEq(qeView(home, id).why, "held")
+  assertEq(qm(home, "kill", other.toString()).code, 0)
+  assertEq(qm(home, "release", id.toString()).code, 0)
+  assert(within(15000, () -> qeView(home, id).why.startsWith("waiting for quiet")), qeView(home, id).why)
+
+@test("quiet-load e2e: the command line refuses it without --exclusive, and ls --json carries the load record")
+qeRefusedAndJson()
+  val home = qeHome("18.2")
+  defer cleanUp(home)
+  val r = qm(home, "submit", "--quiet-load", "6", "--", "true")
+  assertEq(r.code, 2)
+  assert(r.out.contains("--quiet-load needs --exclusive"), r.out)
+  val id = qeSubmit(home, "--exclusive", "--quiet-load", "auto", "--quiet-wait", "1h", "--mem", "1G", "--", "true")
+  assert(within(10000, () -> qeView(home, id).why.startsWith("waiting for quiet")), qeView(home, id).why)
+  val ls = json.parse(qm(home, "ls", "--json").out.trim).ok.get
+  val job = ls("jobs").asVector.get.find(j -> j("id").asLong == Some(id)).get
+  assertEq(job("load")("waitMs").asLong, Some(long(3600000)))
+  assert(job("load")("threshold").asLong.get >= 200, job.render)
+  assertEq(job("load")("verdict").asString, Some(""))
+  // a job without it has no load record
+  val plain = qeSubmit(home, "--mem", "1G", "--", "true")
+  assertEq(qeView(home, plain).load, None)

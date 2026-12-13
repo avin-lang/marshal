@@ -29,6 +29,9 @@ module dev.avinlang.marshal.sched
 // - A job preempted or evicted once (`noBorrow`) never starts as a borrower again.
 // - An exclusive job is charged the whole budget and starts only when nothing runs; while it runs
 //   nothing starts.
+// - A job whose quiet gate is shut (`quietGate`, `--quiet-load`) does not start where it would fit:
+//   the pass answers `AwaitQuiet` for it and starts nothing after it. The daemon opens the gate once
+//   the load has been quiet long enough, or once its longest wait is over, so the stall is bounded.
 // - Under critical pressure, or with free memory below `killFloor`, nothing starts and one job is
 //   evicted (`evictionOrder`), at most one until the daemon's quiet instant has passed.
 // - Under warn pressure nothing starts. Unknown pressure (a failed reading) counts as normal.
@@ -53,7 +56,9 @@ data Pressure
 // and `ready` says every job in its `--after` has ended as it requires (the daemon knows outcomes;
 // the core does not). A job is eligible while it is neither held nor unready. `outside` is a waiter
 // marshal does not start (take-slot.zsh's, which starts itself): it never starts or preempts, and no
-// job after it in the order starts while it waits.
+// job after it in the order starts while it waits. `quietGate` is a `--quiet-load` job whose gate is
+// shut (quietload.avin): where it would start, it waits instead (`AwaitQuiet`), and no job after it
+// in the order starts while it does, since each would only add load.
 data Job(
     id: long,
     seq: long,
@@ -65,7 +70,8 @@ data Job(
     held: bool = false,
     ready: bool = true,
     owner: string = "",
-    outside: bool = false
+    outside: bool = false,
+    quietGate: bool = false
 )
 
 // How the reservation a running job holds in the books is sized while it runs (design 3.5, 3.6).
@@ -122,13 +128,15 @@ data Nomination(id: long, memory: long)
 // `Nominate` sets the room held for waiting job `id` to `memory`, what it is charged when it starts
 // (`charge`). `Unnominate` drops the room held for job `id`. `Evict` ends one running job under
 // pressure (requeued once with `noBorrow`). The daemon also drops a job's nomination when it starts
-// or leaves the queue.
+// or leaves the queue. `AwaitQuiet` says job `id` would start now but waits at its quiet gate; the
+// pass ends there, starting nothing after it.
 data Action
   Start(id: long, borrower: bool)
   Preempt(id: long, forJob: long)
   Nominate(id: long, memory: long)
   Unnominate(id: long)
   Evict(id: long)
+  AwaitQuiet(id: long)
 
 // A level's place in the order: higher goes first.
 rank(l: Level) -> int
@@ -388,6 +396,10 @@ decide(
     // a job preempted or evicted once never borrows again
     if j.noBorrow && borrowing then continue
     if fits(j, live, [], noms, reading, cfg)
+      // a job waiting for quiet holds back everything after it: they would add the load it waits out
+      if j.quietGate
+        out += AwaitQuiet(j.id)
+        break
       out += Start(j.id, borrowing)
       live = live ++ [Running(j, now, 0, borrowing)]
       noms = noms.filter(n -> n.id != j.id)

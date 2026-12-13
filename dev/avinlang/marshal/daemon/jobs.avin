@@ -6,9 +6,9 @@ module dev.avinlang.marshal.daemon
 import avin.time
 import dev.avinlang.json.{JsonDecoder, JsonEncoder}
 import dev.avinlang.marshal
-import dev.avinlang.marshal.{CpuMeter, QuietClock, Resident}
+import dev.avinlang.marshal.{CpuMeter, LoadRun, QuietClock, QuietGate, Resident}
 import dev.avinlang.marshal.learn
-import dev.avinlang.marshal.protocol.{JobView, NominationView, Spec}
+import dev.avinlang.marshal.protocol.{JobView, LoadView, NominationView, Spec}
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.takeslot
 
@@ -56,8 +56,11 @@ class Job(
     var evictions: int = 0,
     var starts: int = 0,
     var why: string = "",
-    var settledPeak: long = 0
+    var settledPeak: long = 0,
+    var load: LoadRun = LoadRun()
 ) derives JsonEncoder, JsonDecoder
+  // a `--quiet-load` job's wait at the quiet gate (quietload.avin); a restart starts it afresh
+  var gate: QuietGate = QuietGate()
   // its peak after each of its last few samples, oldest first, while it settles (`sched.settles`)
   var peaks: Vector[long] = []
   // memory over the current run, in MiB-milliseconds: what it was measured using, and what it held
@@ -111,8 +114,9 @@ notStarted(state: string) -> bool = state == "queued" || state == "held" || stat
 alive(state: string) -> bool = state == "running" || state == "stopping"
 
 // The scheduler's view of a job not running; `held` holds it whatever its own state (a paused queue).
-// Its seq is twice its id, leaving the odd numbers for take-slot's waiters (`waiterJob`).
-schedJob(j: Job, held: bool) -> sched.Job =
+// Its seq is twice its id, leaving the odd numbers for take-slot's waiters (`waiterJob`). `gateShut`
+// says its quiet gate is shut (`--quiet-load`).
+schedJob(j: Job, held: bool, gateShut: bool = false) -> sched.Job =
   sched.Job(
     j.id,
     j.id * 2,
@@ -123,8 +127,27 @@ schedJob(j: Job, held: bool) -> sched.Job =
     j.noBorrow,
     held || j.state == "held",
     j.state != "waiting",
-    j.owner
+    j.owner,
+    false,
+    gateShut
   )
+
+// Whether job `j` waits at its quiet gate: a `--quiet-load` job not started that a pass found would
+// start.
+atGate(j: Job) -> bool = notStarted(j.state) && j.spec.quietLoad > 0 && j.gate.since > 0
+
+// The longest a job waits for quiet: its `--quiet-wait`, or the default.
+quietWaitOf(s: Spec) -> long = if s.quietWaitMs > 0 then s.quietWaitMs else marshal.QuietWaitMs
+
+// A `--quiet-load` job's load record as a client sees it, None for any other job: before it has run,
+// its threshold, its longest wait and how long it has waited at the gate so far; once it has, its
+// latest run, with the verdict once it has ended.
+loadViewOf(j: Job) -> Option[LoadView]
+  if j.spec.quietLoad <= 0 then return None
+  if notStarted(j.state) || j.load.start.isEmpty
+    val waited = if j.gate.since > 0 && notStarted(j.state) then time.now().epochMillis - j.gate.since else 0
+    return Some(LoadView(j.spec.quietLoad, quietWaitOf(j.spec), waited))
+  Some(marshal.loadView(j.load, j.state == "ended"))
 
 // Whether job `j` probes its size while it runs: it reserves `default_mem` because its key has learned
 // nothing, and was given no `--mem`, `--external` or `--exclusive`. Such a job holds the default
@@ -262,7 +285,8 @@ viewOf(j: Job, typicalMs: long = 0) -> JobView =
     j.learnKey,
     elapsed,
     j.cores,
-    etaOf(j.state, typicalMs, elapsed)
+    etaOf(j.state, typicalMs, elapsed),
+    loadViewOf(j)
   )
 
 // A job's time left by its kind's typical duration: for a running job, `typicalMs` less `elapsedMs`
@@ -288,7 +312,7 @@ afterSays(after: Vector[long], afterAny: bool, ended: (long) -> Option[bool]) ->
 // different amount free) is no change of reason: the empty string for none, else `held`, `after`, `paused`,
 // `pressure`, `disk`, `landing`, `nominated`, `exclusive`, `take-slot`, `cannot fit` (more than
 // marshal could free), `reserved`, `behind higher`, `polite`, `memory` (what running jobs hold),
-// `machine` (the live reading) or `starting`.
+// `machine` (the live reading), `quiet` (waiting for quiet, `--quiet-load`) or `starting`.
 whyKind(why: string) -> string
   if why.isEmpty then return ""
   val kinds = [
@@ -305,6 +329,7 @@ whyKind(why: string) -> string
     ("reserved for", "reserved"),
     ("behind #", "behind higher"),
     ("polite", "polite"),
+    ("waiting for quiet", "quiet"),
     ("blocked (machine", "machine"),
     ("blocked", "memory")
   ]

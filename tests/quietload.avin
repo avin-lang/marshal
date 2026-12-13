@@ -1,0 +1,387 @@
+module tests
+
+// `--quiet-load` without a daemon (quietload.avin): the auto threshold, the value's parse and its
+// refusals, the gate's settle period, longest wait and WHY, the run's load record with the job's own
+// load taken away, the noisy verdict, the log lines, the client's view, the scheduler core's wait at
+// the gate, the WHY's kind, `quiet_settle` in config.json and the command line's options.
+import avin.math
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{GateQuiet, GateUnread, GateGaveUp, GateWaiting, LoadRun, QuietGate}
+import dev.avinlang.marshal.cli
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.platform
+import dev.avinlang.marshal.platform.Native
+import dev.avinlang.marshal.protocol.Spec
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Nomination, Start, AwaitQuiet, Unnominate}
+import dev.avinlang.marshal.sched.{Normal, Urgent, Low, PressureNormal, PressureWarn}
+
+private val qlG: long = 1073741824
+
+private qlParsed(args: string*) -> Result[Spec, string] = cli.parseSubmission(args.toVector, "/w", Map())
+
+// ---- the threshold ----
+
+@test("quiet-load: auto is one load per performance core, half the processors without them, at least 2")
+qlAutoThreshold()
+  assertEq(marshal.autoThreshold(6, 18), 600)
+  assertEq(marshal.autoThreshold(12, 16), 1200)
+  // no performance levels (an Intel Mac): half the logical processors
+  assertEq(marshal.autoThreshold(0, 8), 400)
+  assertEq(marshal.autoThreshold(0, 9), 400)
+  // never under 2, nor where nothing is known
+  assertEq(marshal.autoThreshold(1, 4), 200)
+  assertEq(marshal.autoThreshold(0, 2), 200)
+  assertEq(marshal.autoThreshold(0, 0), 200)
+
+@test("quiet-load: the value is auto or a load above 0; anything else is no value")
+qlParse()
+  assertEq(marshal.parseQuietLoad("auto", 6, 18), Some(long(600)))
+  assertEq(marshal.parseQuietLoad("6", 6, 18), Some(long(600)))
+  assertEq(marshal.parseQuietLoad("4.5", 6, 18), Some(long(450)))
+  assertEq(marshal.parseQuietLoad("0.25", 6, 18), Some(long(25)))
+  for bad in ["", "0", "0.0", "0.001", "-1", "-0.5", "six", "Auto", "1e3", "nan", "inf", "6 ", "1.2.3", "."]
+    assertEq((bad, marshal.parseQuietLoad(bad, 6, 18)), (bad, None))
+
+@test("quiet-load: a submission is refused without --exclusive, and --quiet-wait without --quiet-load")
+qlRefusal()
+  assertEq(marshal.quietRefusal(0, 0, false), None)
+  assertEq(marshal.quietRefusal(0, 0, true), None)
+  assertEq(marshal.quietRefusal(600, 0, true), None)
+  assertEq(marshal.quietRefusal(600, 60000, true), None)
+  assert(marshal.quietRefusal(600, 0, false).get.contains("--quiet-load needs --exclusive"), "exclusive")
+  assert(marshal.quietRefusal(0, 60000, true).get.contains("give --quiet-load too"), "wait alone")
+  assert(marshal.quietRefusal(-1, 0, true).isDefined, "a negative threshold")
+  assert(marshal.quietRefusal(600, -1, true).isDefined, "a negative wait")
+
+@test("quiet-load: a load written as a number reads in hundredths; anything else is unread")
+qlLoadOf()
+  assertEq(marshal.loadOf("3.25"), 325)
+  assertEq(marshal.loadOf("18"), 1800)
+  assertEq(marshal.loadOf("0"), 0)
+  assertEq(marshal.loadOf("x"), -1)
+  assertEq(marshal.loadOf(""), -1)
+  assertEq(marshal.loadOf("-1"), -1)
+
+// ---- the gate ----
+
+@test("quiet-load gate: it waits until a load read there has stayed under the threshold for the settle period")
+qlGateSettles()
+  val g0 = marshal.gateReached(QuietGate(), 1000)
+  assertEq(g0, QuietGate(1000, 0, -2))
+  // nothing read yet: it waits
+  assertEq(marshal.gateVerdict(g0, 1000, 30000, 600000), GateWaiting)
+  val g1 = marshal.gateSampled(g0, 2000, 300, 600)
+  assertEq(g1, QuietGate(1000, 2000, 300))
+  // quiet since 2000: still settling at 31999, open at 32000
+  val g2 = marshal.gateSampled(g1, 4000, 450, 600)
+  assertEq(g2.quietSince, 2000)
+  assertEq(marshal.gateVerdict(g2, 31999, 30000, 600000), GateWaiting)
+  assertEq(marshal.gateVerdict(g2, 32000, 30000, 600000), GateQuiet)
+
+@test("quiet-load gate: a load at or over the threshold starts the settle period afresh")
+qlGateResets()
+  val g = marshal.gateSampled(marshal.gateReached(QuietGate(), 1), 2000, 300, 600)
+  val over = marshal.gateSampled(g, 20000, 900, 600)
+  assertEq(over, QuietGate(1, 0, 900))
+  assertEq(marshal.gateVerdict(over, 40000, 30000, 600000), GateWaiting)
+  // exactly the threshold is not under it
+  val at = marshal.gateSampled(g, 20000, 600, 600)
+  assertEq(at.quietSince, 0)
+  // under again: the period counts from that reading
+  val again = marshal.gateSampled(over, 22000, 100, 600)
+  assertEq(again.quietSince, 22000)
+  assertEq(marshal.gateVerdict(again, 51999, 30000, 600000), GateWaiting)
+  assertEq(marshal.gateVerdict(again, 52000, 30000, 600000), GateQuiet)
+
+@test("quiet-load gate: after the longest wait it opens without quiet; a quiet that settled first wins")
+qlGateGivesUp()
+  val g = marshal.gateSampled(marshal.gateReached(QuietGate(), 1), 2000, 1800, 600)
+  assertEq(marshal.gateVerdict(g, 600000, 30000, 600000), GateWaiting)
+  assertEq(marshal.gateVerdict(g, 600001, 30000, 600000), GateGaveUp)
+  // quiet for its settle period at the moment the wait ends: it went quiet
+  val q = marshal.gateSampled(marshal.gateReached(QuietGate(), 1), 500000, 100, 600)
+  assertEq(marshal.gateVerdict(q, 600000, 30000, 600000), GateQuiet)
+  assert(marshal.gateOpen(GateGaveUp), "gave up opens")
+  assert(marshal.gateOpen(GateQuiet), "quiet opens")
+  assert(marshal.gateOpen(GateUnread), "unread opens")
+  assert(!marshal.gateOpen(GateWaiting), "waiting does not")
+
+@test("quiet-load gate: a load that cannot be read opens it, never holding the queue on a guess")
+qlGateUnread()
+  val g = marshal.gateSampled(marshal.gateReached(QuietGate(), 1), 2000, -1, 600)
+  assertEq(g, QuietGate(1, 0, -1))
+  assertEq(marshal.gateVerdict(g, 2000, 30000, 600000), GateUnread)
+  // a reading after it is used again
+  assertEq(marshal.gateVerdict(marshal.gateSampled(g, 4000, 900, 600), 4000, 30000, 600000), GateWaiting)
+
+@test("quiet-load gate: a gate not reached reads nothing, and a reading older than the gate counts from it")
+qlGateNotReached()
+  assertEq(marshal.gateSampled(QuietGate(), 2000, 100, 600), QuietGate())
+  assertEq(marshal.gateVerdict(QuietGate(), 99999999, 30000, 600000), GateWaiting)
+  assertEq(marshal.gateSampled(marshal.gateReached(QuietGate(), 5000), 4000, 100, 600).quietSince, 5000)
+  // reaching it again keeps the wait already under way
+  val g = marshal.gateReached(QuietGate(), 5000)
+  assertEq(marshal.gateReached(g, 9000), g)
+
+@test("quiet-load gate: the WHY says the load, the threshold and how much of the wait has gone")
+qlGateWhy()
+  val g = marshal.gateReached(QuietGate(), 1)
+  assertEq(marshal.gateWhy(g, 4001, 600, 30000, 600000), "waiting for quiet (load not read yet, 4s of 10m)")
+  assertEq(
+    marshal.gateWhy(marshal.gateSampled(g, 2000, 1820, 600), 180001, 600, 30000, 600000),
+    "waiting for quiet (load 18.2 > 6, 3m of 10m)"
+  )
+  assertEq(
+    marshal.gateWhy(marshal.gateSampled(g, 2000, 600, 600), 192001, 600, 30000, 600000),
+    "waiting for quiet (load 6 = 6, 3m12s of 10m)"
+  )
+  assertEq(
+    marshal.gateWhy(marshal.gateSampled(g, 60000, 420, 600), 72001, 600, 30000, 600000),
+    "waiting for quiet (load 4.2 < 6 for 12s of 30s, 1m12s of 10m)"
+  )
+
+@test("quiet-load: times in a WHY are short")
+qlShortTime()
+  assertEq(marshal.shortTime(-5), "0s")
+  assertEq(marshal.shortTime(0), "0s")
+  assertEq(marshal.shortTime(45999), "45s")
+  assertEq(marshal.shortTime(180000), "3m")
+  assertEq(marshal.shortTime(192000), "3m12s")
+  assertEq(marshal.shortTime(3900000), "1h05m")
+
+// ---- the run ----
+
+// A run of threshold 6 started at 0 after a quiet wait.
+private qlRun() -> LoadRun = marshal.runStarted(600, 600000, 40000, GateQuiet, 0)
+
+// `r` sampled every 2s from its last sample, `n` times, at load `load` with `cores` busy.
+private qlSampled(r: LoadRun, n: int, load: long, cores: long) -> LoadRun
+  var x = r
+  for _ in 0 ..< n do x = marshal.loadSampled(x, x.at + 2000, load, cores)
+  x
+
+@test("quiet-load run: min, mean and max of the load; with no cores of its own all of it is other load")
+qlRunStats()
+  var r = qlRun()
+  r = marshal.loadSampled(r, 2000, 300, -1)
+  r = marshal.loadSampled(r, 4000, 500, 0)
+  r = marshal.loadSampled(r, 6000, 400, -1)
+  assertEq(r.samples, 3)
+  assertEq(r.min, 300)
+  assertEq(r.max, 500)
+  assertEq(marshal.loadMean(r), 400)
+  assertEq(marshal.otherMean(r), 400)
+  assertEq(r.otherMax, 500)
+
+@test("quiet-load run: the job's own busy cores are damped like the load average and taken away")
+qlRunOwnLoad()
+  // eight cores busy for five minutes on a machine whose other work keeps a load of 3: the load
+  // average rises towards 11 as the kernel damps it, and what is left once its own is taken is 3
+  var r = qlRun()
+  for k in 1 .. 150
+    val t = long(k) * 2000
+    val load = 300 + long(800.0 * (1.0 - math.exp(-real(t) / 60000.0)) + 0.5)
+    r = marshal.loadSampled(r, t, load, 800)
+  assert(r.own / marshal.OwnScale >= 790 && r.own / marshal.OwnScale <= 800, s"own ${r.own}")
+  assert(r.otherMax >= 299 && r.otherMax <= 302, s"other max ${r.otherMax}")
+  assert(marshal.otherMean(r) >= 299 && marshal.otherMean(r) <= 301, s"other mean ${marshal.otherMean(r)}")
+  assert(r.max > 1000, s"the load itself rose to ${r.max}")
+  assertEq(marshal.loadVerdict(r), "quiet: other load max 3, at most 6")
+  // after one minute its own load is about 63% of its cores, as the kernel's average would be
+  val m = qlSampled(qlRun(), 30, 0, 800)
+  assert(m.own / marshal.OwnScale >= 495 && m.own / marshal.OwnScale <= 515, s"own after a minute ${m.own}")
+  // the other load is never below 0
+  assertEq(m.otherMax, 0)
+
+@test("quiet-load run: an unread sample counts nothing but still damps the job's own load; an earlier one is ignored")
+qlRunUnreadSample()
+  val r = marshal.loadSampled(qlRun(), 2000, -1, 800)
+  assertEq(r.samples, 0)
+  assertEq(r.at, 2000)
+  assert(r.own > 0, "its own load grew")
+  assertEq(marshal.loadSampled(r, 2000, 300, 0), r)
+  assertEq(marshal.loadSampled(r, 1000, 300, 0), r)
+  assertEq(marshal.loadMean(r), -1)
+
+@test("quiet-load verdict: quiet while the other load stays at or under the threshold")
+qlVerdictQuiet()
+  val r = qlSampled(qlRun(), 5, 600, 0)
+  assertEq(marshal.loadVerdict(r), "quiet: other load max 6, at most 6")
+  assert(!marshal.noisy(r), "quiet")
+
+@test("quiet-load verdict: noisy on the mean over the threshold, naming the mean")
+qlVerdictNoisyMean()
+  val r = qlSampled(qlRun(), 5, 910, 0)
+  assertEq(marshal.loadVerdict(r), "noisy: other load mean 9.1 > 6")
+  assert(marshal.noisy(r), "noisy")
+
+@test("quiet-load verdict: noisy on the maximum alone, naming the maximum")
+qlVerdictNoisyMax()
+  val r = qlSampled(qlSampled(qlRun(), 9, 200, 0), 1, 830, 0)
+  assertEq(marshal.otherMean(r) <= 600, true)
+  assertEq(marshal.loadVerdict(r), "noisy: other load max 8.3 > 6")
+
+@test("quiet-load verdict: a run that started at the end of its wait is noisy, however quiet it then was")
+qlVerdictLate()
+  val r = qlSampled(marshal.runStarted(600, 600000, 600000, GateGaveUp, 0), 5, 100, 0)
+  assertEq(r.start, "late")
+  assertEq(marshal.loadVerdict(r), "noisy: started after the 10m quiet wait")
+
+@test("quiet-load verdict: a run whose load was never read is noisy; one started unread but then read is judged")
+qlVerdictUnread()
+  val u = marshal.runStarted(600, 600000, 0, GateUnread, 0)
+  assertEq(u.start, "unread")
+  assertEq(marshal.loadVerdict(u), "noisy: load unread")
+  assertEq(marshal.loadVerdict(qlSampled(u, 3, 100, 0)), "quiet: other load max 1, at most 6")
+
+@test("quiet-load: the log's last line gives min/mean/max, the other load and the verdict")
+qlLogLine()
+  var r = qlRun()
+  r = marshal.loadSampled(r, 2000, 310, 0)
+  r = marshal.loadSampled(r, 4000, 940, 0)
+  r = marshal.loadSampled(r, 6000, 1120, 0)
+  assertEq(
+    marshal.loadLogLine(r),
+    "marshal: load during run min/mean/max = 3.1/7.9/11.2 (other load mean/max 7.9/11.2, threshold 6); noisy: other load mean 7.9 > 6\n"
+  )
+  assertEq(marshal.loadLogLine(qlRun()), "marshal: load during run unread; noisy: load unread\n")
+
+@test("quiet-load: the log's line at the start says how the wait ended")
+qlStartLine()
+  val g = QuietGate(0, 10000, 420)
+  assertEq(marshal.loadStartLine(qlRun(), g), "marshal: quiet after waiting 40s (load 4.2, under 6)\n")
+  val late = marshal.runStarted(600, 600000, 600000, GateGaveUp, 0)
+  assertEq(
+    marshal.loadStartLine(late, QuietGate(0, 0, 1820)),
+    "marshal: starting without quiet: the load did not stay under 6 for the whole 10m quiet wait (load 18.2)\n"
+  )
+  assertEq(
+    marshal.loadStartLine(marshal.runStarted(600, 600000, 0, GateUnread, 0), QuietGate(0, 0, -1)),
+    "marshal: starting without a quiet check: the load average cannot be read\n"
+  )
+
+@test("quiet-load: the client's view gives the verdict and the noisy flag only once the run has ended")
+qlView()
+  val r = qlSampled(qlRun(), 4, 910, 0)
+  val running = marshal.loadView(r, false)
+  assertEq(running.threshold, 600)
+  assertEq(running.waitedMs, 40000)
+  assertEq(running.samples, 4)
+  assertEq(running.mean, 910)
+  assertEq(running.verdict, "")
+  assert(!running.noisy, "not judged while it runs")
+  val ended = marshal.loadView(r, true)
+  assert(ended.noisy, "noisy")
+  assertEq(ended.verdict, "noisy: other load mean 9.1 > 6")
+  assert(!ended.late, "not late")
+  assert(marshal.loadView(marshal.runStarted(600, 600000, 600000, GateGaveUp, 0), true).late, "late")
+
+@test("quiet-load: the daemon's view of a job: none without --quiet-load; before its run the threshold and wait")
+qlDaemonView()
+  val plain = daemon.Job(1, Spec(["true"], "/tmp"), "/dev/null", 0, "normal", "o", "d", "k", qlG, "given", 0, "default")
+  assertEq(daemon.viewOf(plain).load, None)
+  val spec = Spec(["true"], "/tmp", exclusive = true, quietLoad = 600, quietWaitMs = 120000)
+  val j = daemon.Job(2, spec, "/dev/null", 0, "normal", "o", "d", "k", qlG, "given", 0, "default")
+  val v = daemon.viewOf(j).load.get
+  assertEq(v.threshold, 600)
+  assertEq(v.waitMs, 120000)
+  assertEq(v.waitedMs, 0)
+  assertEq(daemon.quietWaitOf(Spec(["true"], "/tmp")), marshal.QuietWaitMs)
+  // an ended job that never ran (killed while queued) has no verdict
+  j.state = "ended"
+  assertEq(daemon.viewOf(j).load.get.verdict, "")
+
+@test("quiet-load: a job waiting at its gate is a WHY of its own kind")
+qlWhyKind()
+  assertEq(daemon.whyKind("waiting for quiet (load 18.2 > 6, 3m of 10m)"), "quiet")
+  assertEq(daemon.whyKind("starting"), "starting")
+
+// ---- the scheduler core ----
+
+private qlJob(id: long, resvG: long, exclusive: bool = false, gate: bool = false, held: bool = false) -> Job =
+  Job(id, id, Normal, resvG * qlG, 0, exclusive, false, held, true, "", false, gate)
+
+private qlDecide(
+    jobs: Vector[Job],
+    running: Vector[Running] = [],
+    noms: Vector[Nomination] = [],
+    reading: Reading = Reading(PressureNormal, 64 * qlG)
+) -> Vector[sched.Action] =
+  sched.decide(jobs, running, noms, reading, Config(32 * qlG), 100)
+
+@test("quiet-load core: a job at its shut gate that would start awaits quiet, and nothing after it starts")
+qlCoreHoldsBack()
+  assertEq(qlDecide([qlJob(1, 4, exclusive = true, gate = true), qlJob(2, 1), qlJob(3, 1)]), [AwaitQuiet(1)])
+  // its gate open, it starts as any exclusive job does
+  assertEq(qlDecide([qlJob(1, 4, exclusive = true), qlJob(2, 1)]), [Start(1, false)])
+
+@test("quiet-load core: a job that would not start yet does not await quiet; the jobs before it are unaffected")
+qlCoreNotYet()
+  val r = [Running(qlJob(9, 2), 0, 0, false)]
+  // something runs: the exclusive job does not fit, so it is not at its gate
+  assert(!qlDecide([qlJob(1, 4, exclusive = true, gate = true)], r).contains(AwaitQuiet(1)), "not at the gate")
+  // a job ahead of it starts first, and then it no longer fits
+  val urgent = Job(5, 5, Urgent, qlG, 0)
+  assertEq(qlDecide([urgent, qlJob(6, 4, exclusive = true, gate = true)]), [Start(5, false)])
+  // under warn pressure nothing starts, and nothing awaits quiet
+  assertEq(qlDecide([qlJob(1, 4, exclusive = true, gate = true)], reading = Reading(PressureWarn, 64 * qlG)), [])
+
+@test("quiet-load core: a held gate job holds back nothing, and a stale nomination still goes")
+qlCoreHeldAndNominations()
+  assertEq(qlDecide([qlJob(1, 4, exclusive = true, gate = true, held = true), qlJob(2, 1)]), [Start(2, false)])
+  // a nomination for a job that no longer waits is dropped first, even in a pass that stops at the gate
+  val acts = qlDecide([qlJob(1, 4, exclusive = true, gate = true), qlJob(2, 1)], noms = [Nomination(7, qlG)])
+  assertEq(acts, [Unnominate(7), AwaitQuiet(1)])
+  // a non-exclusive gate job (the core does not ask why its gate is shut) holds back the jobs after
+  // it all the same, and drops the room nominated for one of them
+  val behind = qlDecide([qlJob(1, 4, gate = true), qlJob(2, 1)], noms = [Nomination(2, qlG)])
+  assertEq(behind, [AwaitQuiet(1), Unnominate(2)])
+
+// ---- config and the command line ----
+
+@test("quiet-load: quiet_settle in config.json, 30s by default")
+qlConfig()
+  assertEq(marshal.readConfig("", 0).ok.get.quietSettleMs, 30000)
+  assertEq(marshal.readConfig("{\"quiet_settle\": \"5s\"}", 0).ok.get.quietSettleMs, 5000)
+  assert(marshal.readConfig("{\"quiet_settle\": \"soon\"}", 0).err.get.contains("quiet_settle"), "a bad time")
+
+@test("quiet-load cli: --quiet-load and --quiet-wait go into the spec; auto is worked out here")
+qlCliParse()
+  val s = qlParsed("--exclusive", "--quiet-load", "6", "--quiet-wait", "5m", "--", "bench").ok.get
+  assertEq(s.quietLoad, 600)
+  assertEq(s.quietWaitMs, 300000)
+  val a = qlParsed("--exclusive", "--quiet-load", "auto", "--", "bench").ok.get
+  assertEq(a.quietLoad, marshal.autoThreshold(platform.perfCores(), Native.machine().cpus))
+  assertEq(a.quietWaitMs, 0)
+  val plain = qlParsed("--", "bench").ok.get
+  assertEq((plain.quietLoad, plain.quietWaitMs), (long(0), long(0)))
+  // the place the command line adds keeps them
+  assertEq(cli.withPlace(s, "p").quietLoad, 600)
+  assertEq(cli.withPlace(s, "p").quietWaitMs, 300000)
+
+@test("quiet-load cli: every wrong use is an error naming what is wrong")
+qlCliErrors()
+  assert(qlParsed("--quiet-load", "6", "--", "bench").err.get.contains("needs --exclusive"), "without --exclusive")
+  assert(
+    qlParsed("--exclusive", "--quiet-wait", "5m", "--", "bench").err.get.contains("give --quiet-load too"),
+    "wait alone"
+  )
+  assert(qlParsed("--exclusive", "--quiet-load", "fast", "--", "b").err.get.contains("not `fast`"), "a word")
+  assert(qlParsed("--exclusive", "--quiet-load", "0", "--", "b").err.get.contains("not `0`"), "zero")
+  assert(qlParsed("--exclusive", "--quiet-load", "-2", "--", "b").err.get.contains("not `-2`"), "negative")
+  assert(
+    qlParsed("--exclusive", "--quiet-load", "6", "--quiet-wait", "soon", "--", "b").err.get.contains("not `soon`"),
+    "a bad wait"
+  )
+  assert(
+    qlParsed("--exclusive", "--quiet-load", "6", "--quiet-wait", "0", "--", "b").err.get.contains("not `0`"),
+    "a zero wait"
+  )
+  assert(qlParsed("--exclusive", "--quiet-load").err.get.contains("--quiet-load needs a value"), "no value")
+  assert(
+    qlParsed("--exclusive", "--quiet-load", "6", "--quiet-wait").err.get.contains("--quiet-wait needs a value"),
+    "no wait"
+  )
+  assert(cli.usage.contains("--quiet-load"), "usage")
+  assert(cli.usage.contains("--quiet-wait"), "usage")
