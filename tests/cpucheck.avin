@@ -1,0 +1,288 @@
+module tests
+
+// The soft CPU check (design 3.2a): a normal or low job does not start while marshal's running jobs
+// are counted using `cpu_limit` cores. The scheduler core's rule and its order, the overshoot bound
+// within one pass, the WHY, `cpu_limit` in config.json, what a running job is counted using, and
+// `marshal audit`'s count of the waits by kind.
+import dev.avinlang.json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.audit
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.protocol.NominationView
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Config, Nomination, Action, Start, Preempt, Nominate, Unnominate}
+import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical, Reading, PressureWarn}
+
+// A 32G budget and a limit of 18 cores.
+val ccCfg: Config = Config(32 * scG, cpuLimit = 1800)
+
+// Job `id` at `level` reserving `resvG` gigabytes, eligible since 0, counted at `cores` (hundredths,
+// -1 unknown) from its start until it is measured.
+private ccJob(
+    id: long,
+    level: Level,
+    cores: long = -1,
+    resvG: long = 1,
+    noBorrow: bool = false,
+    owner: string = ""
+) -> Job =
+  Job(id, id, level, resvG * scG, 0, noBorrow = noBorrow, owner = owner, cores = cores)
+
+// `j` running since 10, counted using `cores` hundredths of a core.
+private ccRun(
+    j: Job,
+    cores: long,
+    measuredG: long = 0,
+    borrower: bool = false,
+    stopping: bool = false,
+    outside: bool = false
+) -> Running = Running(j, 10, measuredG * scG, borrower, stopping, outside, cores = cores)
+
+// A normal job running, counted using `cores`.
+private ccBusy(cores: long, id: long = 100) -> Running = ccRun(ccJob(id, Normal), cores)
+
+private ccDecide(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    noms: Vector[Nomination] = [],
+    cfg: Config = ccCfg,
+    reservation: Option[sched.Reservation] = None
+) -> Vector[Action] = sched.decide(jobs, running, noms, scCalm(), cfg, 100, 0, reservation)
+
+private ccWhy(j: Job, running: Vector[Running], cfg: Config = ccCfg, reading: Reading = scCalm()) -> string =
+  daemon.whyOf(j, "queued", None, false, reading, running, [], None, cfg, None, None)
+
+// ---- the rule ----
+
+@test("cpu check: a normal job does not start once the running jobs' cores reach the limit, and starts below it")
+ccNormalBlocked()
+  assertEq(ccDecide([ccJob(1, Normal)], [ccBusy(1800)]), [])
+  assertEq(ccDecide([ccJob(1, Normal)], [ccBusy(2500)]), [])
+  assertEq(ccDecide([ccJob(1, Normal)], [ccBusy(1799)]), [Start(1, false)])
+  // the cores of several jobs add up
+  assertEq(ccDecide([ccJob(1, Normal)], [ccBusy(900, 100), ccBusy(900, 101)]), [])
+  assertEq(ccDecide([ccJob(1, Normal)], [ccBusy(900, 100), ccBusy(899, 101)]), [Start(1, false)])
+
+@test("cpu check: a low job is held as a normal one is")
+ccLowBlocked()
+  assertEq(ccDecide([ccJob(1, Low)], [ccBusy(1800)]), [])
+  assertEq(ccDecide([ccJob(1, Low)], [ccBusy(100)]), [Start(1, false)])
+
+@test("cpu check: urgent and critical jobs ignore it")
+ccUrgentCriticalPass()
+  assertEq(ccDecide([ccJob(1, Urgent)], [ccBusy(4000)]), [Start(1, false)])
+  assertEq(ccDecide([ccJob(1, Critical)], [ccBusy(4000)]), [Start(1, false)])
+  // and the normal job behind them still waits
+  assertEq(
+    ccDecide([ccJob(1, Urgent), ccJob(2, Critical), ccJob(3, Normal)], [ccBusy(1800)]),
+    [Start(2, false), Start(1, false)]
+  )
+
+@test("cpu check: every normal and low job behind a held head waits too, and none starts as a borrower")
+ccBehindHeadWaits()
+  val queue = [ccJob(1, Normal, 100), ccJob(2, Normal, 100), ccJob(3, Low, 100), ccJob(4, Low, 100, noBorrow = true)]
+  assertEq(ccDecide(queue, [ccBusy(1800)]), [])
+  // a job behind that would fit by memory where the head does not still waits on the CPU
+  val big = ccJob(1, Normal, 100, resvG = 40)
+  assertEq(ccDecide([big, ccJob(2, Normal, 100)], [ccBusy(1800)]), [])
+
+@test("cpu check: once cores free up the head starts first, and the jobs behind it start as non-borrowers")
+ccStartsWhenFree()
+  val queue = [ccJob(1, Normal, 100), ccJob(2, Normal, 100), ccJob(3, Low, 100, noBorrow = true)]
+  assertEq(ccDecide(queue, [ccBusy(1800)]), [])
+  assertEq(ccDecide(queue, [ccBusy(1200)]), [Start(1, false), Start(2, false), Start(3, false)])
+  // just under the limit, only the head starts
+  assertEq(ccDecide(queue, [ccBusy(1750)]), [Start(1, false)])
+
+@test("cpu check: a pass counts each start at its learned cores, stopping once the count reaches the limit")
+ccOvershootWithinPass()
+  val queue = [ccJob(1, Normal, 400), ccJob(2, Normal, 400), ccJob(3, Normal, 400), ccJob(4, Low, 400)]
+  // 10 + 4 + 4 = 18: the third would be the first past the limit
+  assertEq(ccDecide(queue, [ccBusy(1000)]), [Start(1, false), Start(2, false)])
+  // nothing running: four of 4 cores each would make 16, all start; a fifth would wait
+  assertEq(ccDecide(queue, []), [Start(1, false), Start(2, false), Start(3, false), Start(4, false)])
+  val five = queue ++ [ccJob(5, Low, 400)]
+  assertEq(ccDecide(five, []).length, 5)
+  assertEq(ccDecide(five ++ [ccJob(6, Low, 400)], []).length, 5)
+  // a learned peak above the limit still starts where nothing is counted, alone
+  assertEq(ccDecide([ccJob(1, Normal, 2400), ccJob(2, Normal, 100)], []), [Start(1, false)])
+
+@test("cpu check: a job with nothing learned counts as the whole limit, so one starts per measurement")
+ccUnknownStartsAlone()
+  val queue = [ccJob(1, Normal), ccJob(2, Normal), ccJob(3, Normal, 100)]
+  assertEq(ccDecide(queue, []), [Start(1, false)])
+  // running and not yet measured, it holds every normal and low job; urgent ones start
+  val unmeasured = ccRun(ccJob(9, Normal), -1)
+  assertEq(ccDecide([ccJob(2, Normal), ccJob(3, Low, 100)], [unmeasured]), [])
+  assertEq(ccDecide([ccJob(4, Urgent)], [unmeasured]), [Start(4, false)])
+  // once measured, it counts what it was measured using
+  assertEq(ccDecide([ccJob(2, Normal)], [ccRun(ccJob(9, Normal), 150)]), [Start(2, false)])
+
+@test("cpu check: off (a limit of 0) holds nothing")
+ccOff()
+  val off = Config(32 * scG)
+  assertEq(off.cpuLimit, 0)
+  assertEq(
+    ccDecide([ccJob(1, Normal), ccJob(2, Low)], [ccBusy(9000), ccRun(ccJob(9, Normal), -1)], [], off),
+    [Start(1, false), Start(2, false)]
+  )
+  assert(!sched.cpuHeld(ccJob(1, Normal), [ccBusy(9000)], off))
+
+@test("cpu check: take-slot's runs count nothing; a job stopping counts until it is gone")
+ccOutsideAndStopping()
+  val ts = ccRun(ccJob(-77, Normal), -1, outside = true)
+  assertEq(sched.coresBusy([ts], ccCfg), 0)
+  assertEq(ccDecide([ccJob(1, Normal)], [ts]), [Start(1, false)])
+  val stopping = ccRun(ccJob(9, Low), 1800, borrower = true, stopping = true)
+  assertEq(ccDecide([ccJob(1, Normal)], [stopping]), [])
+  assertEq(sched.coresBusy([ccBusy(300), ccRun(ccJob(9, Normal), -1), ts], ccCfg), 2100)
+
+@test("cpu check: a held head preempts nothing and nominates nothing, where memory alone would preempt")
+ccHeldHeadNoPreempt()
+  // a low borrower started after the head became eligible, holding 30G of the 32G budget
+  val borrower = Running(ccJob(9, Low), 10, 30 * scG, true, cores = 1800)
+  val head = ccJob(1, Normal, 100, resvG = 10)
+  assertEq(ccDecide([head], [borrower]), [])
+  // with the check off, the same head preempts it and nominates its room
+  assertEq(ccDecide([head], [borrower], [], Config(32 * scG)), [Preempt(9, 1), Nominate(1, 10 * scG)])
+
+@test("cpu check: a held head keeps the room nominated for it while it would fit once its victims are gone")
+ccHeldHeadKeepsNomination()
+  val head = ccJob(1, Normal, 100, resvG = 10)
+  val victim = ccRun(ccJob(9, Low), 1800, measuredG = 30, borrower = true, stopping = true)
+  val noms = [Nomination(1, 10 * scG)]
+  assertEq(ccDecide([head], [victim], noms), [])
+  // once its victims are gone and it still would not fit, the room goes, as for a job blocked by memory
+  val other = ccRun(ccJob(8, Normal), 1800, measuredG = 30)
+  assertEq(ccDecide([head], [other], noms), [Unnominate(1)])
+  // a nomination for a job behind it is dropped: only the first may hold one
+  assertEq(ccDecide([head, ccJob(2, Normal, 100)], [victim], [Nomination(2, scG)]), [Unnominate(2)])
+
+@test("cpu check: under a reservation, a held job of its owner does not hold another owner's urgent job")
+ccReservationUrgentPasses()
+  val res = Some(sched.Reservation("rel", 0))
+  val queue = [
+    ccJob(1, Normal, 100, owner = "rel"),
+    ccJob(2, Urgent, 100, owner = "x"),
+    ccJob(3, Normal, 100, owner = "x")
+  ]
+  assertEq(ccDecide(queue, [ccBusy(1800)], [], ccCfg, res), [Start(2, true)])
+
+@test("cpu check: what a running job is counted using is its last measurement, else what it is expected to use")
+ccCountedCores()
+  assertEq(daemon.countedCores(250, 900), 250)
+  assertEq(daemon.countedCores(0, 900), 0)
+  assertEq(daemon.countedCores(-1, 900), 900)
+  assertEq(daemon.countedCores(-1, -1), -1)
+
+// ---- WHY ----
+
+@test("cpu check WHY: the cores counted against the limit, kind cpu")
+ccWhyText()
+  val why = ccWhy(ccJob(1, Normal), [ccBusy(1920)])
+  assertEq(why, "blocked (cpu: 19.2 of 18 cores busy)")
+  assertEq(daemon.whyKind(why), "cpu")
+  assertEq(ccWhy(ccJob(1, Low), [ccBusy(1800)]), "blocked (cpu: 18 of 18 cores busy)")
+  // a limit given in part cores reads as given
+  assertEq(
+    ccWhy(ccJob(1, Normal), [ccBusy(1800)], Config(32 * scG, cpuLimit = 1750)),
+    "blocked (cpu: 18 of 17.5 cores busy)"
+  )
+  // under the limit, or for an urgent job, it is not the reason
+  assertEq(ccWhy(ccJob(1, Normal), [ccBusy(1000)]), "starting")
+  assertEq(ccWhy(ccJob(1, Urgent), [ccBusy(4000)]), "starting")
+  assertEq(ccWhy(ccJob(1, Normal), [ccBusy(4000)], Config(32 * scG)), "starting")
+
+@test(
+  "cpu check WHY: jobs counted at the whole limit for want of a measurement are named, the figure counting the rest"
+)
+ccWhyUnmeasured()
+  val running = [ccBusy(320, 5), ccRun(ccJob(12, Normal), -1), ccRun(ccJob(13, Low), -1)]
+  val why = ccWhy(ccJob(1, Normal), running)
+  assertEq(why, "blocked (cpu: 3.2 of 18 cores busy; #12, #13 not measured yet)")
+  assertEq(daemon.whyKind(why), "cpu")
+  assertEq(
+    ccWhy(ccJob(1, Normal), [ccRun(ccJob(12, Normal), -1)]),
+    "blocked (cpu: 0 of 18 cores busy; #12 not measured yet)"
+  )
+
+@test("cpu check WHY: every memory reason is named before the CPU; the CPU before `behind #n`")
+ccWhyPrecedence()
+  val busy = [ccBusy(1800)]
+  val j = ccJob(1, Normal)
+  assertEq(daemon.whyOf(j, "held", None, false, scCalm(), busy, [], None, ccCfg, None, None), "held")
+  assertEq(daemon.whyOf(j, "queued", None, true, scCalm(), busy, [], None, ccCfg, None, None), "queue paused")
+  assertEq(ccWhy(j, busy, ccCfg, Reading(PressureWarn, 64 * scG)), "pressure (warn)")
+  val nominated = Some(NominationView(1, scG, [9]))
+  assertEq(
+    daemon.whyOf(j, "queued", None, false, scCalm(), busy, [], nominated, ccCfg, None, None),
+    "nominated (preempting #9)"
+  )
+  assert(ccWhy(ccJob(1, Normal, -1, 40), busy).startsWith("cannot fit now"), ccWhy(ccJob(1, Normal, -1, 40), busy))
+  val memory = ccWhy(ccJob(1, Normal, -1, 31), [ccRun(ccJob(100, Normal), 1800, measuredG = 8)])
+  assert(memory.startsWith("blocked (needs "), memory)
+  assertEq(daemon.whyKind(memory), "memory")
+  // the machine's own free memory too
+  assert(ccWhy(j, busy, ccCfg, scCalm(3)).startsWith("blocked (machine: "), ccWhy(j, busy, ccCfg, scCalm(3)))
+  // behind a head the CPU holds, a job is told the CPU, not the head
+  assertEq(
+    daemon.whyOf(j, "queued", None, false, scCalm(), busy, [], None, ccCfg, Some(5), None),
+    "blocked (cpu: 18 of 18 cores busy)"
+  )
+
+// ---- config ----
+
+@test("cpu check config: cpu_limit is a number of cores, \"off\", or by default the machine's logical cores")
+ccConfigParsed()
+  assertEq(marshal.readConfig("{}", 0).ok.get.cpuLimit, marshal.CpuLimitMachine)
+  assertEq(marshal.readConfig("{\"cpu_limit\": 12}", 0).ok.get.cpuLimit, 1200)
+  assertEq(marshal.readConfig("{\"cpu_limit\": 17.5}", 0).ok.get.cpuLimit, 1750)
+  assertEq(marshal.readConfig("{\"cpu_limit\": 0.5}", 0).ok.get.cpuLimit, 50)
+  assertEq(marshal.readConfig("{\"cpu_limit\": \"off\"}", 0).ok.get.cpuLimit, 0)
+
+@test("cpu check config: a cpu_limit that is no number of cores above 0, or \"off\", is an error naming it")
+ccConfigBad()
+  val said = "config.json: `cpu_limit` is a number of cores more than 0, such as 18, or \"off\""
+  for text in ["0", "-2", "\"12\"", "\"on\"", "\"\"", "true", "null", "[18]"]
+    marshal.readConfig(s"{\"cpu_limit\": $text}", 0) match
+      Ok(_) -> assert(false, s"accepted $text")
+      Err(e) -> assertEq(e, said)
+
+@test("cpu check config: the limit in force is the setting, else the machine's logical cores, else off")
+ccLimitFor()
+  assertEq(marshal.cpuLimitFor(marshal.CpuLimitMachine, 18), 1800)
+  assertEq(marshal.cpuLimitFor(marshal.CpuLimitMachine, 0), 0)
+  assertEq(marshal.cpuLimitFor(1200, 18), 1200)
+  assertEq(marshal.cpuLimitFor(2400, 18), 2400)
+  assertEq(marshal.cpuLimitFor(0, 18), 0)
+
+// ---- audit ----
+
+@test("cpu check audit: first starts are counted by the kind of WHY they waited with, cpu among them")
+ccAuditCounts()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 1),
+      au(1000, "submitted", 2, "queued", "normal", 1),
+      au(1000, "submitted", 3, "queued", "low", 1),
+      au(1000, "submitted", 4, "queued", "normal", 1),
+      au(1000, "submitted", 5, "queued", "urgent", 1),
+      facted(1001, 1, "normal", 1, 10, 0, 8, "blocked (cpu: 19.2 of 18 cores busy)"),
+      facted(1002, 2, "normal", 1, 10, 1, 8, "blocked (cpu: 3.2 of 18 cores busy; #1 not measured yet)"),
+      facted(1003, 3, "low", 1, 10, 2, 8, "behind #2"),
+      facted(1004, 4, "normal", 1, 10, 3, 8, "blocked (needs 9G, 7G free)"),
+      facted(1005, 5, "urgent", 1, 10, 4, 8, "starting")
+    ]
+  )
+  assertEq(audit.waitKinds(a), [("cpu", 2), ("behind higher", 1), ("memory", 1)])
+  val t = audit.text(a)
+  assert(t.contains("  waited on: cpu 2, behind higher 1, memory 1"), t)
+  val j = audit.toJson(a)
+  assertEq(j.get("waited_on").flatMap(w -> w.get("cpu")).flatMap(v -> v.asLong), Some(2))
+  assertEq(j.get("waited_on").flatMap(w -> w.get("starting")), None)
+
+@test("cpu check audit: a window whose starts logged no WHY counts no kinds and prints no line")
+ccAuditNoKinds()
+  val a = auditOf([au(1000, "submitted", 1, "queued", "normal", 1), facted(1001, 1, "normal", 1, 10, 0, 8, "")])
+  assertEq(audit.waitKinds(a), [])
+  assert(!audit.text(a).contains("waited on"), audit.text(a))

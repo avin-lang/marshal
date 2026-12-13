@@ -32,6 +32,11 @@ module dev.avinlang.marshal.sched
 // - A job whose quiet gate is shut (`quietGate`, `--quiet-load`) does not start where it would fit:
 //   the pass answers `AwaitQuiet` for it and starts nothing after it. The daemon opens the gate once
 //   the load has been quiet long enough, or once its longest wait is over, so the stall is bounded.
+// - The soft CPU check (`cpuHeld`): a normal or low job does not start while the cores marshal's
+//   running jobs are counted using (`coresBusy`) reach `cpuLimit`. Nothing is reserved: a job counts
+//   what it was last measured using, and until it is measured its learned peak cores, or the whole
+//   limit where nothing is learned. Urgent and critical jobs ignore it; a job it holds preempts and
+//   nominates nothing, and every normal and low job waits with it, so strict order holds.
 // - Under critical pressure, or with free memory below `killFloor`, nothing starts and one job is
 //   evicted (`evictionOrder`), at most one until the daemon's quiet instant has passed.
 // - Under warn pressure nothing starts. Unknown pressure (a failed reading) counts as normal.
@@ -58,7 +63,9 @@ data Pressure
 // marshal does not start (take-slot.zsh's, which starts itself): it never starts or preempts, and no
 // job after it in the order starts while it waits. `quietGate` is a `--quiet-load` job whose gate is
 // shut (quietload.avin): where it would start, it waits instead (`AwaitQuiet`), and no job after it
-// in the order starts while it does, since each would only add load.
+// in the order starts while it does, since each would only add load. `cores` is what it is counted
+// using for the CPU check from its start until it is measured, in hundredths of a core: its key's
+// learned peak cores, or -1 where nothing is learned (counted as the whole limit, `coresBusy`).
 data Job(
     id: long,
     seq: long,
@@ -71,7 +78,8 @@ data Job(
     ready: bool = true,
     owner: string = "",
     outside: bool = false,
-    quietGate: bool = false
+    quietGate: bool = false,
+    cores: long = -1
 )
 
 // How the reservation a running job holds in the books is sized while it runs (design 3.5, 3.6).
@@ -92,7 +100,9 @@ data Sizing
 // ended (preempted or evicted, within its grace): it still holds its memory until it is gone, and it
 // is never chosen again. `outside` is a run marshal did not start and cannot stop (a take-slot.zsh
 // holder): it is charged as any running job, but never preempted or evicted. `peak` is the most it
-// has been measured using since it started, and `sizing` how its hold is sized (`holding`).
+// has been measured using since it started, and `sizing` how its hold is sized (`holding`). `cores`
+// is what the CPU check counts it using, in hundredths of a core: what it was last measured using, or
+// until then its job's `cores`; -1 for nothing known (`coresBusy`). An outside run counts none.
 data Running(
     job: Job,
     startedAt: long,
@@ -101,7 +111,8 @@ data Running(
     stopping: bool = false,
     outside: bool = false,
     peak: long = 0,
-    sizing: Sizing = Fixed
+    sizing: Sizing = Fixed,
+    cores: long = -1
 )
 
 // What the platform reads of the machine: its pressure, the bytes it has available, whether the
@@ -111,7 +122,8 @@ data Reading(pressure: Pressure, available: long, diskOk: bool = true, landingFr
 
 // The scheduler's limits in bytes: the memory budget (the polite share already applied), the free
 // memory the live check keeps beside a starting job, and the free memory below which a job is evicted.
-data Config(budget: long, memFloor: long = 2147483648, killFloor: long = 1073741824)
+// `cpuLimit` is the soft CPU check's limit in hundredths of a core (`cpuHeld`); 0 turns it off.
+data Config(budget: long, memFloor: long = 2147483648, killFloor: long = 1073741824, cpuLimit: long = 0)
 
 // A standing reservation (`marshal reserve --owner o --for t`): the owner it is for and the instant
 // it opened, on the daemon's clock. While it stands, the owner's eligible jobs are taken first, every
@@ -228,9 +240,26 @@ passOrder(jobs: Vector[Job], reservation: Option[Reservation]) -> Vector[Job] = 
 charge(j: Job, cfg: Config) -> long = if j.exclusive then cfg.budget else j.resv
 
 // `r` marked as being ended.
-stopped(r: Running) -> Running = Running(r.job, r.startedAt, r.measured, r.borrower, true, r.outside, r.peak, r.sizing)
+stopped(r: Running) -> Running =
+  Running(r.job, r.startedAt, r.measured, r.borrower, true, r.outside, r.peak, r.sizing, r.cores)
 
 private larger(a: long, b: long) -> long = if a > b then a else b
+
+// The cores marshal's running jobs are counted using, in hundredths: each its `cores`, and one with
+// nothing known (-1) the whole `cfg.cpuLimit`, so that until it is measured no normal or low job
+// starts beside it. A job stopping still counts, as it runs until it is gone; take-slot's runs count
+// nothing, as they are not marshal's.
+coresBusy(running: Vector[Running], cfg: Config) -> long =
+  running.filter(r -> !r.outside).map(r -> if r.cores >= 0 then r.cores else cfg.cpuLimit).sum
+
+// The running jobs counted at the whole limit because nothing is known of their cores yet.
+unmeasured(running: Vector[Running]) -> Vector[Running] = running.filter(r -> !r.outside && r.cores < 0)
+
+// Whether the soft CPU check holds `j` back: it is a normal or low job, the check is on, and the cores
+// marshal's running jobs are counted using have reached the limit. It never asks what `j` itself will
+// use, so it holds every normal and low job alike.
+cpuHeld(j: Job, running: Vector[Running], cfg: Config) -> bool =
+  cfg.cpuLimit > 0 && (j.level == Normal || j.level == Low) && coresBusy(running, cfg) >= cfg.cpuLimit
 
 // Whether `j` fits beside `running` and the room nominated for other jobs, with the running jobs
 // whose ids are in `gone` counted as ended: their held memory leaves the accounting, and for the live
@@ -354,6 +383,13 @@ evictOne(running: Vector[Running]) -> Option[Running] =
 // that job: a later job that does not fit could start only as a borrower while it stands behind one
 // that waits, so it claims nothing from a borrower until it is first.
 //
+// The soft CPU check (`cpuHeld`) is asked of every normal and low job before its fit, and asks
+// nothing of the job, so once it holds one it holds every normal and low job after it: strict order
+// is kept without a borrower. Each start in the pass is counted at its job's `cores` (learned peak
+// cores, or the whole limit where nothing is learned), so a pass stops starting normal and low jobs
+// once the count reaches the limit: the overshoot is at most the last such job started, by its
+// learned peak, plus how far jobs outrun what they were last measured or learned using.
+//
 // `reservation` is the owner reservation standing now, if any (`Reservation`): its owner's jobs are
 // taken first, and another owner's job that starts is a borrower whether or not a job waits ahead of
 // it. Outside a reservation no job that started normally is ever preempted.
@@ -387,6 +423,8 @@ decide(
   if reading.pressure == PressureWarn then return out.toVector
   var live = running
   var blockedAhead = false
+  // some eligible job ahead is held by the CPU check: only the first such may keep a nomination
+  var cpuAhead = false
   // the one job whose nomination stands after this pass
   var kept: long = -1
   for j in passOrder(jobs.filter(eligible), reservation)
@@ -395,13 +433,23 @@ decide(
     val borrowing = blockedAhead || reservation.exists(v -> j.owner != v.owner)
     // a job preempted or evicted once never borrows again
     if j.noBorrow && borrowing then continue
+    // the soft CPU check holds every normal and low job alike, so none after it starts either; it
+    // preempts nothing and nominates nothing, and a room already nominated for it stands as long as
+    // it would for a job blocked by memory, so that it starts first once cores free up
+    if cpuHeld(j, live, cfg)
+      if !blockedAhead && !cpuAhead && noms.exists(n -> n.id == j.id)
+        val stopping = live.filter(r -> r.stopping).map(r -> r.job.id)
+        if fits(j, live, stopping, noms, reading, cfg) then kept = j.id
+      cpuAhead = true
+      continue
     if fits(j, live, [], noms, reading, cfg)
       // a job waiting for quiet holds back everything after it: they would add the load it waits out
       if j.quietGate
         out += AwaitQuiet(j.id)
         break
       out += Start(j.id, borrowing)
-      live = live ++ [Running(j, now, 0, borrowing)]
+      // counted at its learned cores (or the whole limit) until measured: the CPU check's bound
+      live = live ++ [Running(j, now, 0, borrowing, false, false, 0, Fixed, j.cores)]
       noms = noms.filter(n -> n.id != j.id)
       continue
     if blockedAhead then continue

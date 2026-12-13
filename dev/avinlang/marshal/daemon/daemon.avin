@@ -168,7 +168,24 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // this daemon's ticket in its queue, for marshal's first waiting job: name, arrival (µs), units
   var ticket: Option[(string, long, long)] = None
 
+  // the soft CPU check's limit in hundredths of a core, 0 off (cpulimit.avin)
+  val cpuLimit: long = marshal.cpuLimitFor(config.cpuLimit, Native.machine().cpus)
+
   settings() -> learn.Settings = learn.Settings(config.defaultMem, config.budget)
+
+  // ---- the soft CPU check (cpulimit.avin, `sched.cpuHeld`) ----
+
+  // The scheduler's limits now: the budget in force, the floors and the CPU limit.
+  schedConfig() -> sched.Config = sched.Config(budgetNow(self), config.memFloor, config.killFloor, cpuLimit)
+
+  // The cores job `j` is expected to use from its start until it is measured, in hundredths: its key's
+  // learned peak cores, or its own peak so far where more; -1 where neither is known.
+  expectedCores(j: Job) -> long =
+    larger(if j.learnKey.isEmpty then -1 else learn.coresOf(learned, j.learnKey), j.cores)
+
+  // The cores the CPU check counts running job `j` using: what its run was last measured using, else
+  // what it is expected to use; `test` (`$MARSHAL_TEST_CORES`) stands for every measurement.
+  countedCoresOf(j: Job, test: Option[long]) -> long = test.getOrElse(countedCores(j.meter.now, expectedCores(j)))
 
   // ---- the loop ----
 
@@ -430,7 +447,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // could fit. Empty for none.
   memWarning(spec: Spec, id: long) -> string
     if spec.mem < 0 then return ""
-    val cfg = sched.Config(budgetNow(self), config.memFloor, config.killFloor)
+    val cfg = schedConfig()
     val room = sched.roomWithout(schedRunningAll(), schedReading(), cfg)
     if spec.mem <= room then return ""
     val most = marshal.roundSize(larger(room, 0))
@@ -834,8 +851,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   holdsAll() -> bool = paused || stopWhenIdle.isDefined || restartWhenClear.isDefined
 
   // The running jobs as the scheduler sees them, take-slot's live runs among them.
-  schedRunningAll() -> Vector[sched.Running] =
-    jobs.values.filter(j -> alive(j.state)).map(j -> schedRunning(j)).toVector ++ outside.map(
+  schedRunningAll() -> Vector[sched.Running]
+    val test = marshal.testCores()
+    jobs.values.filter(j -> alive(j.state)).map(j -> schedRunning(j, countedCoresOf(j, test))).toVector ++ outside.map(
       o -> outsideRunning(o.0, o.1, o.2, config.defaultMem)
     )
 
@@ -843,11 +861,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     settleWaiting()
     lookAtTakeSlot()
     val t = now()
-    val cfg = sched.Config(budgetNow(self), config.memFloor, config.killFloor)
+    val cfg = schedConfig()
     val r = schedReading()
     val res = standing()
     val queued = jobs.values.filter(j -> notStarted(j.state)).map(
-      j -> schedJob(j, holdsAll(), gateShut(j, t))
+      j -> schedJob(j, holdsAll(), gateShut(j, t), expectedCores(j))
     ).toVector ++ schedWaiters()
     val running = schedRunningAll()
     val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))

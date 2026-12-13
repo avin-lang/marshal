@@ -93,7 +93,7 @@ is described by three names, each with one purpose:
   Until it is split, its reservation follows the high end and each run settles below it (see
   below), so a mixed kind wastes room only until a run settles, and is never unsafe.
 
-**What is learned.** For each key, the last 20 runs' peak memory, peak cores (display only) and
+**What is learned.** For each key, the last 20 runs' peak memory, peak cores (shown, and counted by the CPU check until a run is measured) and
 successful durations. A run counts when it exited (at any status) after at least 10s. A run that was
 killed, preempted, evicted or timed out counts only as a lower bound, when its peak is above the
 reservation. The reservation, from the last 10 peaks:
@@ -216,6 +216,14 @@ then borrowers, then the rest (lowest level, newest). It is requeued once in its
 reservation raised to its peak × 1.25; a second eviction ends it (`evicted`). After an eviction
 nothing more is evicted for `evict_interval`. While pressure is `warn` nothing starts.
 
+**The CPU check.** Nothing reserves CPU, but a normal or low job does not start while marshal's
+running jobs are measured using `cpu_limit` cores (by default the machine's logical cores): too many
+busy cores only make every job slower. A job counts what it was last measured using; until its first
+measurement (about 2s), its kind's learned peak cores, or the whole limit if nothing is learned, so
+one pass never starts a burst of jobs nobody has measured. Urgent and critical jobs ignore the check,
+and it never stops a running job. It holds every normal and low job alike, so the order is kept: the
+first of them starts first once cores free up. Its WHY reads `blocked (cpu: 19.2 of 18 cores busy)`.
+
 ## Benchmarks
 
 `--exclusive` keeps marshal's other jobs away, but not a bare build, an IDE or Spotlight. Add
@@ -250,6 +258,7 @@ why it has not started:
 | --- | --- |
 | `blocked (needs 20G, 12G free)` | its reservation does not fit the budget beside what runs |
 | `blocked (machine: 6G free)` | the budget has room, but the machine's free memory does not |
+| `blocked (cpu: 19.2 of 18 cores busy)` | a normal or low job: marshal's running jobs use `cpu_limit` cores; `; #12 not measured yet` names a job counted at the whole limit until it is measured |
 | `behind #12` | a job ahead of it waits, and it may not borrow (it was preempted once) |
 | `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
 | `reserved for sysl` | a reservation stands for another owner, and it may not borrow |
@@ -421,6 +430,7 @@ marshal 0.5 left.
 | `evict_interval` | `"10s"` | the pause after an eviction before another |
 | `disk_min` | `"20G"` | the least free disk new jobs start beside; `"0"` for no guard |
 | `quiet_settle` | `"30s"` | how long the load must stay under a `--quiet-load` job's threshold before it starts |
+| `cpu_limit` | the logical cores | the CPU check: normal and low jobs wait while marshal's running jobs use this many cores (`18`, `17.5`); `"off"` for no check |
 | `projects` | `"~/dev"` | the directory whose first level names a job's default owner |
 | `nofile` | the hard limit | the soft limit on open files every job inherits |
 | `polite_schedule` | none | windows of the week in which marshal is polite |

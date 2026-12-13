@@ -37,15 +37,22 @@ clock, and the e2e ones against a real daemon.
   holds back the jobs behind it is a `--quiet-load` job at its quiet gate (3.4): it would start, but
   waits for the load average to settle, and starts nothing behind it meanwhile, since they would add
   the load it waits out. That wait is bounded by its `--quiet-wait` (10m by default), after which it
-  starts whatever the load.
+  starts whatever the load. The soft CPU check (3.2a) holds back every normal and low job alike
+  while marshal's running jobs are counted using `cpu_limit` cores: it asks nothing of the job, so a
+  normal or low J it holds has no job behind it start either (urgent and critical jobs are ahead of
+  J and ignore it), and J starts first once cores free up. That wait is bounded by marshal's own
+  running work.
 - **I3a No standing nomination.** A nomination exists only for the first eligible job in order that
   could fit and does not fit, and only while it would fit once the jobs already stopping are gone.
   A job held, made unready, killed, started or ended, a job no longer first, and a job whose victims
   have gone while it still does not fit lose theirs in the next pass. So no nomination outlives
-  what it was for, and a head job that cannot fit never stalls the queue.
+  what it was for, and a head job that cannot fit never stalls the queue. A job the CPU check holds
+  (3.2a) nominates nothing; a nomination it already had stands by the same rule, so the room its
+  victims free is still its own when cores free up.
 - **I4 First come, first served within a level.** If A is ahead of B, both eligible, neither
   borrows, and A could fit (I3), A starts no later than B. A waiting at its quiet gate keeps this:
-  B waits behind it, for at most A's `--quiet-wait`.
+  B waits behind it, for at most A's `--quiet-wait`. So does a normal or low A held by the CPU
+  check: it holds B too (3.2a).
 - **I5 No decision rests on a duration.** The admission function takes no duration, ETA or deadline
   as input. This is checked structurally: `decide` has no such parameter. (The quiet gate's settle
   period and longest wait, 3.4, are the daemon's clock; `decide` sees only whether a job's gate is
@@ -110,7 +117,10 @@ clock, and the e2e ones against a real daemon.
   project, or a command with its numbers made alike, so a never-seen command inherited a neighbour's
   7s / 0.8G / 2.5 units.
 - *CPU as a hard admission resource.* Kubernetes treats CPU as compressible and memory as not. 0.5
-  refused starts on units while memory sat free, and learned units from over-read samples.
+  refused starts on units while memory sat free, and learned units from over-read samples. 0.6
+  declares and reserves no CPU; its one CPU rule is the soft check of 3.2a, which reads only what
+  marshal's running jobs are measured using (added after 0.6.5: marshal's jobs were measured at
+  about 40 cores busy on an 18-core Mac, and every job ran about twice as slow).
 - *Aging that reorders classes.* `drain_after` and `low_promote_after` turned waiting time into
   priority, so the order depended on a clock rather than the levels.
 - *A second priority system.* The quick lane, and 0.5's `reserve --owner` (which stopped every other job), each bypassed the order by their
@@ -125,10 +135,12 @@ clock, and the e2e ones against a real daemon.
 ```
 Job      { id, seq, level, resv, exclusive, held, after, eligibleSince,
            noBorrow: bool,            // set when preempted or evicted once
+           cores,                     // learned peak cores, -1 unknown (3.2a)
            state: queued | waiting | running | stopping | ended }
-Running  { job, startedAt, measured, borrower: bool }
+Running  { job, startedAt, measured, borrower: bool,
+           cores }                    // measured now, else job.cores (3.2a)
 Reading  { pressure: normal | warn | critical | unknown, available, swapGrowth }
-Config   { budget (polite applied), memFloor, killFloor, evictInterval }
+Config   { budget (polite applied), memFloor, killFloor, evictInterval, cpuLimit }
 ```
 
 `borrower` is recorded at start: true when some eligible job ahead was waiting. R is
@@ -155,9 +167,13 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
   blockedAhead = false                               // some eligible job ahead does not fit
   for J in eligible jobs, by order:
       if J.noBorrow and blockedAhead: continue       // anti-churn: it never borrows again
+      if cpuHeld(J):                                 // 3.2a: every normal and low job alike
+          keep J's nomination if it has one and fits(J, with the stopping jobs gone)
+          continue                                   // preempts nothing, nominates nothing
       if fits(J, room(excluding J's own nomination)):
           if J.quietGate: awaitQuiet(J); break       // 3.4: it and everything behind it wait
-          start(J, borrower = blockedAhead); continue
+          start(J, borrower = blockedAhead)          // counted at J.cores until measured
+          continue
       if blockedAhead: continue                      // only the first blocked job preempts
       if not couldFit(J):                            // I3: more than marshal could free
           unnominate(J); continue                    // it blocks nothing
@@ -190,6 +206,46 @@ duration; level comes first so a low probe goes before a normal build.
 **Preempt** = SIGTERM to the whole job, SIGKILL after `preempt_grace`, then requeue with its seq
 unchanged, `noBorrow = true`, state `queued`, event `preempted` then `requeued`. Its nomination
 holds the room until the waiting job starts, so no borrower refills it during the grace.
+
+### 3.2a The soft CPU check
+
+Memory is the only resource a job reserves. CPU is compressible: too many busy cores make every job
+slower, but none fail. So the one CPU rule declares nothing and reserves nothing; it reads only what
+marshal's running jobs are measured using:
+
+```
+coresBusy = Σ_{R marshal's own, running or stopping} (R.cores if R.cores ≥ 0 else cfg.cpuLimit)
+cpuHeld(J) = cfg.cpuLimit > 0 and J.level ∈ {normal, low} and coresBusy ≥ cfg.cpuLimit
+```
+
+- **What counts.** `R.cores` is the cores R was last measured using (the job meter's current
+  window over its last two 2s samples, `CpuMeter.now`, not the peak the CORES column shows). Until
+  R's first measurement it is R's key's learned peak cores (`learn.coresOf`, or R's own peak so far
+  where more); with nothing learned it is -1 and counts as the whole limit, so no normal or low job
+  starts beside a job of unknown weight until it has been measured once (one measurement, about
+  2s). Take-slot's runs count nothing: they are not marshal's.
+- **Who it holds.** Normal and low jobs. Urgent and critical jobs ignore it. It never preempts and
+  never evicts: a job over the limit runs on, and the jobs behind it simply wait.
+- **Order.** It asks nothing of the job it holds, so when it holds the first eligible normal job it
+  holds every normal and low job after it (I3, I4): no job starts as a borrower past it, and it
+  starts first once cores free up. It preempts and nominates nothing; a nomination it already has
+  stands while it would fit once the jobs already stopping are gone (I3a).
+- **The overshoot.** A job just started has no measurement, so each start in a pass is counted at
+  its job's `cores` (learned peak, or the whole limit), and a pass stops starting normal and low
+  jobs once the count reaches the limit. The machine can pass the limit by at most the last job
+  started, by its learned peak (with nothing learned, by what that one job uses until its first
+  measurement), plus however far running jobs outrun what they were last measured or learned using;
+  never by several unknown jobs started together. The learned peak is the highest 2s window of the
+  key's recent runs, so the count errs high, holding the next start a little long rather than
+  letting a burst through.
+- **WHY.** `blocked (cpu: 19.2 of 18 cores busy)`, whyKind `cpu`. It is named after every memory
+  reason (nomination, cannot fit, budget, machine): memory is the hard limit, and a job held by both
+  says memory, so a new job's unmeasured first seconds do not flip every queued job's WHY. Where jobs are counted at the
+  whole limit for want of a measurement, the figure counts the others and names them: `blocked (cpu:
+  3.2 of 18 cores busy; #12 not measured yet)`. `marshal audit` counts first starts by the kind of
+  WHY they waited with, `cpu` among them.
+- **Config.** `cpu_limit`: a number of cores (`18`, `17.5`), by default the machine's logical cores;
+  `"off"` turns the check off.
 
 ### 3.3 The live check
 
@@ -462,7 +518,7 @@ For a job without a kind:
 | Learned | From | Used for |
 | --- | --- | --- |
 | peak memory | each run's measured peak (5.1) | the reservation: admission |
-| peak cores (p90 of 2s samples) | CPU time deltas | display only (`top`, `ls`) |
+| peak cores (p90 of 2s samples) | CPU time deltas | display (`top`, `ls`), and what the soft CPU check counts a job using until its first measurement (3.2a) |
 | duration | successful runs' wall time | ETA display and the learned deadline only |
 
 At most 20 entries are kept per key. A run counts if it ended by exiting, at any exit status, after
@@ -662,7 +718,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
 | `--quiet-load`, `--quiet-wait` | **new form** (after 0.6.4), with `--exclusive` only | 0.5's open-ended wait on outside load blocked every job behind it for a reason marshal cannot control, so 0.6.0 dropped it. The new form bounds that wait (`--quiet-wait`, 10m) and then starts the job marked noisy, and it records the run's load so a benchmark says whether it can be trusted (3.4, I3, I4) |
 | `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
-| `--units`, `--units-exact` | drop: unknown option (section 9) | CPU is a soft share by level, never admission |
+| `--units`, `--units-exact` | drop: unknown option (section 9) | CPU is never declared or reserved: a soft share by level, and the soft CPU check (after 0.6.5, 3.2a), which reads only measured use and never holds an urgent or critical job |
 | `--mem` | change: the reservation exactly, for this job | still learned from; one meaning instead of a "ceiling" |
 | `--mem-exact` | drop: unknown option (section 9) | `--mem` is exact now |
 | `--external` | keep | work outside the tree reserves exactly `--mem` |
@@ -694,7 +750,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `version`, `daemon` | keep | `version` also shows the platform and containment mode |
 | take-slot sharing | keep, adapted | take-slot runs are measured live (their pids are in `slot-units/`) and charged `max(measured, default_mem)`; marshal's jobs write their learned cores as units; waiters rank as normal by arrival; critical jobs take `land.lock` |
 | config `units`, `raise_after`, `drain_after`, `low_promote_after`, `load_wait`, `deadline_margin` | drop | an unknown key is a config error (section 9) |
-| config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind`; `quiet_settle` 30s (after 0.6.4, 3.4) |
+| config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind`; `quiet_settle` 30s (after 0.6.4, 3.4); `cpu_limit`, the logical cores or `"off"` (after 0.6.5, 3.2a) |
 
 **Kinds kept and redefined; job types dropped.**
 
@@ -769,7 +825,8 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 7. **Repository identity as "directory" in the key (4.1).** Recommend **yes**. Without it every
    fresh worktree is never-seen and gets the default.
 8. **A cap on concurrent jobs for throughput** (not safety). Recommend **none in 0.6**. Watch
-   `top`'s machine CPU and add `max_running` only if oversubscription proves costly.
+   `top`'s machine CPU and add `max_running` only if oversubscription proves costly. (It did:
+   about 40 cores busy on 18. The answer is the soft CPU check of 3.2a, not a job count.)
 
 ## 11. Implementation plan
 

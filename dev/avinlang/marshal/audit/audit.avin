@@ -18,6 +18,7 @@ import avin.fs
 import dev.avinlang.json
 import dev.avinlang.json.Json
 import dev.avinlang.marshal
+import dev.avinlang.marshal.daemon
 import dev.avinlang.marshal.ledger
 
 private val Levels: Vector[string] = ["critical", "urgent", "normal", "low"]
@@ -366,6 +367,15 @@ private notFittedWhy(a: Audit) -> string
   val counted = reasons.map(b -> (b, a.inversions.filter(i -> i.because == b).length)).filter(p -> p.1 > 0)
   if counted.isEmpty then "" else " (" + counted.map(p -> s"${p.0} ${p.1}").mkString(", ") + ")"
 
+// The first starts counted by the kind of WHY they waited with (`daemon.whyKind`: `cpu`, `memory`,
+// `behind higher`, …), most first, then by name; a start that logged no WHY, or waited with none
+// but `starting`, is not counted.
+waitKinds(a: Audit) -> Vector[(string, int)]
+  val kinds = a.waits.toVector.map(w -> daemon.whyKind(w.why)).filter(k -> k.nonEmpty && k != "starting")
+  kinds.distinct.map(k -> (k, kinds.filter(x -> x == k).length)).sortWith(
+    (x, y) -> if x.1 != y.1 then y.1 - x.1 elif x.0 < y.0 then -1 elif x.0 > y.0 then 1 else 0
+  )
+
 private countJumps(xs: Vector[Jump], reason: string) -> int = xs.filter(x -> x.reason == reason).length
 
 private pct(xs: Vector[long], p: int) -> long = ledger.percentile(xs, p)
@@ -439,6 +449,8 @@ text(a: Audit) -> string
     if w.nonEmpty
       out += s"  $level: ${w.length} p50 ${dur(pct(w, 50))} p90 ${dur(pct(w, 90))} max ${dur(maxOf(w))}"
   if a.waits.isEmpty then out += "  no job started"
+  val kinds = waitKinds(a)
+  if kinds.nonEmpty then out += "  waited on: " + kinds.map(k -> s"${k.0} ${k.1}").mkString(", ")
   for w in a.waits.sortBy(x -> 0 - x.ms).take(3)
     out += s"  longest: job ${w.id} (${w.level}) ${dur(w.ms)}, why: " + (if w.why.isEmpty then "none" else w.why)
   out += ""
@@ -542,6 +554,7 @@ toJson(a: Audit) -> Json = Json.obj(
       Levels.map(l -> (l, spread(a.waitsOf(l))))*
     )
   ),
+  ("waited_on", Json.obj(waitKinds(a).map(k -> (k.0, Json.num(k.1)))*)),
   (
     "longest_waits",
     Json.Arr(
