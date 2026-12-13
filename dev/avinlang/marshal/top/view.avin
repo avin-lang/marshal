@@ -1040,16 +1040,13 @@ drawHeader(
 ) -> int
   val s = o.status
   val paused = if s.paused then [Span(" (paused)", Some(Style.fg(Red).with(Bold)))] else []
-  val left = g.spans(
-    0,
-    0,
-    [Span("marshal", Some(Style.plain().with(Bold)))] ++ versionSpans(daemon) ++ uptimeSpans(s, since) ++ [
-      Span("   "),
-      Span(s"${o.running.length} running", Some(Style.fg(Green))),
-      Span("  "),
-      Span(s"${o.queued.length} queued", Some(Style.fg(Yellow)))
-    ] ++ paused ++ reserveSpans(s)
-  )
+  val base = [Span("marshal", Some(Style.plain().with(Bold)))] ++ versionSpans(daemon) ++ uptimeSpans(s, since) ++ [
+    Span("   "),
+    Span(s"${o.running.length} running", Some(Style.fg(Green))),
+    Span("  "),
+    Span(s"${o.queued.length} queued", Some(Style.fg(Yellow)))
+  ] ++ paused ++ reserveSpans(s)
+  val left = g.spans(0, 0, fitSpans(base, [politeSpans(s), quietSpans(s)], g.width))
   val shown = s"filter: ${filterName(f)}" + owner.map(o -> s"  owner: $o").getOrElse("")
   // on a narrow terminal the filter gives way to what the left says, rather than covering it
   if g.width - textWidth(shown) >= left + 2 then g.text(g.width - textWidth(shown), 0, shown, Muted)
@@ -1063,6 +1060,39 @@ drawHeader(
   cpuBar(g, MeterAt, 2, barWidth, s.jobCores, s.machineCores, s.cpus * int(marshal.Centi), cpuText(s))
   machineText(g, 0, 3, s)
   5
+
+// `base` with each of `extras` after it, in order, that wholly fits in `width` columns; one that does
+// not is left out, never cut.
+fitSpans(base: Vector[Span], extras: Vector[Vector[Span]], width: int) -> Vector[Span]
+  var out = base
+  for e in extras
+    val next = out ++ e
+    if textWidth(next.map(p -> p.text).mkString("")) <= width then out = next
+  out
+
+// Polite mode in the header, `  polite ¾`, with ` until 16:05` while the schedule sets it, in bold
+// magenta while marshal is polite; nothing otherwise.
+politeSpans(s: StatusView) -> Vector[Span]
+  if s.polite.isEmpty then return []
+  val text = s.polite.replace(" (schedule until ", " until ").replace(")", "")
+  [Span("  "), Span(text, Some(Style.fg(Magenta).with(Bold)))]
+
+// The jobs waiting for quiet load, `  2 waiting for quiet`, in bold yellow; nothing for none.
+quietSpans(s: StatusView) -> Vector[Span] =
+  if s.quietWaiting <= 0 then [] else [
+    Span("  "),
+    Span(s"${s.quietWaiting} waiting for quiet", Some(Style.fg(Yellow).with(Bold)))
+  ]
+
+// What take-slot holds, `take-slot 2 runs 8.0G, 1 waiting`, while it has runs or waiters.
+takeSlotText(s: StatusView) -> string = s.takeSlot match
+  None -> ""
+  Some(t) ->
+    if t.holders.isEmpty && t.waiting.isEmpty then return ""
+    val runs = if t.holders.length == 1 then "1 run" else s"${t.holders.length} runs"
+    val held = if t.holders.isEmpty then "" else s" ${marshal.roundSize(t.charged)}"
+    val waiting = if t.waiting.isEmpty then "" else s", ${t.waiting.length} waiting"
+    (if t.holders.isEmpty then "take-slot" else s"take-slot $runs$held") + waiting
 
 // The daemon's uptime in the header's first line, `   up 1:02:03`: how long it had been up when the
 // status was read, and `since` milliseconds more. Nothing from a daemon that did not say.
@@ -1135,7 +1165,9 @@ machineText(g: Grid, x: int, y: int, s: StatusView)
   at = g.text(at, y, pressure, style)
   if s.diskFree >= 0
     val text = s"   disk ${marshal.roundSize(s.diskFree)} free"
-    if at + textWidth(text) <= g.width then val _ = g.text(at, y, text)
+    if at + textWidth(text) <= g.width then at = g.text(at, y, text)
+  val share = takeSlotText(s)
+  if share.nonEmpty && at + 3 + textWidth(share) <= g.width then val _ = g.text(at + 3, y, share, Style.fg(Cyan))
 
 // The column each header meter's `[` is at, after its name (`units`, `mem`, `cpu`).
 private val MeterAt: int = 5
