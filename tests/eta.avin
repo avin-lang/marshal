@@ -1,0 +1,259 @@
+module tests
+
+// A running job's ETA: the typical duration its kind has learned (a subcategory without one of its
+// own uses its parent's) less what it has run; its text in `top` and `ls`, its column in `top`'s
+// table at each width, and its field in the JSON.
+import avin.time
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal.cli
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.ledger
+import dev.avinlang.marshal.protocol.{JobView, Spec, StatusView}
+import dev.avinlang.marshal.remote
+import dev.avinlang.marshal.top
+import dev.avinlang.marshal.top.{App, Overview}
+import dev.avinlang.tui.Grid
+
+private val etaG: long = 1024 * 1024 * 1024
+private val etaS: learn.Settings = learn.Settings(8 * etaG, 64 * etaG)
+private val Minute: long = 60000
+
+// `learned` with a successful run of each of `ms` (peak 1G) recorded under `key`.
+private etaRuns(learned: learn.Learned, key: string, ms: Vector[long]) -> learn.Learned
+  var out = learned
+  for d in ms do out = learn.recorded(out, key, learn.Ending(learn.Exited, 0, d, etaG, 150), etaS)
+  out
+
+private etaEmpty() -> learn.Learned = Map()
+
+private etaJob(state: string, etaMs: Option[long] = None, id: long = 1) -> JobView =
+  JobView(
+    id,
+    id,
+    "normal",
+    state,
+    "dev",
+    "gate",
+    "",
+    ["sh", "-c", "work"],
+    "/w",
+    "/logs/1.log",
+    4 * etaG,
+    "learned",
+    startedAt = if state == "queued" || state == "held" then 0 else 1000,
+    endedAt = if state == "ended" then 2000 else 0,
+    outcome = if state == "ended" then "exit" else "",
+    elapsedMs = 1000,
+    etaMs = etaMs
+  )
+
+// ---- what a kind has learned ----
+
+@test("eta: a kind's typical duration is the median of its recent successful runs")
+etaTypical()
+  val l = etaRuns(etaEmpty(), "o/gate", [Minute, 3 * Minute, 9 * Minute])
+  assertEq(learn.typicalMs(l, "o/gate"), 3 * Minute)
+
+@test("eta: a kind with no learned duration, and a job with no kind, have none")
+etaTypicalNone()
+  assertEq(learn.typicalMs(etaEmpty(), "o/gate"), long(0))
+  assertEq(learn.typicalMs(etaEmpty(), ""), long(0))
+  // runs that failed teach no duration
+  val failed = learn.recorded(etaEmpty(), "o/gate", learn.Ending(learn.Exited, 1, Minute, etaG, 150), etaS)
+  assertEq(learn.typicalMs(failed, "o/gate"), long(0))
+
+@test("eta: a subcategory with no duration of its own uses its parent's, one with its own keeps it")
+etaTypicalSubcategory()
+  var l = etaRuns(etaEmpty(), "o/gate", [10 * Minute])
+  assertEq(learn.typicalMs(l, "o/gate/one-file"), 10 * Minute)
+  l = etaRuns(l, "o/gate/one-file", [Minute])
+  assertEq(learn.typicalMs(l, "o/gate/one-file"), Minute)
+  assertEq(learn.typicalMs(l, "o/gate"), 10 * Minute)
+
+@test("eta: a subcategory whose parent has learned nothing has none, and a parent never takes a child's")
+etaTypicalSubcategoryNone()
+  assertEq(learn.typicalMs(etaEmpty(), "o/gate/one-file"), long(0))
+  val l = etaRuns(etaEmpty(), "o/gate/one-file", [Minute])
+  // recording a subcategory records its parent too, so the parent has it
+  assertEq(learn.typicalMs(l, "o/gate"), Minute)
+
+// ---- the view's field ----
+
+@test("eta: a running job's etaMs is typical less elapsed: under, at and over its typical duration")
+etaMsOfRunning()
+  assertEq(daemon.etaOf("running", 6 * Minute, 2 * Minute), Some(4 * Minute))
+  assertEq(daemon.etaOf("running", 6 * Minute, 6 * Minute), Some(long(0)))
+  assertEq(daemon.etaOf("running", 6 * Minute, 10 * Minute), Some(-4 * Minute))
+
+@test("eta: no etaMs for a job that is not running, nor for a kind with no learned duration")
+etaMsOfOthers()
+  for state in ["queued", "held", "waiting", "stopping", "ended"]
+    assertEq(daemon.etaOf(state, 6 * Minute, 0), None)
+  assertEq(daemon.etaOf("running", 0, 5 * Minute), None)
+  assertEq(daemon.etaOf("running", -1, 5 * Minute), None)
+
+@test("eta: a daemon job's view carries etaMs only while it runs, counted from the typical duration it is given")
+etaViewOf()
+  val j = daemon.Job(
+    1,
+    Spec(["true"], "/tmp"),
+    "/dev/null",
+    0,
+    "normal",
+    "o",
+    "d",
+    "k",
+    8 * etaG,
+    "given",
+    0,
+    "default"
+  )
+  j.state = "running"
+  j.startedAt = time.now().epochMillis - 2 * Minute
+  val eta = daemon.viewOf(j, 6 * Minute).etaMs.get
+  assert(eta > 3 * Minute && eta <= 4 * Minute, s"$eta")
+  assertEq(daemon.viewOf(j).etaMs, None)
+  j.state = "ended"
+  j.endedAt = j.startedAt + Minute
+  assertEq(daemon.viewOf(j, 6 * Minute).etaMs, None)
+  j.state = "queued"
+  j.startedAt = 0
+  assertEq(daemon.viewOf(j, 6 * Minute).etaMs, None)
+
+@test("eta: the JSON of a listed job carries etaMs, null for none")
+etaListJson()
+  val some = json.toTree(etaJob("running", Some(-4 * Minute)))
+  assertEq(some("etaMs").asLong, Some(-4 * Minute))
+  assert(json.toTree(etaJob("running"))("etaMs") == Json.Null, "none is null")
+  assertEq(json.decode[JobView](some).ok.get.etaMs, Some(-4 * Minute))
+
+@test("eta: the remote API's job view has eta_ms, signed, and null when unknown")
+etaRemoteJson()
+  assert(remote.JobFields.contains("eta_ms"), "listed in JobFields")
+  assertEq(remote.jobJson(etaJob("running", Some(Minute)))("eta_ms").asLong, Some(Minute))
+  assertEq(remote.jobJson(etaJob("running", Some(-Minute)))("eta_ms").asLong, Some(-Minute))
+  assert(remote.jobJson(etaJob("running"))("eta_ms") == Json.Null, "unknown is null")
+  assert(remote.jobJson(etaJob("queued"))("eta_ms") == Json.Null, "queued is null")
+  assertEq(remote.jobJson(etaJob("running", Some(Minute))).asMembers.get.map(m -> m.0), remote.JobFields)
+
+// ---- the text ----
+
+@test("eta: the text is ~ and the time left, +~ and the time over, - for none")
+etaText()
+  assertEq(ledger.etaText(Some(6 * Minute)), "~6m")
+  assertEq(ledger.etaText(Some(40000)), "~40s")
+  assertEq(ledger.etaText(Some(85 * Minute)), "~1h25m")
+  assertEq(ledger.etaText(Some(long(0))), "~0s")
+  assertEq(ledger.etaText(Some(-4 * Minute)), "+~4m")
+  assertEq(ledger.etaText(None), "-")
+
+private etaLine(j: JobView) -> top.Line = top.Line(j, None)
+
+@test("eta: top's cell for a running job is its time left, counting down from the snapshot")
+etaTopRunning()
+  val line = etaLine(etaJob("running", Some(6 * Minute)))
+  assertEq(top.etaOf(line, 0).0, "~6m")
+  assertEq(top.etaOf(line, 2 * Minute).0, "~4m")
+  assertEq(top.etaOf(line, 6 * Minute).0, "~0s")
+
+@test("eta: top's cell for a running job past its typical duration is +~ and the time over, in yellow")
+etaTopOver()
+  val line = etaLine(etaJob("running", Some(-4 * Minute)))
+  val (text, style) = top.etaOf(line, 0)
+  assertEq(text, "+~4m")
+  assertEq(style, top.etaOf(etaLine(etaJob("running", Some(Minute))), 3 * Minute).1)
+  assert(style != top.etaOf(etaLine(etaJob("running", Some(Minute))), 0).1, "the warning is styled")
+  // a job that crosses its typical duration between snapshots turns over
+  assertEq(top.etaOf(etaLine(etaJob("running", Some(Minute))), 5 * Minute).0, "+~4m")
+
+@test("eta: top's cell is - for a queued, held, waiting or ended job and for a kind with no duration")
+etaTopBlank()
+  for state in ["queued", "held", "waiting", "ended", "stopping"]
+    assertEq(top.etaOf(etaLine(etaJob(state, Some(6 * Minute))), 0).0, "-")
+  assertEq(top.etaOf(etaLine(etaJob("running")), 0).0, "-")
+  assertEq(top.etaOf(top.Line(etaJob("queued"), Some((1, "blocked"))), 0).0, "-")
+
+@test("eta: ls shows a running job's ETA, - for any other and for a kind with no duration")
+etaLs()
+  val at = cli.ListingColumns.indexOf("ETA")
+  assertEq(at, cli.ListingColumns.indexOf("ELAPSED") + 1)
+  assertEq(cli.listingRow(etaJob("running", Some(6 * Minute)))(at), "~6m")
+  assertEq(cli.listingRow(etaJob("running", Some(-4 * Minute)))(at), "+~4m")
+  assertEq(cli.listingRow(etaJob("running"))(at), "-")
+  assertEq(cli.listingRow(etaJob("queued", Some(6 * Minute)))(at), "-")
+  assertEq(cli.listingRow(etaJob("ended", Some(6 * Minute)))(at), "-")
+  assertEq(cli.listingRow(etaJob("running")).length, cli.ListingColumns.length)
+
+// ---- top's table ----
+
+private etaTitles(width: int) -> Vector[string] = top.columnsFor(width, 7).map(c -> c.title)
+
+@test("eta: the ETA column sits right after ELAPSED and before DEADLINE")
+etaColumnPlace()
+  val titles = etaTitles(200)
+  assertEq(titles.indexOf("ETA"), titles.indexOf("ELAPSED") + 1)
+  assertEq(titles.indexOf("DEADLINE"), titles.indexOf("ETA") + 1)
+
+@test("eta: narrow screens leave out CORES, then PEAK, then ETA, then LEVEL, as they narrow")
+etaColumnNarrow()
+  assert(etaAll(etaTitles(140), ["CORES", "PEAK", "ETA", "LEVEL"]), "140")
+  assert(!etaTitles(139).contains("CORES") && etaAll(etaTitles(139), ["PEAK", "ETA", "LEVEL"]), "139")
+  assert(etaAll(etaTitles(130), ["PEAK", "ETA", "LEVEL"]), "130")
+  assert(!etaTitles(129).contains("PEAK") && etaAll(etaTitles(129), ["ETA", "LEVEL"]), "129")
+  assert(etaAll(etaTitles(100), ["ETA", "LEVEL"]), "100")
+  assert(!etaTitles(99).contains("ETA") && etaTitles(99).contains("LEVEL"), "99")
+  assert(etaTitles(90).contains("LEVEL"), "90")
+  assert(!etaTitles(89).contains("LEVEL"), "89")
+  // a narrow screen is the table it was without the column
+  assertEq(etaTitles(60), ["ID", "OWNER", "KIND", "STATE", "RESV", "MEM", "STARTED", "ELAPSED", "DEADLINE", "COMMAND"])
+
+private etaApp(jobs: Vector[JobView]) -> App
+  val app = App("/nowhere/sock")
+  app.update(top.overviewOf(jobs, etaStatus()))
+  app
+
+private etaStatus() -> StatusView =
+  StatusView(
+    "0.6.0",
+    1,
+    10 * etaG,
+    6 * etaG,
+    4 * etaG,
+    6 * etaG,
+    0,
+    "normal",
+    18 * etaG,
+    0,
+    "process-group",
+    false,
+    None,
+    [],
+    1,
+    0
+  )
+
+private etaScreen(app: App, w: int) -> string
+  val g = Grid(w, 12)
+  app.draw(g, 0, 0)
+  (0 ..< g.height).map(y -> g.rowText(y)).mkString("\n")
+
+@test("eta: a wide screen draws the heading and each job's ETA cell, a narrow one neither")
+etaDrawn()
+  val app = etaApp(
+    [etaJob("running", Some(6 * Minute), 1), etaJob("running", Some(-4 * Minute), 2), etaJob("running", None, 3)]
+  )
+  val wide = etaScreen(app, 160)
+  assert(wide.contains("ETA"), wide)
+  assert(wide.contains("~6m"), wide)
+  assert(wide.contains("+~4m"), wide)
+  val narrow = etaScreen(app, 80)
+  assert(!narrow.contains("ETA"), narrow)
+  assert(!narrow.contains("~6m"), narrow)
+
+@test("eta: the help screen explains the ETA column")
+etaHelp()
+  assert(top.helpLines.mkString("\n").contains("ETA is a running job's typical time left"), "help names ETA")
+
+private etaAll(titles: Vector[string], wanted: Vector[string]) -> bool = wanted.forall(w -> titles.contains(w))

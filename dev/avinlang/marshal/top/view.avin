@@ -5,6 +5,7 @@ module dev.avinlang.marshal.top
 // that reads the terminal and asks the daemon is the command line's (`cli/top.avin`).
 import avin.time
 import dev.avinlang.marshal
+import dev.avinlang.marshal.ledger
 import dev.avinlang.marshal.protocol
 import dev.avinlang.marshal.protocol.{Request, StatusView}
 
@@ -145,6 +146,15 @@ deadlineOf(l: Line, since: long) -> (string, Style)
   val left = timeLeft(j, since)
   (if left <= 0 then "over" else clock(left), leftStyle(left, j.deadlineMs))
 
+// A line's ETA cell and its style: a running job's time left by its kind's typical duration (`~6m`),
+// `+~4m` in yellow once it has run past it; `-` for a job that is not running and for a kind with no
+// learned duration.
+etaOf(l: Line, since: long) -> (string, Style)
+  val j = l.job
+  if j.state != "running" then return ("-", Muted)
+  val left = j.etaMs.map(e -> e - since)
+  (ledger.etaText(left), if left.exists(e -> e < 0) then Style.fg(Yellow) else Muted)
+
 // The time a line has run, `since` milliseconds after the snapshot.
 elapsedOf(l: Line, since: long) -> long = if l.job.state == "ended" then l.job.elapsedMs else l.job.elapsedMs + since
 
@@ -216,24 +226,29 @@ val columns: Vector[Column] = [
   Column("PEAK", 5, 1),
   Column("STARTED", 11),
   Column("ELAPSED", 8, 1),
+  Column("ETA", 7, 1),
   Column("DEADLINE", 8, 1),
   Column("COMMAND", 0, keep = CommandMin)
 ]
 
-// The columns CORES, PEAK and LEVEL sit at, and the narrowest screens that show them. A narrower
-// screen leaves CORES out first, then PEAK, then LEVEL (all are still in `ls` and the JSON), so that
+// The columns CORES, PEAK, ETA and LEVEL sit at, and the narrowest screens that show them. A narrower
+// screen leaves CORES out first, then PEAK, then ETA, then LEVEL (all are still in `ls` and the JSON), so that
 // OWNER, DESCRIPTION and COMMAND keep their room.
 val LevelColumn: int = 3
 val CoresColumn: int = 5
 val PeakColumn: int = 8
 val StartedColumn: int = 9
+val EtaColumn: int = 11
 val CoresWidth: int = 140
 val PeakWidth: int = 130
+val EtaWidth: int = 100
 val LevelShownWidth: int = 90
 
-// Whether a screen `width` cells wide shows the CORES column, the PEAK column, and the LEVEL column.
+// Whether a screen `width` cells wide shows the CORES column, the PEAK column, the ETA column, and the
+// LEVEL column.
 showsCores(width: int) -> bool = width >= CoresWidth
 showsPeak(width: int) -> bool = width >= PeakWidth
+showsEta(width: int) -> bool = width >= EtaWidth
 showsLevel(width: int) -> bool = width >= LevelShownWidth
 
 // Which of `columns` a screen `width` cells wide draws.
@@ -241,7 +256,9 @@ private shownOn(width: int) -> Vector[bool] =
   (0 ..< columns.length).map(
     i -> (
       i != CoresColumn || showsCores(width)
-    ) && (i != PeakColumn || showsPeak(width)) && (i != LevelColumn || showsLevel(width))
+    ) && (i != PeakColumn || showsPeak(width)) && (i != EtaColumn || showsEta(width)) && (
+      i != LevelColumn || showsLevel(width)
+    )
   ).toVector
 
 // `all`, one for each of `columns`, without those a screen `width` cells wide leaves out.
@@ -330,6 +347,7 @@ allCells(l: Line, since: long, zone: time.Zone, today: string, width: int) -> Ve
     Span(measuredText(j.peak)),
     Span(if showsPeak(width) then startedColumn(j, zone) else startedShort(j, zone, today)),
     Span(elapsedText(l, since)),
+    styled(etaOf(l, since)),
     styled(deadlineOf(l, since)),
     Span(j.argv.mkString(" "))
   ]
@@ -989,7 +1007,8 @@ val helpLines: Vector[string] = [
   "stopped and requeued if that job needs its memory.",
   "RESV is what a job holds (~ learned or defaulted, ? still being sized),",
   "MEM what it uses now, PEAK the most it used; DEADLINE the time left,",
-  "yellow then red as it nears."
+  "yellow then red as it nears. ETA is a running job's typical time left (~6m;",
+  "+~4m once past it)."
 ]
 
 // What follows the name: nothing before the daemon has said its version; its version alone while

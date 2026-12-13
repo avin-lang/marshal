@@ -205,14 +205,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     Wait(id) -> jobs.get(id) match
       None -> reply.send(Failed(s"no job $id"))
       Some(j) ->
-        if j.state == "ended" then reply.send(Ended(viewOf(j)))
+        if j.state == "ended" then reply.send(Ended(view(j)))
         else waiters.get(id) match
           Some(b) -> b += reply
           None ->
             val b = Buffer[Channel[Reply]]()
             b += reply
             waiters(id) = b
-    Find(id) -> reply.send(jobs.get(id).map(j -> Found(viewOf(j))).getOrElse(Failed(s"no job $id")))
+    Find(id) -> reply.send(jobs.get(id).map(j -> Found(view(j))).getOrElse(Failed(s"no job $id")))
     Ls -> reply.send(Listing(listed(), status()))
     Overview -> reply.send(Status(status()))
     Kill(id) -> jobs.get(id) match
@@ -221,7 +221,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         if j.state == "ended" then reply.send(Failed(s"job $id has already ended"))
         else
           kill(j)
-          reply.send(Killed([viewOf(j)]))
+          reply.send(Killed([view(j)]))
     KillMany(owner, description, all, includeCritical) ->
       if !all && owner.isEmpty && description.isEmpty then return reply.send(
         Failed("give --owner, --description or --all")
@@ -232,7 +232,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         )
       ).sortBy(j -> j.id)
       for j in chosen do kill(j)
-      reply.send(Killed(chosen.map(viewOf)))
+      reply.send(Killed(chosen.map(view)))
     Hold(id) -> jobs.get(id) match
       Some(j) if j.state == "queued" ->
         j.state = "held"
@@ -315,12 +315,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     Polite(fraction) -> reply.send(setPolite(self, fraction))
     Kinds(owner) -> reply.send(Done(ledger.kindsText(learned, owner, settings())))
 
+  // Job `j` as a client sees it, its ETA counting down from what its kind has learned.
+  view(j: Job) -> JobView = viewOf(j, learn.typicalMs(learned, j.learnKey))
+
   // The jobs not ended, then the most recently ended.
   listed() -> Vector[JobView]
     val all = jobs.values.toVector
     val open = all.filter(j -> j.state != "ended").sortBy(j -> j.id)
     val ended = all.filter(j -> j.state == "ended").sortBy(j -> j.endedAt).takeRight(ListedEnded)
-    (open ++ ended).map(viewOf)
+    (open ++ ended).map(view)
 
   status() -> StatusView
     val running = jobs.values.filter(j -> alive(j.state)).toVector
@@ -414,7 +417,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     jobs(id) = j
     record("submitted", j)
     val warning = memWarning(spec, id)
-    Submitted(viewOf(j), if note.isEmpty then warning else if warning.isEmpty then note else s"$note\n$warning")
+    Submitted(view(j), if note.isEmpty then warning else if warning.isEmpty then note else s"$note\n$warning")
 
   // The warning for a `--mem` more than marshal could free now with all its own jobs gone
   // (`sched.roomWithout`): the job is queued all the same, and waits, holding nothing back, until it
@@ -612,9 +615,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         ("run_ms", Json.num(if j.startedAt > 0 then j.endedAt - j.startedAt else 0))
       ] ++ (if ran then runTotals(j) else [])
     )
-    val view = viewOf(j)
+    val shown = view(j)
     for b in waiters.remove(j.id).toList
-      for w in b do w.send(Ended(view))
+      for w in b do w.send(Ended(shown))
     prune()
 
   // Keeps at most `KeptEnded` ended jobs.
@@ -972,7 +975,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // `event`, and `extra` after it.
   record(name: string, j: Job, extra: Vector[(string, Json)] = [])
     dirty = true
-    val tree = json.toTree(viewOf(j))
+    val tree = json.toTree(view(j))
     recordRaw(name, tree.asMembers.getOrElse([]) ++ extra)
 
   // Adds an event of the daemon itself, or `members` after `ts` and `event`, to the event log.
