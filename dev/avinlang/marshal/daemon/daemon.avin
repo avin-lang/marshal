@@ -76,7 +76,9 @@ data Message
     outside: Vector[(long, long)] = [],
     // the 1-minute load average in hundredths, read only while a `--quiet-load` job waits at its gate
     // or runs: -2 not read, -1 unreadable
-    load: long = -2
+    load: long = -2,
+    // the machine's processor ticks at this measurement (None where the kernel will not say)
+    ticks: Option[marshal.CpuTicks] = None
   )
   // a connection has written a reply
   Written
@@ -132,6 +134,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   var reading: MemoryReading = marshal.Unread
   var swaps: Vector[(long, long)] = []
   var diskFree: long = -1
+  // the whole machine's processor use as measured, and when this daemon began, for `status`
+  var machine: marshal.MachineMeter = marshal.startMachineMeter(Native.machine().cpus)
+  val bootedAt: long = now()
   var measuring: bool = false
   var dirty: bool = true
   // set once the daemon is to end: after the reply it owes is written
@@ -186,8 +191,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     FromClient(request, reply) -> answer(request, reply)
     Exit(id, pid, status, cpuMs) -> exited(id, pid, status, cpuMs)
     Tick -> tick()
-    Measured(at, sizes, cpu, groups, r, disk, outside, load) ->
+    Measured(at, sizes, cpu, groups, r, disk, outside, load, ticks) ->
       measured(at, sizes, cpu, groups, r, disk)
+      machine = machine.sampled(ticks)
       measuredLoad(at, load)
       measuredOutside(at, outside)
       tidyProcesses()
@@ -354,7 +360,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       diskFree,
       politeNow(self).map(marshal.politeText).getOrElse(""),
       budgetNow(self),
-      takeSlotView()
+      takeSlotView(),
+      t - bootedAt,
+      machine.ncpu,
+      machine.now,
+      running.map(j -> if j.cores > 0 then j.cores else long(0)).sum
     )
 
   // take-slot's share as a client sees it, where its directory is shared.
@@ -685,7 +695,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         groups += (id, tree.groups)
       val r = marshal.readMemory()
       val disk = marshal.diskFree(dirs).getOrElse(-1)
-      events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk, outside, load)))
+      val ticks = marshal.machineTicks()
+      events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk, outside, load, ticks)))
 
   // After a sample at `at`: a job sizing itself by measurement whose peak has held still for the
   // settle window settles, and from then on holds what it was measured using (design 3.5, 3.6); the
