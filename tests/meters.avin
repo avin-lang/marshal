@@ -1,0 +1,124 @@
+module tests
+
+// The processor meter and the uptime of `marshal top`'s header, and the StatusView fields they read:
+// the cores the running jobs keep busy and the rest of the machine's, out of its logical processors,
+// the daemon's uptime, and the meter drawn in green and yellow bars.
+import dev.avinlang.json
+import dev.avinlang.marshal.protocol.StatusView
+import dev.avinlang.marshal.top
+import dev.avinlang.tui.{Green, Grid, Yellow}
+
+// A status with the processor fields given: the cores the jobs keep busy and the machine's, in
+// hundredths, over `cpus` processors, and the daemon's uptime in milliseconds.
+cs(jobs: long, machine: long, cpus: int = 18, up: long = 0) -> StatusView =
+  StatusView(
+    "0.6.5",
+    1,
+    10 * G,
+    6 * G,
+    4 * G,
+    6 * G,
+    0,
+    "normal",
+    18 * G,
+    0,
+    "process-group",
+    false,
+    None,
+    [],
+    1,
+    0,
+    uptimeMs = up,
+    cpus = cpus,
+    machineCores = machine,
+    jobCores = jobs
+  )
+
+@test("cpu text: the jobs' cores, then the rest of the machine's, out of the processors")
+cpuTextBoth()
+  assertEq(top.cpuText(cs(520, 830)), "5.2+3.1/18")
+  assertEq(top.cpuText(cs(500, 800)), "5+3/18")
+  assertEq(top.cpuText(cs(0, 0)), "0+0/18")
+  assertEq(top.cpuText(cs(520, 520)), "5.2+0/18")
+
+@test("cpu text: the jobs alone while the machine is not measured, and `?` for processors not known")
+cpuTextUnknown()
+  assertEq(top.cpuText(cs(520, -1)), "5.2/18")
+  assertEq(top.cpuText(cs(0, -1)), "0/18")
+  assertEq(top.cpuText(cs(520, 830, cpus = 0)), "5.2+3.1/?")
+  assertEq(top.cpuText(cs(0, -1, cpus = 0)), "0/?")
+
+@test("cpu text: the machine below the jobs (two measurements) shows no negative rest, and over 100% shows as it is")
+cpuTextOdd()
+  assertEq(top.cpuText(cs(900, 400)), "9+0/18")
+  assertEq(top.cpuText(cs(2000, 2500, cpus = 18)), "20+5/18")
+  assertEq(top.otherCores(cs(900, 400)), long(0))
+  assertEq(top.otherCores(cs(300, 1000)), long(700))
+  assertEq(top.otherCores(cs(300, -1)), long(0))
+
+// The meter drawn 18 cells wide against 18 cores, so a cell is a core: `g` jobs, `y` others, `.` empty.
+shadesCpu(jobs: long, all: long, budget: int = 1800) -> string
+  val g = Grid(20, 1)
+  top.cpuBar(g, 0, 0, 18, jobs, all, budget)
+  (1 .. 18).map(
+    x -> if g(x, 0).text == " " then "." elif g(x, 0).style.fg == Green then "g" elif g(
+      x,
+      0
+    ).style.fg == Yellow then "y" else "?"
+  ).mkString("")
+
+@test("cpu bar: the jobs' cores in green, then the others' in yellow, of the processors")
+cpuBarBoth()
+  assertEq(shadesCpu(500, 800), "gggggyyy..........")
+  assertEq(shadesCpu(500, 500), "ggggg.............")
+  assertEq(shadesCpu(0, 0), "..................")
+  assertEq(shadesCpu(0, 300), "yyy...............")
+
+@test("cpu bar: jobs only before the machine is measured, nothing for no processors, and over 100% fills it")
+cpuBarEdges()
+  assertEq(shadesCpu(500, -1), "ggggg.............")
+  assertEq(shadesCpu(-1, -1), "..................")
+  assertEq(shadesCpu(500, 800, 0), "..................")
+  assertEq(shadesCpu(2500, 3000), "gggggggggggggggggg")
+  assertEq(shadesCpu(900, 2500), "gggggggggyyyyyyyyy")
+  // the machine below the jobs: the jobs alone
+  assertEq(shadesCpu(900, 400), "ggggggggg.........")
+
+@test("uptime: after the version on the first line, ticking on from the snapshot, none from a daemon that did not say")
+uptimeText()
+  val up = (s: StatusView, since: long) -> top.uptimeSpans(s, since).map(p -> p.text).mkString("")
+  assertEq(up(cs(0, 0, up = 3723000), 0), " up 1:02:03")
+  assertEq(up(cs(0, 0, up = 3723000), 2000), " up 1:02:05")
+  assertEq(up(cs(0, 0, up = 65000), 0), " up 1:05")
+  assertEq(up(cs(0, 0, up = 5000), 0), " up 0:05")
+  assertEq(up(cs(0, 0, up = 0), 5000), "")
+  assertEq(up(cs(0, 0, up = 5000), -3000), " up 0:05")
+
+@test("top: the header's first line has the uptime after the version, and the cpu row follows the memory row")
+headerRows()
+  val g = Grid(120, 8)
+  val o = top.overviewOf([], cs(520, 830, up = 3723000))
+  val app = top.App("/nowhere/sock")
+  app.update(o)
+  app.draw(g, 0, 0)
+  assert(g.rowText(0).startsWith("marshal up 1:02:03"), g.rowText(0))
+  assert(g.rowText(1).startsWith("mem  ["), g.rowText(1))
+  assert(g.rowText(2).startsWith("cpu  ["), g.rowText(2))
+  assert(g.rowText(2).contains("5.2+3.1/18]"), g.rowText(2))
+  assert(g.rowText(3).startsWith("machine 18G available, pressure normal"), g.rowText(3))
+
+@test(
+  "StatusView: the processor fields and uptime round-trip through JSON, and a daemon that left them out reads as unknown"
+)
+statusFields()
+  val s = cs(520, 830, up = 3723000)
+  val back = json.decode[StatusView](json.encode(s)).ok.get
+  assertEq(back.uptimeMs, long(3723000))
+  assertEq(back.cpus, 18)
+  assertEq(back.machineCores, long(830))
+  assertEq(back.jobCores, long(520))
+  val old = json.decode[StatusView](
+    json.encode(s).replace("\"uptimeMs\"", "\"x1\"").replace("\"cpus\"", "\"x2\"")
+  ).ok.get
+  assertEq(old.uptimeMs, long(0))
+  assertEq(old.cpus, 0)

@@ -10,9 +10,9 @@ import dev.avinlang.marshal.protocol
 import dev.avinlang.marshal.protocol.{Request, StatusView}
 
 import dev.avinlang.tui.{
-  Blue, Bold, Char, Cluster, Color, Column, Confirm, Ctrl, Cyan, Down, End, Enter, Escape, Event, Fill, Fixed, Green,
-  Grid, Home, Key, KeyPress, Magenta, Modal, ModalStack, PageDown, PageUp, Rect, Red, Reverse, Rgb, Rounded, Scrollbar,
-  ScrollView, Segment, Span, Stop, Style, Table, Up, Yellow, fitted, textWidth, wrapChars
+  Blue, Bold, Char, Cluster, Color, Column, Confirm, Ctrl, Cyan, Dim, Down, End, Enter, Escape, Event, Fill, Fixed,
+  Green, Grid, Home, Key, KeyPress, Magenta, Modal, ModalStack, PageDown, PageUp, Rect, Red, Reverse, Rgb, Rounded,
+  Scrollbar, ScrollView, Segment, Span, Stop, Style, Table, Up, Yellow, fitted, textWidth, wrapChars
 }
 
 // Which jobs the table lists.
@@ -1025,9 +1025,10 @@ versionSpans(daemon: Option[string]) -> Vector[Span]
       Span(")")
     ]
 
-// The header, three lines and a blank one, and the first row under it.
-//   marshal 0.6.0   3 running  2 queued   reserved for rel (2:00:00 left)     filter: all
+// The header, four lines and a blank one, and the first row under it.
+//   marshal 0.6.0 up 1:02:03   3 running  2 queued   reserved for rel (2:00:00 left)     filter: all
 //   mem  [||||       30G/56G] reserved 24G   measured 30G   nominated 20G for #7
+//   cpu  [|||||||  5.2+3.1/18]
 //   machine 18G available, pressure normal   disk 120G free
 drawHeader(
     g: Grid,
@@ -1039,16 +1040,13 @@ drawHeader(
 ) -> int
   val s = o.status
   val paused = if s.paused then [Span(" (paused)", Some(Style.fg(Red).with(Bold)))] else []
-  val left = g.spans(
-    0,
-    0,
-    [Span("marshal", Some(Style.plain().with(Bold)))] ++ versionSpans(daemon) ++ [
-      Span("   "),
-      Span(s"${o.running.length} running", Some(Style.fg(Green))),
-      Span("  "),
-      Span(s"${o.queued.length} queued", Some(Style.fg(Yellow)))
-    ] ++ paused ++ reserveSpans(s)
-  )
+  val base = [Span("marshal", Some(Style.plain().with(Bold)))] ++ versionSpans(daemon) ++ uptimeSpans(s, since) ++ [
+    Span("   "),
+    Span(s"${o.running.length} running", Some(Style.fg(Green))),
+    Span("  "),
+    Span(s"${o.queued.length} queued", Some(Style.fg(Yellow)))
+  ] ++ paused ++ reserveSpans(s)
+  val left = g.spans(0, 0, fitSpans(base, [politeSpans(s), quietSpans(s)], g.width))
   val shown = s"filter: ${filterName(f)}" + owner.map(o -> s"  owner: $o").getOrElse("")
   // on a narrow terminal the filter gives way to what the left says, rather than covering it
   if g.width - textWidth(shown) >= left + 2 then g.text(g.width - textWidth(shown), 0, shown, Muted)
@@ -1056,10 +1054,83 @@ drawHeader(
   val bracket = MeterAt + barWidth + 2
   g.text(0, 1, "mem")
   val caption = s"${marshal.roundSize(s.held)}/${marshal.roundSize(s.budget)}"
-  memBar(g, MeterAt, 1, barWidth, s.reserved, s.held, s.budget, caption)
+  memBar(g, MeterAt, 1, barWidth, s.measured, s.held, s.budget, caption)
   g.text(bracket + 1, 1, fittedParts(memoryParts(s), g.width - bracket - 1))
-  machineText(g, 0, 2, s)
-  4
+  g.text(0, 2, "cpu")
+  cpuBar(g, MeterAt, 2, barWidth, s.jobCores, s.machineCores, s.cpus * int(marshal.Centi), cpuText(s))
+  machineText(g, 0, 3, s)
+  5
+
+// `base` with each of `extras` after it, in order, that wholly fits in `width` columns; one that does
+// not is left out, never cut.
+fitSpans(base: Vector[Span], extras: Vector[Vector[Span]], width: int) -> Vector[Span]
+  var out = base
+  for e in extras
+    val next = out ++ e
+    if textWidth(next.map(p -> p.text).mkString("")) <= width then out = next
+  out
+
+// Polite mode in the header, `  polite ¾`, with ` until 16:05` while the schedule sets it, in bold
+// magenta while marshal is polite; nothing otherwise.
+politeSpans(s: StatusView) -> Vector[Span]
+  if s.polite.isEmpty then return []
+  val text = s.polite.replace(" (schedule until ", " until ").replace(")", "")
+  [Span("  "), Span(text, Some(Style.fg(Magenta).with(Bold)))]
+
+// The jobs waiting for quiet load, `  2 waiting for quiet`, in bold yellow; nothing for none.
+quietSpans(s: StatusView) -> Vector[Span] =
+  if s.quietWaiting <= 0 then [] else [
+    Span("  "),
+    Span(s"${s.quietWaiting} waiting for quiet", Some(Style.fg(Yellow).with(Bold)))
+  ]
+
+// What take-slot holds, `take-slot 2 runs 8.0G, 1 waiting`, while it has runs or waiters.
+takeSlotText(s: StatusView) -> string = s.takeSlot match
+  None -> ""
+  Some(t) ->
+    if t.holders.isEmpty && t.waiting.isEmpty then return ""
+    val runs = if t.holders.length == 1 then "1 run" else s"${t.holders.length} runs"
+    val held = if t.holders.isEmpty then "" else s" ${marshal.roundSize(t.charged)}"
+    val waiting = if t.waiting.isEmpty then "" else s", ${t.waiting.length} waiting"
+    (if t.holders.isEmpty then "take-slot" else s"take-slot $runs$held") + waiting
+
+// The daemon's uptime in the header's first line, `   up 1:02:03`: how long it had been up when the
+// status was read, and `since` milliseconds more. Nothing from a daemon that did not say.
+uptimeSpans(s: StatusView, since: long) -> Vector[Span] =
+  if s.uptimeMs <= 0 then [] else [Span(" up " + clock(s.uptimeMs + (if since > 0 then since else long(0))))]
+
+// What the processor meter says inside its brackets: the cores the running jobs keep busy, then the
+// rest of the machine's, out of its logical processors: `5.2+3.1/18`. Where the machine's own use
+// is not measured yet only the jobs' show, `5.2/18`; where the processors are not known, `5.2+3.1/?`.
+cpuText(s: StatusView) -> string
+  val budget = if s.cpus > 0 then s.cpus.toString() else "?"
+  val jobs = if s.jobCores < 0 then long(0) else s.jobCores
+  if s.machineCores < 0 then return s"${marshal.formatCores(jobs)}/$budget"
+  s"${marshal.formatCores(jobs)}+${marshal.formatCores(otherCores(s))}/$budget"
+
+// The cores the machine keeps busy beyond the running jobs', in hundredths, none when the jobs
+// account for the whole of it (or more, their meters and the machine's being two measurements).
+otherCores(s: StatusView) -> long =
+  val jobs = if s.jobCores < 0 then long(0) else s.jobCores
+  if s.machineCores > jobs then s.machineCores - jobs else long(0)
+
+// The processor meter, `width` cells between brackets from column `x` of row `y`, drawn in bars: the
+// cores the running jobs keep busy (`jobs`) in green and the rest of the machine's (`all` less them)
+// in yellow, as shares of `budget`, all in hundredths of a core, with `label` inside against `]`;
+// empty for a budget of 0 (processors not known), and for the machine's share before it is measured
+// (`all` below 0) only the jobs'.
+cpuBar(g: Grid, x: int, y: int, width: int, jobs: long, all: long, budget: int, label: string = "")
+  val ours = if jobs < 0 then long(0) else jobs
+  val others = if all > ours then all - ours else long(0)
+  g.gauge(
+    x,
+    y,
+    width + 2,
+    [Segment(real(ours), Style.fg(Green)), Segment(real(others), Style.fg(Yellow))],
+    real(budget),
+    bars = true,
+    label = label
+  )
 
 // What the header says after the memory meter, piece by piece: what the running jobs reserve, what
 // they were last measured using, and the memory set aside for nominated jobs, while any is.
@@ -1094,7 +1165,9 @@ machineText(g: Grid, x: int, y: int, s: StatusView)
   at = g.text(at, y, pressure, style)
   if s.diskFree >= 0
     val text = s"   disk ${marshal.roundSize(s.diskFree)} free"
-    if at + textWidth(text) <= g.width then val _ = g.text(at, y, text)
+    if at + textWidth(text) <= g.width then at = g.text(at, y, text)
+  val share = takeSlotText(s)
+  if share.nonEmpty && at + 3 + textWidth(share) <= g.width then val _ = g.text(at + 3, y, share, Style.fg(Cyan))
 
 // The column each header meter's `[` is at, after its name (`units`, `mem`, `cpu`).
 private val MeterAt: int = 5
@@ -1130,15 +1203,16 @@ tintRow(g: Grid, x: int, y: int, w: int, bg: Style)
     val _ = g.put(col, y, Cluster(cell.text, if wide then 2 else 1), bg)
 
 // The memory meter, `width` cells between brackets from column `x` of row `y`, drawn in bars: the
-// memory the running jobs reserve (`reserved`) in cyan, and what admission counts them holding beyond
-// it (`held`, a job's measured memory where it is more than its reservation) in blue, as shares of
-// `budget`, with `caption` inside against `]`; empty for a budget of 0 (none set).
-memBar(g: Grid, x: int, y: int, width: int, reserved: long, held: long, budget: long, caption: string = "")
+// memory the running jobs are measured using (`measured`) in solid cyan, and what admission counts
+// them holding (`held`: each job's reservation, or its measured memory where that is more) beyond it
+// in faint cyan behind, as shares of `budget`, with `caption` inside against `]`; empty for a budget
+// of 0 (none set).
+memBar(g: Grid, x: int, y: int, width: int, measured: long, held: long, budget: long, caption: string = "")
   g.gauge(
     x,
     y,
     width + 2,
-    [Segment(real(reserved), Style.fg(Cyan)), Segment(real(held - reserved), Style.fg(Blue))],
+    [Segment(real(measured), Style.fg(Cyan)), Segment(real(held - measured), Style.fg(Cyan).with(Dim))],
     real(budget),
     bars = true,
     label = caption
