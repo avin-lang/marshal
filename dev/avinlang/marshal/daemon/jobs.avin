@@ -129,12 +129,41 @@ schedJob(j: Job, held: bool) -> sched.Job =
 // Whether job `j` probes its size while it runs: it reserves `default_mem` because its key has learned
 // nothing, and was given no `--mem`, `--external` or `--exclusive`. Such a job holds the default
 // until it settles, then what it was measured using (design 3.6).
-probing(j: Job) -> bool =
-  j.resvFrom == learn.FromDefault && j.spec.mem < 0 && !j.spec.external && !j.spec.exclusive
+probing(j: Job) -> bool = j.resvFrom == learn.FromDefault && unbound(j)
 
-// How running job `j`'s hold is sized: `settledPeak` is its peak when it settled, 0 before.
+// Whether job `j` sizes its hold by measurement while it runs (design 3.5, 3.6): it probes its size,
+// or it reserves what its key learned (its own record's or, for a subcategory with none, its
+// parent's) and was given no `--mem`, `--external` or `--exclusive`. Such a job holds its
+// reservation until it settles, then what it was measured using; a learned one never more than its
+// learned reservation, unless it is measured using more.
+sizesInRun(j: Job) -> bool =
+  probing(j) || ((j.resvFrom == learn.FromOwn || j.resvFrom == learn.FromParent) && unbound(j))
+
+// Whether job `j` was given no `--mem`, `--external` or `--exclusive`: a `--mem` is the user's word,
+// held as given all the run.
+private unbound(j: Job) -> bool = j.spec.mem < 0 && !j.spec.external && !j.spec.exclusive
+
+// The reservation evicted job `j` is requeued with, and where it came from, under a budget of
+// `budget`: one that covers what it was measured using (its peak and a quarter, at most the budget).
+// A job that probed its size takes that figure even below the default, since it was measured; a job
+// that sized itself by measurement keeps its learned reservation where that is more. Either way it is
+// `evicted` from then on, and holds its reservation all its next run: it does not settle again, so
+// it is not evicted for the same growth twice. Any other job keeps its reservation unless the peak's
+// figure is more.
+afterEviction(j: Job, budget: long) -> (long, string)
+  val measured = j.peak * 5 / 4
+  val raised = if probing(j) then larger(measured, sched.SettledMin) else measured
+  val raise = raised > j.resv || probing(j)
+  val resv = if !raise then j.resv elif raised > budget then budget else raised
+  (resv, if raise || sizesInRun(j) then "evicted" else j.resvFrom)
+
+// How running job `j`'s hold is sized: `settledPeak` is its peak when it settled, 0 before. A learned
+// job's settled hold is capped at its learned reservation; a defaulted one's is not.
 sizingOf(j: Job) -> sched.Sizing =
-  if !probing(j) then sched.Fixed elif j.settledPeak > 0 then sched.Settled(j.settledPeak) else sched.Settling
+  if !sizesInRun(j) then sched.Fixed elif j.settledPeak > 0 then sched.Settled(
+    j.settledPeak,
+    if probing(j) then 0 else j.resv
+  ) else sched.Settling
 
 // The scheduler's view of a running job.
 schedRunning(j: Job) -> sched.Running =
@@ -182,10 +211,11 @@ waiterJob(w: takeslot.Waiter, nextId: long, defaultMem: long) -> sched.Job =
   )
 
 // Where the reservation a client is shown came from: for a running job probing its size, `settling`
-// while it holds the default and `settled` once it holds what it was measured using.
+// while it holds the default; for one sizing itself by measurement, `settled` once it holds what it
+// was measured using (a learned job still settling holds, and shows, what it learned).
 resvFromShown(j: Job) -> string = if alive(j.state) then sizingOf(j) match
-  sched.Settling -> "settling"
-  sched.Settled(_) -> "settled"
+  sched.Settling -> if probing(j) then "settling" else j.resvFrom
+  sched.Settled(_, _) -> "settled"
   _ -> j.resvFrom
 else j.resvFrom
 

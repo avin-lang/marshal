@@ -120,6 +120,10 @@ class Audit(val budget: long, val since: long)
   var reservedMiBs: long = 0
   var usedMiBs: long = 0
   val disruptions = Buffer[Disruption]()
+  // jobs preempted or evicted that had settled and then grown past what they held when they settled
+  // (design 3.5): the cost of settling down
+  var grewPreempted = 0
+  var grewEvicted = 0
   val ends = Buffer[string]()
 
   add(line: string)
@@ -173,6 +177,9 @@ class Audit(val budget: long, val since: long)
     if name == "preempted" || name == "evicted"
       j.preempts += if name == "preempted" then 1 else 0
       if counted then disruptions += Disruption(id, name, ts)
+    if name == "stopping" && counted && flag(ev, "grew_after_settling")
+      if str(ev, "why") == "preempted" then grewPreempted += 1
+      if str(ev, "why") == "evicted" then grewEvicted += 1
     j.state = state
 
   // Memory the jobs running now (but `j`) hold, by reservation, and how many they are.
@@ -451,6 +458,7 @@ text(a: Audit) -> string
   val evicted = a.disruptions.filter(d -> d.how == "evicted").length
   val oom = a.disruptions.filter(d -> d.how == "oom").length
   out += s"  preempted $preempted, evicted $evicted, oom $oom"
+  out += s"  settled then grew: preempted ${a.grewPreempted}, evicted ${a.grewEvicted}"
   out += "  " + (
     if a.daemonStarts > 0 || a.pressurePeriods().nonEmpty then pressureText(
       a
@@ -562,6 +570,8 @@ toJson(a: Audit) -> Json = Json.obj(
       ("preempted", Json.num(a.disruptions.filter(d -> d.how == "preempted").length)),
       ("evicted", Json.num(a.disruptions.filter(d -> d.how == "evicted").length)),
       ("oom", Json.num(a.disruptions.filter(d -> d.how == "oom").length)),
+      ("settled_grew_preempted", Json.num(a.grewPreempted)),
+      ("settled_grew_evicted", Json.num(a.grewEvicted)),
       ("preempted_twice", Json.Arr(a.twicePreempted().map(i -> Json.num(i))))
     )
   ),

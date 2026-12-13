@@ -8,7 +8,7 @@ module dev.avinlang.marshal.sched
 //
 // - Order is level (critical, urgent, normal, low) then submission number, nothing else: no age.
 // - A job starts when it fits: its reservation fits the budget beside what running jobs hold
-//   (`max(holding, measured)`, where a job probing its size holds less once it settles: `holding`)
+//   (`max(holding, measured)`, where a job sizing itself holds less once it settles: `holding`)
 //   and the room nominated for other waiting jobs, the live check
 //   passes (the machine's free memory, less what running jobs reserved but have not touched, leaves
 //   `memFloor` beside it), the disk is not full, and no exclusive job stands in the way.
@@ -68,16 +68,18 @@ data Job(
     outside: bool = false
 )
 
-// How the reservation a running job holds in the books is sized while it runs (design 3.6).
-// `Fixed`: what it reserved at its start, all its run: a learned, given (`--mem`, `--external`) or
-// raised reservation. `Settling`: a job reserving `default_mem` with nothing learned and no `--mem`,
-// not yet measured long enough to know its size; it holds the default. `Settled(peak)`: such a job
-// once its peak, `peak` then, has held still for the settle window (`settles`); from then on it holds
-// `settledHold` of its peak so far, which only follows the peak upward.
+// How the reservation a running job holds in the books is sized while it runs (design 3.5, 3.6).
+// `Fixed`: what it reserved at its start, all its run: a given (`--mem`, `--external`), parent's or
+// raised reservation. `Settling`: a job sizing itself by measurement (one reserving `default_mem` or
+// its key's learned reservation, with no `--mem`), not yet measured long enough to know its size; it
+// holds its reservation. `Settled(peak, cap)`: such a job once its peak, `peak` then, has held still
+// for the settle window (`settles`); from then on it holds `settledHold` of its peak so far, which
+// only follows the peak upward, and never more than `cap` where `cap` is above 0 (a learned job's
+// reservation: what its key's runs say it may need; 0 for a defaulted one, whose default says nothing).
 data Sizing
   Fixed
   Settling
-  Settled(peak: long)
+  Settled(peak: long, cap: long = 0)
 
 // A running job: started at `startedAt` (the daemon's clock), using `measured` bytes now, a borrower
 // when it started while an eligible job ahead of it did not fit. `stopping` is a job already being
@@ -156,14 +158,17 @@ val SettleWindowMs: long = 30000
 val SettleSamples: int = 3
 
 // The reservation running job `r` holds in the books now: its own reservation, or, once it has
-// settled, twice its peak so far and at least `SettledMin`. Since a peak never falls, neither does a
-// settled hold; it can fall only once, at the settle point.
+// settled, twice its peak so far and at least `SettledMin`, capped at `cap` where it has one. Since a
+// peak never falls, neither does a settled hold; it can fall only once, at the settle point.
 holding(r: Running) -> long = r.sizing match
-  Settled(_) -> settledHold(r.peak)
+  Settled(_, cap) -> capped(settledHold(r.peak), cap)
   _ -> r.job.resv
 
 // What a settled job holds for a peak of `peak` bytes.
 settledHold(peak: long) -> long = larger(peak * SettledFactor, SettledMin)
+
+// `bytes`, but no more than `cap` where `cap` is above 0.
+private capped(bytes: long, cap: long) -> long = if cap > 0 && bytes > cap then cap else bytes
 
 // What admission charges a running job: what it holds, or what it is measured using where that is more.
 held(r: Running) -> long = larger(holding(r), r.measured)
@@ -172,13 +177,19 @@ held(r: Running) -> long = larger(holding(r), r.measured)
 // for a settled job what it held when it settled. A settled job that grows past that is the job that
 // changed, so it goes first, though its hold has followed it.
 basis(r: Running) -> long = r.sizing match
-  Settled(p) -> settledHold(p)
+  Settled(p, cap) -> capped(settledHold(p), cap)
   _ -> r.job.resv
+
+// Whether running job `r` settled and has since grown past what it held when it settled (`basis`):
+// the cost of settling down, which `marshal audit` counts where such a job is preempted or evicted.
+grewAfterSettling(r: Running) -> bool = r.sizing match
+  Settled(_, _) -> larger(r.peak, r.measured) > basis(r)
+  _ -> false
 
 // Whether a job probing its size has settled at `now`: it started at `startedAt` at least `window`
 // ago, it has been sampled at least `SettleSamples + 1` times, and its peak so far (`peaks`, after
 // each sample, oldest first) has been measured above zero and has risen by no more than 10% over the
-// last `SettleSamples` samples. A job whose peak is still rising holds `default_mem` until it is not.
+// last `SettleSamples` samples. A job whose peak is still rising holds its reservation until it is not.
 settles(startedAt: long, now: long, window: long, peaks: Vector[long]) -> bool
   val n = peaks.length
   if n < SettleSamples + 1 || now - startedAt < window then return false

@@ -60,6 +60,29 @@ lvMargin() -> unit
   assertEq(lvResv(small, "o/k"), 1280 * lvM)
   assertEq(learn.reservation(lvRuns(lvEmpty, "o/k", [60, 60, 60]), "o/k", lvS).bytes, 64 * lvG)
 
+@test("learning v7: from five runs the reservation is their 90th percentile, so one outlier run does not set it")
+lvPercentile() -> unit
+  // nine 1G runs and one 20G: 1G + 19G / 10 = 2.9G, x 1.25 = 3.625G, rounded to 3.75G (not 25G)
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [1, 1, 1, 1, 20, 1, 1, 1, 1, 1]), "o/k"), 3840 * lvM)
+  // the order of the runs does not matter
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [20, 1, 1, 1, 1, 1, 1, 1, 1, 1]), "o/k"), 3840 * lvM)
+  // two outliers in ten: the percentile lands between them, near the high end
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [1, 1, 1, 1, 20, 1, 1, 1, 1, 20]), "o/k"), 25 * lvG)
+  // a kind that grows has the percentile follow it up
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [4, 4, 4, 4, 4, 4, 4, 4, 4, 8]), "o/k"), 5632 * lvM)
+  // three or four runs: still the highest, as few runs stay conservative
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [1, 1, 1, 20]), "o/k"), 25 * lvG)
+  assertEq(lvResv(lvRuns(lvEmpty, "o/k", [1, 1, 20]), "o/k"), 25 * lvG)
+  // the percentile itself, by linear interpolation
+  assertEq(learn.p90([7]), long(7))
+  assertEq(learn.p90([10, 20]), long(19))
+  assertEq(learn.p90([0, 0, 0, 0, 100]), long(60))
+  assertEq(learn.p90([5, 5, 5, 5, 5, 5, 5, 5, 5, 5]), long(5))
+  assertEq(learn.p90([100, 0, 0, 0, 0, 0, 0, 0, 0, 0]), long(10))
+  // a subcategory with none of its own starts from its parent's percentile, the same way
+  val sub = lvRuns(lvEmpty, "o/k/a", [1, 1, 1, 1, 20, 1, 1, 1, 1, 1])
+  assertEq(learn.reservation(sub, "o/k/b", lvS), learn.Reservation(3840 * lvM, learn.FromParent))
+
 @test("learning v7: a run counts when it exits after 10s at any status; a short or signalled run teaches nothing")
 lvCounts() -> unit
   val failed = learn.recorded(lvEmpty, "o/k", lvExit(4, 1), lvS)
@@ -103,13 +126,26 @@ lvOverrun() -> unit
   )
   assertEq(learn.recorded(lvEmpty, "o/n", learn.Ending(learn.Killed, 0, 1000, 9 * lvG), lvS)("o/n").peaks, [9 * lvG])
 
-@test("learning v7: a spike decays after 10 runs, and a real drop takes effect after 10 runs")
+@test("learning v7: a spike weighs less as runs come, a tenth of its excess at ten, and is gone after 10 runs")
 lvSpike() -> unit
   var l = lvRuns(lvEmpty, "o/k", [2, 2, 2, 20])
+  // four runs are few: the highest
   assertEq(lvResv(l, "o/k"), 25 * lvG)
-  for _ in 0 ..< 9
+  // from five, the 90th percentile: of [2, 2, 2, 2, 20], 2G + 60% of 18G = 12.8G, x 1.25 = 16G
+  l = lvRuns(l, "o/k", [2])
+  assertEq(lvResv(l, "o/k"), 16 * lvG)
+  var before = 16 * lvG
+  for _ in 0 ..< 4
     l = lvRuns(l, "o/k", [2])
-    assertEq(lvResv(l, "o/k"), 25 * lvG)
+    assert(lvResv(l, "o/k") < before, "falls with each run")
+    before = lvResv(l, "o/k")
+  // ten in the window: 2G + 18G / 10 = 3.8G, x 1.25 = 4.75G
+  l = lvRuns(l, "o/k", [2])
+  assertEq(lvResv(l, "o/k"), 4864 * lvM)
+  for _ in 0 ..< 3
+    l = lvRuns(l, "o/k", [2])
+    assertEq(lvResv(l, "o/k"), 4864 * lvM)
+  // the spike leaves the window
   l = lvRuns(l, "o/k", [2])
   assertEq(lvResv(l, "o/k"), 2560 * lvM)
   // at most 20 entries are kept
@@ -149,16 +185,39 @@ lvKeys() -> unit
   assertEq(learn.placeHere(root + "/plain/d/../d"), root + "/plain/d")
   val _ = fs.removeDirAll(root)
 
-@test("learning v7: a kind spread past 3x its median over at least 5 runs is flagged")
+@test(
+  "learning v7: a kind whose highest recent peak is 4x its lowest and 2G above it, over at least 5 runs, is flagged"
+)
 lvSpread() -> unit
   assertEq(learn.spread([1 * lvG, 1 * lvG, 2 * lvG, 2 * lvG, 7 * lvG]), Some(learn.Spread(1 * lvG, 7 * lvG)))
-  // exactly 3x the median is not past it
-  assertEq(learn.spread([1 * lvG, 1 * lvG, 2 * lvG, 2 * lvG, 6 * lvG]), None)
+  // exactly 4x and 3G above is enough; just under 4x is not
+  assertEq(learn.spread([1 * lvG, 2 * lvG, 2 * lvG, 2 * lvG, 4 * lvG]), Some(learn.Spread(1 * lvG, 4 * lvG)))
+  assertEq(learn.spread([1 * lvG, 2 * lvG, 2 * lvG, 2 * lvG, 4 * lvG - lvM]), None)
   // four runs are too few
   assertEq(learn.spread([1 * lvG, 1 * lvG, 1 * lvG, 21 * lvG]), None)
-  // an even count's median is the mean of the middle two: 2.5G, so 7.5G is not past it and 8G is
-  assertEq(learn.spread([1 * lvG, 2 * lvG, 2 * lvG, 3 * lvG, 3 * lvG, 7 * lvG + 512 * lvM]), None)
-  assertEq(learn.spread([1 * lvG, 2 * lvG, 2 * lvG, 3 * lvG, 3 * lvG, 8 * lvG]), Some(learn.Spread(1 * lvG, 8 * lvG)))
+  // 10x, but under 2G apart: a small kind's high end costs too little room to flag
+  assertEq(learn.spread([200 * lvM, 1 * lvG, 1 * lvG, 1 * lvG, 2 * lvG]), None)
+  // exactly 2G apart, at 5x, is flagged
+  assertEq(learn.spread([512 * lvM, 1 * lvG, 1 * lvG, 1 * lvG, 2560 * lvM]), Some(learn.Spread(512 * lvM, 2560 * lvM)))
+  // a broad kind whose small runs are the minority: its median (2.6G) sits near its high end, so
+  // max/median is only 2.7, yet it ranges 0.7G to 6.9G (avin/filtered-test's recent peaks, rounded)
+  val broad = [
+    3027 * lvM,
+    2741 * lvM,
+    6896 * lvM,
+    5014 * lvM,
+    1478 * lvM,
+    2379 * lvM,
+    2338 * lvM,
+    1906 * lvM,
+    4666 * lvM
+  ]
+  assertEq(learn.spread([675 * lvM] ++ broad), Some(learn.Spread(675 * lvM, 6896 * lvM)))
+  // a steady kind is not flagged, however many runs
+  assertEq(
+    learn.spread([2 * lvG, 3 * lvG, 2 * lvG, 3 * lvG, 2 * lvG, 3 * lvG, 2 * lvG, 3 * lvG, 2 * lvG, 3 * lvG]),
+    None
+  )
   // only the last 10 peaks: a spike 10 runs back is gone
   assertEq(
     learn.spread([21 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG, 1 * lvG]),

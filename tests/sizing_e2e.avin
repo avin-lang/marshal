@@ -39,6 +39,28 @@ sizingPoliteFour()
   assert(status.contains("held 4.0G"), status)
   for id in ids do assertEq(m(home, "kill", id.toString()).code, 0)
 
+@test("e2e sizing: a learned job holds its learned reservation, then settles to twice its peak, under that reservation")
+sizingLearnedSettles()
+  val home = newHome(SizingConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 40 * G)
+  val kind = ["--owner", "lv", "--kind", "alloc", "--", "perl", "-e"]
+  // a first counted run teaches the kind about 300M: it reserves that and 1G, rounded up
+  val first = submitted(home, (kind ++ ["$x = 'x' x (300 * 1024 * 1024); sleep 11"])*)
+  assertEq(m(home, "wait", first.toString()).code, 0)
+  val second = submitted(home, (kind ++ ["$x = 'x' x (300 * 1024 * 1024); sleep 300"])*)
+  assert(reaches(home, second, "running"), m(home, "ls").out)
+  val learned = view(home, second)
+  assertEq(learned.resvFrom, "learned")
+  assert(learned.resv > G, s"learned ${learned.resv}")
+  // settled: twice its peak (perl's copy makes it about 600M), at least 1G, under what it learned
+  assert(within(30000, () -> view(home, second).resvFrom == "settled"), m(home, "ls").out)
+  val settled = view(home, second)
+  assertEq(settled.resv, if 2 * settled.peak > G then 2 * settled.peak else G)
+  assert(settled.resv < learned.resv, s"settled ${settled.resv}, learned ${learned.resv}")
+  assert(eventsOf(home, second).contains("settled"), eventsOf(home, second).mkString(","))
+  assertEq(m(home, "kill", second.toString()).code, 0)
+
 @test("e2e sizing: a settled job that then grows is evicted under pressure, requeued at its peak and a quarter, alone")
 sizingSpikeEvicted()
   val home = newHome(
@@ -71,6 +93,14 @@ sizingSpikeEvicted()
   assertEq(o.state, "running")
   assertEq(o.evictions, 0)
   assertEq(o.preemptions, 0)
+  // the eviction says it settled and then grew, and audit counts it as such
+  val stop = events(home).filter(
+    e -> e.get("id").flatMap(x -> x.asLong) == Some(spiker) && e("event").asString == Some("stopping")
+  )
+  assertEq(stop.length, 1)
+  assertEq(stop(0)("grew_after_settling").asBool, Some(true))
+  val audited = m(home, "audit").out
+  assert(audited.contains("settled then grew: preempted 0, evicted 1"), audited)
   // it runs again, now holding what it reserved after the eviction, and probes no more
   assert(reaches(home, spiker, "running"), m(home, "ls").out)
   assertEq(view(home, spiker).resvFrom, "evicted")
