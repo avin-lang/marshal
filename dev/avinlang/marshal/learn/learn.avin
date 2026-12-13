@@ -16,8 +16,7 @@ module dev.avinlang.marshal.learn
 //
 // No key ever learns from another: a key never seen reserves `defaultMem`, whatever its owner's
 // other kinds or its neighbours have learned. The one exception is a subcategory with no record of
-// its own, which starts from its parent's highest recent peak and longest recent duration, never an
-// average and never a sibling's.
+// its own, which starts from its parent's reservation and longest recent duration, never a sibling's.
 //
 // What a key keeps (`KeyRecord`), at most `Kept` entries of each, oldest first:
 //
@@ -225,8 +224,8 @@ val FromDefault: string = "default"
 // A key's reservation in bytes, and where it came from (`FromOwn`, `FromParent`, `FromDefault`).
 data Reservation(bytes: long, from: string)
 
-// What a job of `key` reserves: from the key's own recent peaks; for a subcategory with none, from
-// its parent's highest recent peak; otherwise `defaultMem`. Rounded up to `ReservationStep` and
+// What a job of `key` reserves: from the key's own recent peaks (`fromPeaks`); for a subcategory with
+// none, from its parent's the same way; otherwise `defaultMem`. Rounded up to `ReservationStep` and
 // capped at the budget. A given `--mem` replaces it, which is the caller's to apply.
 reservation(learned: Learned, key: string, s: Settings) -> Reservation
   val own = recent(learned.get(key).getOrElse(NoRecord).peaks)
@@ -247,11 +246,30 @@ coresOf(learned: Learned, key: string) -> long
     if theirs.nonEmpty then return theirs.max
   -1
 
-// The reservation `peaks` (not empty) teach: with one or two, their highest × 1.5 and at least 1G
-// more; with three or more, × 1.25 and at least 512M more.
+// The reservation `peaks` (not empty, at most `Window` of them) teach (design 3.5): with one or two,
+// their highest × 1.5 and at least 1G more; with three or four, their highest × 1.25 and at least 512M
+// more; with `PercentileFrom` or more, their 90th percentile (`p90`) × 1.25 and at least 512M more. A
+// key with few runs stays on its highest; one with many is not held to its one biggest run.
 fromPeaks(peaks: Vector[long]) -> long
-  val top = peaks.max
-  if peaks.length <= 2 then longest(top * 3 / 2, top + Gibi) else longest(top * 5 / 4, top + 512 * Mebi)
+  val n = peaks.length
+  if n <= 2 then return longest(peaks.max * 3 / 2, peaks.max + Gibi)
+  val top = if n < PercentileFrom then peaks.max else p90(peaks)
+  longest(top * 5 / 4, top + 512 * Mebi)
+
+// The fewest recent peaks a reservation is taken from their 90th percentile rather than their highest.
+val PercentileFrom: int = 5
+
+// The 90th percentile of `xs` (not empty) by linear interpolation between the closest ranks: of ten,
+// the ninth highest plus a tenth of the way to the highest, so one outlier in ten moves it a tenth of
+// its excess; of five, the fourth plus 60% of the way to the highest.
+p90(xs: Vector[long]) -> long
+  val s = xs.sorted
+  val n = s.length
+  // the position 0.9 × (n - 1), in tenths
+  val at = 9 * (n - 1)
+  val i = at / 10
+  val frac = at % 10
+  if i + 1 >= n then s(n - 1) else s(i) + (s(i + 1) - s(i)) * long(frac) / 10
 
 // `bytes` rounded up to `ReservationStep` and capped at the budget.
 private sized(bytes: long, s: Settings) -> long
@@ -280,16 +298,21 @@ durations(learned: Learned, key: string) -> Durations
 // How widely a key's recent peaks spread: their lowest and highest.
 data Spread(low: long, high: long)
 
-// The spread of `peaks` when it is wide: over at least 5 of the last `Window`, the highest more than
-// 3× the median. None otherwise.
+// The spread of `peaks` when it is wide: over at least 5 of the last `Window`, the highest at least
+// `SpreadRatio` × the lowest and at least `SpreadGap` above it. None otherwise. Against the lowest,
+// not the median: a broad kind's small runs are the minority, so its median sits near its high end
+// (design 3.5).
 spread(peaks: Vector[long]) -> Option[Spread]
   val r = recent(peaks)
   if r.length < 5 then return None
-  val s = r.sorted
-  val n = s.length
-  // twice the median, so an even count's needs no halving
-  val twiceMedian = if n % 2 == 1 then 2 * s(n / 2) else s(n / 2 - 1) + s(n / 2)
-  if 2 * s(n - 1) > 3 * twiceMedian then Some(Spread(s(0), s(n - 1))) else None
+  val low = r.min
+  val high = r.max
+  if high >= SpreadRatio * low && high - low >= SpreadGap then Some(Spread(low, high)) else None
+
+// How many times its lowest recent peak a kind's highest must be, and how far above it, to be flagged
+// as spreading: under 2G apart, the high end costs too little room to be worth splitting for.
+val SpreadRatio: long = 4
+val SpreadGap: long = 2 * Gibi
 
 // One key as `marshal kinds` and the new-kind line show it: its reservation, its typical duration
 // (the median of its recent successful durations, 0 for none), its counted runs, its spread when

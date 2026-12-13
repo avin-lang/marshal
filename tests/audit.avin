@@ -125,6 +125,40 @@ auditDoublePreemption()
   assert(audit.verdict(a).contains("disruptions 4 (1 preempted twice)"), audit.verdict(a))
   assert(audit.text(a).contains("preempted 2, evicted 1, oom 1"), audit.text(a))
   assert(audit.text(a).contains("PROBLEM preempted more than once (I7): job 1"), audit.text(a))
+  // none of these had settled and grown
+  assert(audit.text(a).contains("settled then grew: preempted 0, evicted 0"), audit.text(a))
+
+@test("audit: preemptions and evictions of jobs that settled and then grew are counted apart, text and JSON")
+auditSettledGrew()
+  val grew = ",\"grew_after_settling\":true"
+  val lines = [
+    au(1000, "submitted", 1, "queued", "normal", 1),
+    au(1001, "started", 1, "running", "normal", 1),
+    au(1002, "stopping", 1, "stopping", "normal", 1, ",\"why\":\"evicted\"" + grew),
+    au(1003, "evicted", 1, "stopping", "normal", 1),
+    au(1003, "requeued", 1, "queued", "normal", 1),
+    au(1004, "submitted", 2, "queued", "low", 1),
+    au(1005, "started", 2, "running", "low", 1),
+    au(1006, "stopping", 2, "stopping", "low", 1, ",\"why\":\"preempted\"" + grew),
+    au(1007, "preempted", 2, "stopping", "low", 1),
+    au(1007, "requeued", 2, "queued", "low", 1),
+    // an eviction of a job that did not grow is not counted, nor a grown job stopped for another reason
+    au(1008, "started", 2, "running", "low", 1),
+    au(1009, "stopping", 2, "stopping", "low", 1, ",\"why\":\"evicted\""),
+    au(1010, "submitted", 3, "queued", "normal", 1),
+    au(1011, "started", 3, "running", "normal", 1),
+    au(1012, "stopping", 3, "stopping", "normal", 1, ",\"why\":\"killed\"" + grew)
+  ]
+  val a = auditOf(lines)
+  assertEq(a.grewEvicted, 1)
+  assertEq(a.grewPreempted, 1)
+  assert(audit.text(a).contains("settled then grew: preempted 1, evicted 1"), audit.text(a))
+  val j = json.parse(audit.toJson(a).render).ok.get
+  assertEq(j("disruption")("settled_grew_evicted").asLong, Some(1))
+  assertEq(j("disruption")("settled_grew_preempted").asLong, Some(1))
+  // outside the window, not counted
+  val late = auditOf(lines, 10 * Gb, 1100)
+  assertEq(late.grewEvicted + late.grewPreempted, 0)
 
 @test("audit: waits per level have their percentiles, the longest three are named, and the WHY is not guessed")
 auditWaits()

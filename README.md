@@ -74,7 +74,7 @@ is described by three names, each with one purpose:
   has, so the next submission can reuse one:
 
   ```
-  marshal: new kind "ip3-group" for owner sysl (reserving 8G until learned); known: compiler-gate 25G ~6m, gate 26G ~1m
+  marshal: new kind "ip3-group" for owner sysl (reserving 8G until learned); known: compiler-gate 25G ~6m, gate 14G ~1m
   ```
 
 - `marshal kinds [--owner o]` lists each learned kind with its reservation, typical duration, run
@@ -83,14 +83,15 @@ is described by three names, each with one purpose:
   ```
   KIND           RESV  TYPICAL  RUNS  SPREAD
   compiler-gate  25G   ~6m      3     -
-  gate           26G   ~1m      6     1G–21G
+  gate           14G   ~1m      6     1G–21G
     gate/full    32G   ~10m     1     -
   kind gate varies 1G–21G: split it (gate/…)?
   ```
 
-  A kind whose recent peaks spread widely (the highest more than 3× the median, over at least 5
-  runs) is flagged there and on every submission of it. Until it is split, its reservation follows
-  the high end, so a mixed kind wastes room but is never unsafe.
+  A kind whose recent peaks spread widely (over at least 5 of the last 10 runs, the highest at
+  least 4× the lowest and at least 2G above it) is flagged there and on every submission of it.
+  Until it is split, its reservation follows the high end and each run settles below it (see
+  below), so a mixed kind wastes room only until a run settles, and is never unsafe.
 
 **What is learned.** For each key, the last 20 runs' peak memory, peak cores (display only) and
 successful durations. A run counts when it exited (at any status) after at least 10s. A run that was
@@ -100,13 +101,25 @@ reservation. The reservation, from the last 10 peaks:
 ```
 no runs   : default_mem (8G)
 1–2 runs  : max(peaks) × 1.5, at least max + 1G
-3+ runs   : max(peaks) × 1.25, at least max + 512M
+3–4 runs  : max(peaks) × 1.25, at least max + 512M
+5+ runs   : p90(peaks) × 1.25, at least p90 + 512M   (p90 interpolated: of ten, the ninth
+            plus a tenth of the way to the highest)
 then      : rounded up to 256M, capped at the budget; --mem replaces it for this job
 ```
 
-A peak above the reservation raises the next run's reservation at once; a spike is forgotten after
-10 runs. `--external` jobs reserve exactly `--mem` and are never learned. What is learned is kept in
-`memory.v7.json`.
+So one big run among ten adds a tenth of its excess (nine 1G runs and one 20G reserve 3.75G, not
+25G), and a spike is forgotten after 10 runs. A peak above the reservation raises the next run's
+reservation at once. `--external` jobs reserve exactly `--mem` and are never learned. What is
+learned is kept in `memory.v7.json`.
+
+**What a running job holds.** A job without `--mem` holds its reservation (learned, or `default_mem`)
+only until its memory settles: after `settle_window` (30s), once its peak has grown under 10% over
+the last three 2s samples. From then on it holds twice its peak so far, at least 1G, following the
+peak upward and never falling; a learned job never holds more than its learned reservation, and is
+charged what it measures if it goes past that. So a broad kind's small runs free their room within
+a minute. A `--mem` is your word and is held as given all the run. A settled job that grows past what
+it settled at is the first evicted under memory pressure, and runs again holding its whole
+reservation; `marshal audit` counts these (`settled then grew`).
 
 ## Install
 

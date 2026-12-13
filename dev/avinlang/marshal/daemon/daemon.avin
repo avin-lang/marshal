@@ -493,9 +493,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // SIGKILL to what is left after `graceMs`. Its process's end is what moves it on (`exited`).
   stopJob(j: Job, why: string, graceMs: long)
     if j.state != "running" then return
+    // a settled job that grew past what it settled at is the cost of settling, which audit counts
+    val grew = sched.grewAfterSettling(schedRunning(j))
     j.state = "stopping"
     j.stopWhy = why
-    record("stopping", j, [("why", Json.str(why))])
+    record("stopping", j, [("why", Json.str(why))] ++ (if grew then [("grew_after_settling", Json.Bool(true))] else []))
     val home = self.home
     val id = j.id
     val pgid = j.pgid
@@ -547,12 +549,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       requeue(j, "preempted")
     elif how == learn.Evicted && j.evictions == 0
       j.evictions += 1
-      // in its place, with a reservation that covers what it was measured using; a job that probed
-      // its size takes that figure even below the default, since it was measured, and probes no more
-      val raised = if probing(j) then larger(j.peak * 5 / 4, sched.SettledMin) else j.peak * 5 / 4
-      if raised > j.resv || probing(j)
-        j.resv = if raised > config.budget then config.budget else raised
-        j.resvFrom = "evicted"
+      val (resv, from) = afterEviction(j, config.budget)
+      j.resv = resv
+      j.resvFrom = from
       requeue(j, "evicted")
     else
       if how == learn.Evicted then j.evictions += 1
@@ -655,11 +654,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val disk = marshal.diskFree(dirs).getOrElse(-1)
       events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk, outside)))
 
-  // After a sample at `at`: a job probing its size whose peak has held still for the settle window
-  // settles, and from then on holds what it was measured using (design 3.6); the next pass may start
-  // what that frees room for.
+  // After a sample at `at`: a job sizing itself by measurement whose peak has held still for the
+  // settle window settles, and from then on holds what it was measured using (design 3.5, 3.6); the
+  // next pass may start what that frees room for.
   settleSize(j: Job, at: long)
-    if !probing(j) || j.settledPeak > 0 || j.state != "running" then return
+    if !sizesInRun(j) || j.settledPeak > 0 || j.state != "running" then return
     j.peaks = (j.peaks ++ [j.peak]).takeRight(sched.SettleSamples + 1)
     if sched.settles(j.startedAt, at, config.settleWindowMs, j.peaks)
       j.settledPeak = j.peak

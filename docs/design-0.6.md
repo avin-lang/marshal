@@ -19,7 +19,8 @@ clock, and the e2e ones against a real daemon.
 
 - **I1 Memory fit.** No job starts unless `Σ held(running) + Σ nominated + resv(J) ≤ budget` and the
   live check (3.3) passes. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
-  now: its reservation, or, for an unlearned job once it has settled, twice its peak (3.6).
+  now: its reservation, or, for a job without `--mem` once it has settled, twice its peak (at least
+  1G, and for a learned job at most its learned reservation) (3.6).
 - **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
 - **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
   for longer than one scheduler tick plus the preemption grace. (Such a job is a borrower of J and
@@ -56,6 +57,12 @@ clock, and the e2e ones against a real daemon.
     file read is kept as `state.v7.json.bad`. Only a file that is not JSON at all is set aside.
   - Job ids never go back: at start `nextId` is above the state's, the highest id in
     `events.v7.jsonl` and the highest `jobs/<id>.log`, so no job's log is ever overwritten.
+- **I14 A hold tracks real use, and falls only once.** A running job without `--mem`,
+  `--external` or `--exclusive` holds its reservation (learned or default) until it settles, falls
+  once to `max(peak × 2, 1G)` (at most its learned reservation), and from then on only rises with
+  its peak. A `--mem` is held as given all the run. A settled job that grows past what it held when
+  it settled is evicted ahead of borrowers and of jobs within their holds, and is requeued holding
+  its reservation all its next run; each such preemption or eviction is counted by `marshal audit`.
 
 ## 2. Precedents
 
@@ -207,9 +214,10 @@ alone on macOS, and the record says so.
 
 ### 3.5 A running job over its reservation; eviction
 
-A job may use more than it reserved. Admission charges it `held = max(resv, measured)` at once, so
-new starts see the real figure. Kubernetes behaves the same way for a pod over its request. What
-happens next depends on the platform:
+A job may use more than it holds. Admission charges it `held = max(hold, measured)` at once, so
+new starts see the real figure; `hold` is its reservation, or, for a job sizing itself in its run
+(learned or defaulted, no `--mem`), less once it has settled (3.6). Kubernetes behaves the same
+way for a pod over its request. What happens next depends on the platform:
 
 - **Linux with cgroups.** Each job has `memory.max = min(budget, max(2 × resv, resv + 8G))` once its
   reservation is learned (just `budget` while it is a default or given), and `memory.oom.group = 1`.
@@ -218,7 +226,8 @@ happens next depends on the platform:
   picks its victim, which `oom_score_adj` steers: low 1000, normal 500, urgent 200, critical 0.
 - **Every platform, by marshal.** When pressure is `critical` or available memory falls below
   `killFloor`, `evictOne` kills one job, ranked as follows. First, jobs whose measured memory is
-  over their reservation: lowest level first, then largest excess. Then borrowers: lowest level,
+  over their reservation (for a settled job, over what it held when it settled: `basis`, 3.6):
+  lowest level first, then largest excess. Then borrowers: lowest level,
   then newest. Then the rest: lowest level, then newest. After an eviction nothing more is evicted
   for `evict_interval` (10s), so the kernel can reclaim. systemd-oomd waits the same way after
   acting.
@@ -226,7 +235,9 @@ happens next depends on the platform:
   next 2s sample, and nothing stops a job between samples.
 
 An evicted or `oom` job is requeued once, in its place, with `noBorrow` and its reservation raised
-to `peak × 1.25`. A second eviction or OOM ends it for good (outcome `evicted` or `oom`).
+to `peak × 1.25` where that is more. A job that sized itself in its run (3.6) is `Fixed` from then
+on (`resvFrom` `evicted`), so it holds that reservation all its next run and is not evicted again
+for the same growth. A second eviction or OOM ends it for good (outcome `evicted` or `oom`).
 
 ### 3.6 In-run sizing: what a running job holds
 
@@ -237,43 +248,66 @@ against 1.6G measured, and six jobs queued beside 36G of free memory. So the amo
 holds in the books, `hold(R)`, is no longer fixed at its start. This is Borg Autopilot's approach:
 size a running task from what it is measured using, not from its request.
 
+**Learned jobs too (owner, 2026-12-12).** At first only unlearned jobs settled; a learned job held
+`max(resv, measured)` all its run. Live, two sysl `filtered-test` jobs then held 24G + 20G against
+0.9G measured while 21 jobs waited: a learned reservation is sized for the key's big runs, and most
+runs of a broad kind are far smaller. So a learned job settles the same way, and its learned
+reservation becomes what it holds before it settles and the most it holds after.
+
 ```
-sizing(R) = Fixed       learned (own or parent), --mem, --external, --exclusive, raised by eviction
-          | Settling    reserved default_mem: nothing learned, no --mem; not yet settled
-          | Settled(p)  settled with peak p
-hold(R)   = Fixed, Settling : resv(R)
-            Settled(_)      : max(peak(R) × 2, 1G)          // peak so far: it only rises
+sizing(R) = Fixed            --mem, --external, --exclusive, raised by eviction
+          | Settling         reserved default_mem or what its key learned (own or parent), no --mem;
+                             not yet settled
+          | Settled(p, cap)  settled with peak p; cap = its learned reservation, 0 (none) for a
+                             defaulted one
+hold(R)   = Fixed, Settling  : resv(R)                     // the default or the learned figure
+            Settled(_, cap)  : min(max(peak(R) × 2, 1G), cap if cap > 0)   // peak so far: only rises
+basis(R)  = Settled(p, cap)  : min(max(p × 2, 1G), cap if cap > 0)   // what it held when it settled
+            otherwise        : resv(R)
 held(R)   = max(hold(R), measured(R))                       // what I1 charges
 ```
 
 - **Settling.** A job settles at the first 2s sample when it has run for the settle window
   (`settle_window`, 30s), has at least four samples, and its peak so far is above zero and no more
-  than 10% above its peak three samples earlier. Until then it holds the default; a job whose peak is
-  still rising keeps holding it.
+  than 10% above its peak three samples earlier. Until then it holds its reservation (the default,
+  or what its key learned); a job whose peak is still rising keeps holding it.
 - **Settled.** From the settle point it holds twice its peak so far, at least 1G. That figure
-  follows the peak upward and never falls; the settle point is the only time a hold falls. Freed
-  room lets queued jobs start on the next pass (a measurement runs one), with I1, I2, I4 and the live
-  check unchanged: admission still asks for live available memory plus `memFloor`, the live check
-  keeps `hold(R) − measured(R)` for each running job, and nothing starts under pressure.
-- **Fixed.** Learned, given and external reservations hold exactly what they reserved at start, and
-  a job over its reservation is charged `measured` as in 3.5 (`held = max(resv, measured)`). An
+  follows the peak upward and never falls; the settle point is the only time a hold falls. A learned
+  job's hold never goes above its learned reservation: its key's runs say it may need that much, so
+  past it the job is charged what it measures (`held`), as any job over its reservation is. A
+  defaulted job's hold has no cap: the default says nothing of its size. Freed room lets queued jobs
+  start on the next pass (a measurement runs one), with I1, I2, I4 and the live check unchanged:
+  admission still asks for live available memory plus `memFloor`, the live check keeps
+  `hold(R) − measured(R)` for each running job, and nothing starts under pressure.
+- **Fixed.** Given and external reservations, and one raised by an eviction, hold exactly what they
+  reserved at start, and a job over its reservation is charged `measured` as in 3.5
+  (`held = max(resv, measured)`). A `--mem` is the user's word and is never settled down. An
   exclusive job is charged the whole budget as before.
 - **Polite** (`marshal polite`) is the budget in `accounting`, so it caps the sum of holds, not the
   start-time placeholders. Its WHY reads `polite: blocked (needs 8.0G; 16G of the 17G polite budget
   in use)`.
-- **Shown.** `ls` and `top` show a running job's hold as RESV, with `?` after it while it settles
-  (`8.0G?`); the protocol's `resvFrom` is `settling` or `settled` for such a job. `status`'s `held`
+- **Shown.** `ls` and `top` show a running job's hold as RESV, with `?` after it while a defaulted
+  job settles (`8.0G?`); the protocol's `resvFrom` is `settling` while a defaulted job settles,
+  stays `learned` or `parent` while a learned one does (it holds what it learned), and is `settled`
+  once either has. `status`'s `held`
   is `Σ held(R)` and its `reserved` `Σ hold(R)`. The settle point is an event, `settled`.
 - **Safety net.** The one 3.5 already has. A settled job that outgrows memory brings pressure, and
   `evictOne` handles it. For eviction, a settled job is "over its reservation" when it measures more
-  than it held at its settle point (`max(p × 2, 1G)`), so the job that grew goes first though its
-  hold has followed it. It is requeued with `peak × 1.25` (at least 1G, even below the default:
-  its size was measured) and is `Fixed` from then on.
+  than it held at its settle point (`basis`), so the job that grew goes first though its hold has
+  followed it. A defaulted job is requeued with `peak × 1.25` (at least 1G, even below the default:
+  its size was measured); a learned one with the larger of that and its learned reservation. Both
+  are `Fixed` from then on. Each preemption or eviction of a settled job that had grown past its
+  `basis` is marked on its `stopping` event (`grew_after_settling`), and `marshal audit` counts
+  them under disruption (`settled then grew: preempted N, evicted M`; JSON
+  `settled_grew_preempted`, `settled_grew_evicted`): the cost of settling, visible.
 - **Trade-off.** A job that is small for a long time and spikes late can cause an eviction while its
   key is unlearned: it is admitted beside others on its small figure, and the spike lands on a full
   machine. The eviction kills only that job (it is over what it settled at), its requeue reserves
   the spike, and its run teaches its key, so it happens at most once per key. Holding 8G for every
-  unlearned job for its whole run cost an idle machine every day.
+  unlearned job for its whole run cost an idle machine every day. For a learned job the same late
+  spike can recur on every big run of a broad kind (the cap bounds what it holds, not what it uses);
+  the audit count says how often, and a kind that pays it often is one the spread flag (4.1)
+  suggests splitting.
 
 ## 4. Learning
 
@@ -306,9 +340,15 @@ Helping submitters converge (the names only help if they are reused):
   for owner sysl (reserving 8G until learned); known: compiler-gate 21G ~6m, train 17G ~25m, …`.
 - `marshal kinds [--owner o]` lists each learned kind with its reservation, typical duration, run
   count and spread.
-- A kind whose recent peaks spread widely (the highest more than 3× the median, over at least 5
-  runs) is flagged in both places: `kind gate varies 1–21G: split it?`. Until it is split, its
-  reservation follows the high end (4.2), so a mixed kind wastes room but is never unsafe.
+- A kind whose recent peaks spread widely (over at least 5 of the last 10 runs, the highest at
+  least 4× the lowest and at least 2G above it) is flagged in both places: `kind gate varies 1–21G:
+  split it?`. Until it is split, its reservation follows the high end (4.2) and its runs settle
+  below it (3.6), so a mixed kind wastes room only until each run settles, and is never unsafe.
+  The rule was first "the highest more than 3× the median", and it never fired on the owner's
+  machine: a broad kind's small runs are the minority, so its median sits near its high end.
+  avin/filtered-test's last ten peaks ran from 0.7G to 6.9G (10×) with a median of 2.6G, so
+  max/median was 2.7. Against the lowest it fires on such a kind; the 2G gap keeps it quiet for a
+  small kind (turbine/test, 0.2G to 1.6G), whose high end costs too little room to split for.
 - `marshal --help` opens with "How marshal learns": `--owner` is the project; `--kind` names the
   type of work, the same kind for the same work every time; start a new kind only when the size
   really differs (`gate-full` versus `gate-one-file`); `--label` describes this run for people,
@@ -318,11 +358,11 @@ Helping submitters converge (the names only help if they are reused):
 There is no new flag, and deeper levels are refused.
 
 - Each subcategory learns on its own key (`sysl/gate/one-file`).
-- A subcategory not seen before starts from its parent's **highest** recent peak, and its parent's
+- A subcategory not seen before starts from its parent's **reservation** (4.2), and its parent's
   longest recent duration for the deadline, not from `default_mem`. It is part of the parent's work,
-  so the parent's high end is a safe upper bound: it can over-reserve, never under-reserve. After
-  its first counted run it uses its own record. It never takes an average, and never takes from a
-  sibling.
+  so the parent's high end is a safe upper bound: it can over-reserve, and it settles below it in
+  its run (3.6). After its first counted run it uses its own record. It never takes an average,
+  and never takes from a sibling.
 - With no parent record either, it starts from the defaults.
 - The parent's record also counts its subcategories' runs, so the parent's high end stays an upper
   bound for the next new subcategory. A job submitted with the bare parent kind is learned from that
@@ -359,22 +399,45 @@ peak is recorded only when it is above the current reservation.
 ```
 n = 0      : default_mem (8G)                     // never borrowed from another key
 n in 1..2  : max(peaks) × 1.5, at least max + 1G
-n ≥ 3      : max(peaks) × 1.25, at least max + 512M
+n in 3..4  : max(peaks) × 1.25, at least max + 512M
+n ≥ 5      : p90(peaks) × 1.25, at least p90 + 512M
 then       : rounded up to 256M, capped at budget; --mem replaces it for this job
+
+p90(xs)    : sorted s, position 0.9 × (n − 1), linear between the two closest ranks
 ```
 
-Max over a short window instead of a percentile: with ten samples p95 is the max, and an under-
-reservation costs far more than an over-reservation. Autopilot sets a high percentile for the same
-reason.
+**Why p90 of the last 10, from five runs (owner, 2026-12-12).** The rule was the max of the last
+ten, on the ground that an under-reservation costs far more than an over-reservation. Live, one big
+run then set a broad kind's reservation for ten runs: avin/filtered-test learned 6.9G and held 8.3G
+for runs whose median peak was 2.6G (p90 below reserves 6.5G; settling, 3.6, does the rest). Two
+things changed what an under-reservation costs. A learned job now settles in its run (3.6), so its
+reservation is what it holds for its first 30s and the most it holds after, not what it holds all
+run; and a job over its hold is charged what it measures (3.5) and evicted first under pressure,
+then requeued with its peak, so an under-reservation costs at most one eviction per run, which the
+audit counts. So the reservation is a high
+percentile, as Autopilot's is, with the same 1.25 margin:
+
+- p90 by linear interpolation over the last 10 (the same window as before, so a real change in a
+  kind's size takes effect as fast). Of ten peaks it is the ninth plus a tenth of the way to the
+  highest: one outlier in ten adds a tenth of its excess (nine 1G runs and one 20G reserve 3.75G,
+  not 25G); two outliers in ten set it near their size, since two in ten is the kind's real high
+  end, not an accident.
+- Nearest-rank p90 was rejected: of ten values it is just the ninth, and below ten it is the max,
+  so it would change nothing for most kinds and then fall off a step at the tenth run.
+- A key with fewer than five peaks stays on its highest: of three or four values a percentile is
+  mostly one run's figure anyway, and a new key's few runs are where an under-reservation is likeliest.
+  Of five, p90 is the fourth plus 60% of the way to the highest, still close to it.
 
 **Self-correction.** A measured peak above the reservation does three things at once: it raises
 the live charge (3.5), it is recorded as a lower bound even if the run is later killed, and so the
-next run of the key reserves at least `peak × 1.25`. **Within a run** (3.6), a job of a key that has
-learned nothing holds `default_mem` only until its peak settles (30s, and under 10% growth over the
-last three samples), then `max(peak × 2, 1G)`, following the peak upward; learned, given and
-external reservations are held unchanged. Downward, the reservation falls as old peaks
-leave the 10-run window. A single spike is forgotten after 10 runs; a real drop takes effect after
-10 runs. `--external` jobs reserve exactly `--mem` and are never learned.
+next run of the key reserves more (with fewer than five peaks at least `peak × 1.25`; from five,
+as the peak moves the 90th percentile). **Within a run** (3.6), a job without `--mem` holds its
+reservation (`default_mem`, or what its key learned) only until its peak settles (30s, and under
+10% growth over the last three samples), then `max(peak × 2, 1G)`, following the peak upward and,
+for a learned job, at most its learned reservation; given and external reservations are held
+unchanged. Downward, the reservation falls as old peaks leave the 10-run window. Among ten runs a
+single spike counts a tenth of its excess, and it is forgotten after 10 runs; a real drop takes
+effect after 10 runs. `--external` jobs reserve exactly `--mem` and are never learned.
 
 ## 5. Deadlines
 
