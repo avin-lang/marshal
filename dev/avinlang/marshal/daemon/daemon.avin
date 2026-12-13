@@ -101,6 +101,14 @@ reportedVersion() -> string = process.env("MARSHAL_TEST_VERSION").getOrElse(prot
 
 private now() -> long = time.now().epochMillis
 
+// The state file's text as it is saved. For the tests, `$MARSHAL_TEST_SAVE_RENAME` (`field=other`)
+// writes every `field` as `other`, as a version whose fields differ from this one's would.
+private savedText(text: string) -> string
+  val rename = process.env("MARSHAL_TEST_SAVE_RENAME").getOrElse("")
+  val eq = rename.indexOf("=")
+  if eq <= 0 then return text
+  text.replace(s"\"${rename.slice(0, eq)}\":", s"\"${rename.slice(eq + 1, rename.byteLength)}\":")
+
 private larger(a: long, b: long) -> long = if a > b then a else b
 
 private val MiB: long = 1024 * 1024
@@ -993,20 +1001,30 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       jobs.values.toVector.sortBy(j -> j.id),
       polite
     )
-    marshal.writeAtomic(home + "/" + StateFileName, json.encode(state) + "\n") match
+    marshal.writeAtomic(home + "/" + StateFileName, savedText(json.encode(state)) + "\n") match
       Ok(_) -> ()
       Err(e) -> eprintln(s"marshal: cannot save its state: ${e.message}")
 
   // Takes over the state an earlier daemon saved. `resumed` says this process wrote it (a restart in
-  // place), so its running jobs are this process's children.
+  // place), so its running jobs are this process's children. A state this version cannot read
+  // strictly (another version's) is recovered field by field (carry.avin): what cannot be read is
+  // reported and defaulted, and no job whose id can be read is dropped, so a resumed daemon never
+  // starts empty while its children run. Only a file that is not JSON at all is set aside unread.
   restore(resumed: bool)
     val file = home + "/" + StateFileName
     if !fs.exists(file) then return
-    val saved = fs.readText(file).mapErr(e -> e.message).flatMap(
-      t -> json.decode[SavedState](t).mapErr(e -> e.toString())
-    )
-    val s = saved match
-      Ok(x) -> x
+    val text = fs.readText(file).getOrElse("")
+    val s = recoverSaved(text, process.pid()) match
+      Ok(r) ->
+        if r.problems.nonEmpty
+          val _ = fs.writeText(file + ".bad", text)
+          for p in r.problems do eprintln(s"marshal: $file: $p")
+          eprintln(s"marshal: $file was not this version's; it was recovered, and a copy is kept as $file.bad")
+          recordRaw(
+            "state_recovered",
+            [("problems", Json.Arr(r.problems.map(p -> Json.str(p)))), ("jobs", Json.num(r.state.jobs.length))]
+          )
+        r.state
       Err(why) ->
         eprintln(s"marshal: cannot take over $file: $why; it is set aside as $file.bad")
         val _ = fs.rename(file, file + ".bad")
@@ -1025,7 +1043,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       j.meter = marshal.resumedMeter(t, j.cores, 0)
       j.sampledAt = t
       j.quiet = marshal.quietStart(fs.size(j.log).getOrElse(0), t)
-      if !mine && !(j.pid > 0 && process.signal(j.pid, 0).isOk)
+      if j.pid <= 0 || (!mine && process.signal(j.pid, 0).isErr)
         finish(j, "lost", 0)
         continue
       awaitExit(j.id, j.pid)
@@ -1144,6 +1162,8 @@ run(home: string, resumed: bool = false) -> int
   d.reading = marshal.readMemory()
   d.diskFree = marshal.diskFree([home]).getOrElse(-1)
   d.restore(resumed)
+  // ids never go back, even where the state was lost or set aside: its logs would be overwritten
+  d.nextId = larger(d.nextId, idsUsed(home) + 1)
   // an earlier image of this daemon (a restart in place) may have left its ticket
   for s in d.slots.toList do s.forgetTickets()
   d.startRemote()

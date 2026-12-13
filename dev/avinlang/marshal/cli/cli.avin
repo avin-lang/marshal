@@ -57,7 +57,7 @@ val Commands: Vector[(string, string)] = [
   ("stop [--wait | --force]", "stops the daemon; refused while jobs run unless it may wait for them or kill them"),
   (
     "restart [--wait | --force]",
-    "the daemon becomes the marshal installed now, keeping its jobs; refused while a critical or exclusive job runs unless it may wait or restart anyway"
+    "the daemon becomes the marshal installed now, keeping its jobs; refused while a critical or exclusive job runs unless it may wait or restart anyway, and where this marshal cannot read the daemon's state (--wait then lets the jobs end and starts this marshal)"
   ),
   (
     "remote token | rotate",
@@ -725,28 +725,58 @@ restart(args: Vector[string]) -> int
   val conn = connect(false) match
     Ok(c) -> c
     Err(e) -> return complain(e)
+  // this program must read the state the daemon saves, or as the daemon it could not take over its
+  // jobs (design I10); the tests' switch skips the check to try the daemon's own safety net
+  if process.env("MARSHAL_TEST_RESTART_UNCHECKED").isEmpty
+    for why in daemon.unreadableState(home()).toList
+      if wait then return restartWhenIdle(conn, why)
+      val _ = conn.close()
+      return complain(
+        s"marshal: restart refused: this marshal (${protocol.Version}) cannot read the running daemon's state ($why), so it could not take over the daemon's jobs; the daemon is untouched. restart --wait lets the running jobs end, then stops the daemon and starts this version; --force does not override this"
+      )
   val reply = ask(conn, Request.Restart(program, force, wait))
   val _ = conn.close()
   reply match
-    Ok(Done(said)) ->
-      // the new image answers once it listens again
-      val until = time.monotonic() + millis(15000)
-      while time.monotonic() < until
-        threads.sleep(millis(100))
-        connect(false) match
-          Ok(c) ->
-            val hi = ask(c, Request.Hello)
-            val _ = c.close()
-            hi match
-              Ok(Hi(v, pid)) ->
-                println(s"$said: daemon $pid, version $v")
-                return 0
-              _ -> ()
-          Err(_) -> ()
-      complain("marshal: the daemon did not come back after its restart")
+    Ok(Done(said)) -> cameBack(said, false)
     Ok(Failed(e)) -> complain(e)
     Ok(other) -> complain(s"marshal: unexpected reply $other")
     Err(e) -> complain(e)
+
+// `restart --wait` where this program cannot read the daemon's state (`why`): the daemon on `conn`
+// stops once its running jobs have ended, starting nothing new, and this program's daemon starts in
+// its place, recovering what it can of the state (design 7).
+restartWhenIdle(conn: UnixStream, why: string) -> int
+  eprintln(
+    s"marshal: this marshal (${protocol.Version}) cannot read the running daemon's state ($why); it waits for the running jobs to end, then stops the daemon and starts this version"
+  )
+  val reply = ask(conn, Request.Stop(false, true))
+  val _ = conn.close()
+  reply match
+    Ok(Done(_)) ->
+      val until = time.monotonic() + millis(10000)
+      while fs.exists(home() + "/sock") && time.monotonic() < until do threads.sleep(millis(50))
+      cameBack("marshal: the daemon stopped once its jobs had ended, and this version started", true)
+    Ok(Failed(e)) -> complain(e)
+    Ok(other) -> complain(s"marshal: unexpected reply $other")
+    Err(e) -> complain(e)
+
+// Waits for the daemon to answer again after a restart, starting it where `start` says so, and prints
+// `said` with its pid and version.
+cameBack(said: string, start: bool) -> int
+  val until = time.monotonic() + millis(15000)
+  while time.monotonic() < until
+    threads.sleep(millis(100))
+    connect(start) match
+      Ok(c) ->
+        val hi = ask(c, Request.Hello)
+        val _ = c.close()
+        hi match
+          Ok(Hi(v, pid)) ->
+            println(s"$said: daemon $pid, version $v")
+            return 0
+          _ -> ()
+      Err(_) -> ()
+  complain("marshal: the daemon did not come back after its restart")
 
 // `remote token` prints the remote API's token, making it where there is none; `remote rotate` makes
 // a new one. Neither needs the daemon: it reads the token file at every request.

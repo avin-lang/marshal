@@ -42,6 +42,20 @@ clock, and the e2e ones against a real daemon.
   or from the defaults; never from another key's runs.
 - **I12 Description is inert.** Changing a job's label changes no decision. Owner and kind only
   choose the learning key (4.1); they never order or admit a job by themselves.
+- **I13 A restart loses nothing.** No job that has taken time on the machine is lost or killed for
+  marshal's own reasons, a new version included:
+  - `marshal restart` (the new binary) first reads `state.v7.json` with its own reader. Where it
+    cannot, it refuses, naming the field, exits 2 and leaves the daemon untouched; `--force` only
+    overrides the critical/exclusive guard, never this. `restart --wait` then lets the running jobs
+    end (nothing new starts), stops the daemon and starts the new version.
+  - A daemon that takes over a state it cannot read strictly (resumed past the check, by a race or a
+    bug, or started fresh by another version) recovers it field by field (`daemon/carry.avin`): a
+    field that cannot be read is reported (stderr and a `state_recovered` event) and given its
+    default; a job's identity (id, pid, process group, state, log, command, directory, owner,
+    level) survives, so adopted jobs go on being measured and are ended and recorded as before. The
+    file read is kept as `state.v7.json.bad`. Only a file that is not JSON at all is set aside.
+  - Job ids never go back: at start `nextId` is above the state's, the highest id in
+    `events.v7.jsonl` and the highest `jobs/<id>.log`, so no job's log is ever overwritten.
 
 ## 2. Precedents
 
@@ -537,7 +551,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `status` | keep | drops units; adds pressure, available, containment mode, nominations |
 | `history`, `stats` | keep | `--level` added, `--kind` filters by the new kind; `stats` groups by learning key (owner/kind, or the command when there is no kind) |
 | `top` | keep | section 7; meters for memory held, reserved and machine available instead of units |
-| `stop`, `restart` (+ `--wait`, `--force`) | keep | guard: refused while a critical or exclusive job runs |
+| `stop`, `restart` (+ `--wait`, `--force`) | keep | guard: refused while a critical or exclusive job runs; `restart` is also refused, `--force` or not, where the new binary cannot read the daemon's state (I13) |
 | `remote token` / `rotate` | keep | |
 | `version`, `daemon` | keep | `version` also shows the platform and containment mode |
 | take-slot sharing | keep, adapted | take-slot runs are measured live (their pids are in `slot-units/`) and charged `max(measured, default_mem)`; marshal's jobs write their learned cores as units; waiters rank as normal by arrival; critical jobs take `land.lock` |

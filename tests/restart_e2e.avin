@@ -1,0 +1,115 @@
+module tests
+
+// Restart safety end to end (design I10 and 7): a restart within one version carries every job,
+// polite mode and the reservation; a marshal that cannot read the running daemon's state refuses to
+// restart it, `--force` included, and leaves it untouched; a daemon that resumes on a state it cannot
+// read strictly anyway (forced past the check) recovers it and loses no job; `restart --wait` then
+// lets the jobs end and starts the new version; and job ids never go back. A daemon started with
+// `$MARSHAL_TEST_SAVE_RENAME` writes `description` as `label`, as a version whose fields differ would.
+import avin.fs
+
+private val OldShape: Vector[(string, string)] = [("MARSHAL_TEST_SAVE_RENAME", "description=label")]
+
+private hasEvent(home: string, name: string) -> bool = named(home, name).nonEmpty
+
+private daemonPid(home: string) -> string = fs.readText(home + "/daemon.pid").getOrElse("")
+
+@test("restart: within one version, running and waiting jobs, polite mode and the reservation all carry over")
+restartCarriesEverything()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val running = sleeper(home, "--mem", "1G")
+  assert(reaches(home, running, "running"), "the job runs")
+  val waiting = submitted(home, "--mem", "1G", "--after-any", running.toString(), "--", "true")
+  assertEq(view(home, waiting).state, "waiting")
+  assertEq(m(home, "polite", "0.5").code, 0)
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h").code, 0)
+  val pid = view(home, running).pid
+  val r = m(home, "restart")
+  assert(r.code == 0, r.out)
+  assert(!hasEvent(home, "state_recovered"), "its own state reads strictly")
+  assertEq(view(home, running).state, "running")
+  assertEq(view(home, running).pid, pid)
+  assertEq(view(home, waiting).state, "waiting")
+  val status = m(home, "status").out
+  assert(status.contains("polite ½"), status)
+  assert(m(home, "ls").out.contains("reserved for rel"), m(home, "ls").out)
+  assertEq(m(home, "kill", running.toString()).code, 0)
+  assertEq(m(home, "wait", running.toString()).code, 143)
+  assertEq(m(home, "wait", waiting.toString()).code, 0)
+
+@test("restart: refused, --force too, where this marshal cannot read the daemon's state; forced past, no job is lost")
+restartAcrossVersions()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val started = mWith(home, OldShape, "submit", "--mem", "1G", "--", "sleep", "300")
+  assert(started.code == 0, started.out)
+  val running = idIn(started.out)
+  assert(reaches(home, running, "running"), "the job runs")
+  val waiting = submitted(home, "--mem", "1G", "--after-any", running.toString(), "--", "true")
+  assertEq(m(home, "polite", "0.5").code, 0)
+  val pid = view(home, running).pid
+  val daemon = daemonPid(home)
+  for args in [["restart"], ["restart", "--force"]]
+    val r = m(home, args*)
+    assertEq(r.code, 2)
+    assert(r.out.contains("restart refused") && r.out.contains("missing field \"description\""), r.out)
+    assert(r.out.contains("the daemon is untouched"), r.out)
+  assert(!hasEvent(home, "daemon_stopped"), "the daemon was not restarted")
+  assertEq(daemonPid(home), daemon)
+  assertEq(view(home, running).state, "running")
+  assertEq(view(home, waiting).state, "waiting")
+  // past the check, the resumed daemon recovers the state: no job is lost
+  val forced = mWith(home, [("MARSHAL_TEST_RESTART_UNCHECKED", "1")], "restart")
+  assert(forced.code == 0, forced.out)
+  assert(hasEvent(home, "state_recovered"), "the state was recovered")
+  assert(fs.exists(home + "/state.v7.json.bad"), "the unread state is kept")
+  val v = view(home, running)
+  assertEq(v.state, "running")
+  assertEq(v.pid, pid)
+  assertEq(view(home, waiting).state, "waiting")
+  assert(m(home, "status").out.contains("polite ½"), m(home, "status").out)
+  // the adopted job is still the daemon's: it is measured, ended and recorded, and what waited on it runs
+  assert(within(10000, () -> view(home, running).measured > 0), "the adopted job is measured")
+  assertEq(m(home, "kill", running.toString()).code, 0)
+  assertEq(m(home, "wait", running.toString()).code, 143)
+  assertEq(view(home, running).outcome, "killed")
+  assertEq(m(home, "wait", waiting.toString()).code, 0)
+  assert(submitted(home, "--", "true") > waiting, "ids go on")
+
+@test("restart --wait, where this marshal cannot read the daemon's state, lets the jobs end and starts this version")
+restartWaitAcrossVersions()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val started = mWith(home, OldShape, "submit", "--mem", "1G", "--", "sleep", "3")
+  assert(started.code == 0, started.out)
+  val id = idIn(started.out)
+  assert(reaches(home, id, "running"), "the job runs")
+  val daemon = daemonPid(home)
+  val r = m(home, "restart", "--wait")
+  assert(r.code == 0, r.out)
+  assert(r.out.contains("cannot read the running daemon's state"), r.out)
+  assert(r.out.contains("this version started"), r.out)
+  assert(daemonPid(home) != daemon, "a new daemon runs")
+  val v = view(home, id)
+  assertEq(v.state, "ended")
+  assertEq(v.outcome, "exit")
+  assertEq(v.code, long(0))
+  assert(submitted(home, "--", "true") > id, "ids go on")
+
+@test("job ids never go back: a state lost, and then the jobs' logs lost too, still gives new ids")
+idsNeverGoBack()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val first = submitted(home, "--", "true")
+  assertEq(m(home, "wait", first.toString()).code, 0)
+  assertEq(m(home, "stop").code, 0)
+  assert(fs.remove(home + "/state.v7.json").isOk, "the state is lost")
+  val second = submitted(home, "--", "true")
+  assert(second > first, s"$second after $first")
+  assertEq(m(home, "wait", second.toString()).code, 0)
+  assertEq(m(home, "stop").code, 0)
+  assert(fs.remove(home + "/state.v7.json").isOk, "the state is lost")
+  for name in fs.listDir(home + "/jobs").getOrElse([]) do val _ = fs.remove(home + "/jobs/" + name)
+  val third = submitted(home, "--", "true")
+  assert(third > second, s"$third after $second, from the event log alone")

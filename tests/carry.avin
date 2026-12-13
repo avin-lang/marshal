@@ -1,0 +1,153 @@
+module tests
+
+// Carrying the daemon's state across versions (daemon/carry.avin): the strict reading restart's
+// check uses, the lenient recovery a daemon falls back on, which keeps every job's identity while it
+// defaults and names a field it cannot read, and the highest id a home has ever given.
+import avin.fs
+import dev.avinlang.json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.daemon.{Job, SavedReservation, SavedState}
+import dev.avinlang.marshal.protocol.Spec
+
+// A state of two jobs, one running and one queued, with polite mode and a reservation.
+private carryState() -> SavedState
+  val running = Job(
+    3,
+    Spec(["sleep", "300"], "/work", Map(), "high", "rel", "build", "the build"),
+    "/home/jobs/3.log",
+    1000,
+    "high",
+    "rel",
+    "the build",
+    "rel/build",
+    2048,
+    "given",
+    0,
+    "",
+    state = "running",
+    pid = 4242,
+    pgid = 4242,
+    startedAt = 2000
+  )
+  val queued = Job(
+    4,
+    Spec(["true"], "/other"),
+    "/home/jobs/4.log",
+    1500,
+    "normal",
+    "dev",
+    "",
+    "dev/x",
+    0,
+    "default",
+    0,
+    ""
+  )
+  SavedState(
+    "0.6.1",
+    77,
+    5,
+    false,
+    Some(SavedReservation("rel", 10, 20)),
+    0,
+    [],
+    [running, queued],
+    Some(marshal.PoliteSetting(0.5, ""))
+  )
+
+private carryText() -> string = json.encode(carryState())
+
+@test("carry: this version's own state reads strictly and recovers with nothing to report")
+carryOwnState()
+  assert(daemon.readSaved(carryText()).isOk, "strict")
+  val r = daemon.recoverSaved(carryText(), 1).ok.get
+  assertEq(r.problems, Vector.empty[string]())
+  assertEq(r.state.jobs.length, 2)
+
+@test("carry: a renamed field fails the strict reading, naming the field")
+carryRenamedStrict()
+  val text = carryText().replace("\"description\":", "\"label\":")
+  val why = daemon.readSaved(text).err.get
+  assert(why.contains("description"), why)
+
+@test("carry: a renamed field is defaulted and named; every job's identity, polite and the reservation survive")
+carryRenamedRecovers()
+  val text = carryText().replace("\"description\":", "\"label\":")
+  val r = daemon.recoverSaved(text, 1).ok.get
+  // a field with a default in the program (the spec's description) reads as its default
+  assertEq(
+    r.problems,
+    [
+      "jobs[0] (#3).description is missing; its default is used",
+      "jobs[1] (#4).description is missing; its default is used"
+    ]
+  )
+  val s = r.state
+  assertEq(s.nextId, long(5))
+  assertEq(s.pid, long(77))
+  assertEq(s.polite.map(p -> p.fraction), Some(0.5))
+  assertEq(s.reservation.map(v -> v.owner), Some("rel"))
+  assertEq(s.jobs.map(j -> j.id), [long(3), long(4)])
+  val j = s.jobs(0)
+  assertEq(j.state, "running")
+  assertEq(j.pid, long(4242))
+  assertEq(j.pgid, long(4242))
+  assertEq(j.log, "/home/jobs/3.log")
+  assertEq(j.spec.argv, ["sleep", "300"])
+  assertEq(j.spec.dir, "/work")
+  assertEq(j.spec.level, "high")
+  assertEq(j.owner, "rel")
+  assertEq(j.level, "high")
+  assertEq(j.resv, long(2048))
+  assertEq(j.description, "")
+  assertEq(s.jobs(1).state, "queued")
+
+@test("carry: a field of another type is defaulted and named, the rest kept")
+carryRetypedField()
+  val text = carryText().replace("\"preemptions\":0", "\"preemptions\":\"none\"")
+  val r = daemon.recoverSaved(text, 1).ok.get
+  assert(r.problems.contains("jobs[0] (#3).preemptions cannot be read; its default is used"), r.problems.mkString("\n"))
+  assertEq(r.state.jobs(0).pid, long(4242))
+  assertEq(r.state.jobs(0).description, "the build")
+
+@test("carry: a field inside the spec that cannot be read is defaulted alone; the command and directory survive")
+carryNestedField()
+  val text = carryText().replace("\"mem\":-1", "\"mem\":\"lots\"")
+  val r = daemon.recoverSaved(text, 1).ok.get
+  assert(r.problems.contains("jobs[0] (#3).spec.mem cannot be read; its default is used"), r.problems.mkString("\n"))
+  val j = r.state.jobs(0)
+  assertEq(j.spec.argv, ["sleep", "300"])
+  assertEq(j.spec.dir, "/work")
+  assertEq(j.spec.owner, "rel")
+  assertEq(j.spec.mem, long(-1))
+
+@test("carry: a job whose id cannot be read is left out and named; a top-level field is defaulted")
+carryNoId()
+  val text = carryText().replace("\"id\":4,", "\"id\":\"four\",").replace("\"nextId\":5", "\"nextId\":\"x\"")
+  val r = daemon.recoverSaved(text, 9).ok.get
+  assertEq(r.state.jobs.map(j -> j.id), [long(3)])
+  assert(r.problems.contains("jobs[1] has no readable id; it is left out"), r.problems.mkString("\n"))
+  assert(r.problems.contains("nextId cannot be read; its default is used"), r.problems.mkString("\n"))
+  assertEq(r.state.nextId, long(1))
+
+@test("carry: a state that is not JSON is not recovered")
+carryNotJson()
+  assert(daemon.recoverSaved("{\"version\": ", 1).isErr, "truncated")
+
+@test("carry: the highest id given is the largest in the event log and among the jobs' logs, 0 for none")
+carryIdsUsed()
+  val home = fs.createTempDir("marshal-carry-").ok.get
+  defer fs.removeDirAll(home)
+  assertEq(daemon.idsUsed(home), long(0))
+  fs.createDirAll(home + "/jobs").ok.get
+  fs.writeText(home + "/jobs/7.log", "x").ok.get
+  fs.writeText(home + "/jobs/notes.txt", "x").ok.get
+  assertEq(daemon.idsUsed(home), long(7))
+  val lines = [
+    "{\"ts\":1,\"event\":\"submitted\",\"id\":12,\"pid\":99999}",
+    "{\"ts\":2,\"event\":\"daemon_started\",\"pid\":123456}",
+    "{\"ts\":3,\"event\":\"ended\",\"id\":9}"
+  ]
+  fs.writeText(home + "/events.v7.jsonl", lines.mkString("\n") + "\n").ok.get
+  assertEq(daemon.idsUsed(home), long(12))

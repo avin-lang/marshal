@@ -1,0 +1,115 @@
+module dev.avinlang.marshal.daemon
+
+// Carrying the daemon's state across a restart and across versions.
+//
+// `readSaved` reads the state file as this version writes it, every field present and of its type;
+// `restart` refuses unless it reads the running daemon's state that way (design I10). `recoverSaved`
+// is what the daemon falls back on where that fails: each field this version cannot read is reported
+// and given its default, and everything else is kept, so a job's identity (id, pid, process group,
+// state, log, command, directory, owner, level) survives a field renamed or retyped beside it.
+// `idsUsed` is the highest job id this home has ever given, from the event log and the jobs' logs, so
+// a state that was lost or set aside never makes the daemon give an id again.
+import avin.fs
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal.protocol.Spec
+
+// The state saved in `text`, read strictly; the error names the field at fault.
+readSaved(text: string) -> Result[SavedState, string] = json.decode[SavedState](text).mapErr(e -> e.toString())
+
+// What `restart` asks before it restarts the daemon of `home`: None where this version reads the
+// state that daemon saved, and otherwise why it cannot.
+unreadableState(home: string) -> Option[string]
+  val file = home + "/" + StateFileName
+  val text = fs.readText(file) match
+    Ok(t) -> t
+    Err(e) -> return Some(s"$file: ${e.message}")
+  readSaved(text) match
+    Ok(_) -> None
+    Err(why) -> Some(s"$file: $why")
+
+// A state recovered from a file this version could not read strictly, and what was given a default.
+data Recovered(state: SavedState, problems: Vector[string])
+
+// The state saved in `text`, read leniently: where the whole does not decode, each field is taken
+// from `text` only where it decodes, the default kept and the field named in `problems` otherwise; an
+// object field (a job's `spec`) is recovered field by field the same way. A job without a readable id
+// is left out, and named. `pid` is the saved writer's pid where that cannot be read. Err only where
+// `text` is not JSON at all.
+recoverSaved(text: string, pid: long) -> Result[Recovered, string]
+  readSaved(text) match
+    Ok(s) -> return Ok(Recovered(s, []))
+    Err(_) -> ()
+  val tree = json.parse(text).mapErr(e -> e.toString())?
+  val problems = Buffer[string]()
+  val stateDefaults = json.toTree(SavedState("", pid, 1, false, None, 0, [], [], None))
+  val top = repair(
+    stateDefaults,
+    tree.with("jobs", Json.Arr([])),
+    t -> json.decode[SavedState](t).isOk,
+    "",
+    problems
+  )
+  val jobDefaults = json.toTree(Job(0, Spec([], ""), "", 0, "normal", "", "", "", 0, "default", 0, ""))
+  val jobs = Buffer[Job]()
+  val saved = tree.get("jobs").flatMap(j -> j.asVector).getOrElse([])
+  if tree.get("jobs").isEmpty then problems += "jobs is missing"
+  for (item, i) in saved.zipWithIndex
+    val name = item.get("id").flatMap(v -> v.asLong).map(id -> s"jobs[$i] (#$id)").getOrElse(s"jobs[$i]")
+    val fixed = repair(jobDefaults, item, t -> json.decode[Job](t).isOk, name, problems)
+    json.decode[Job](fixed) match
+      Ok(j) if j.id > 0 -> jobs += j
+      _ -> problems += s"$name has no readable id; it is left out"
+  val s = json.decode[SavedState](top).ok.getOrElse(SavedState("", pid, 1, false, None, 0, [], [], None))
+  val state = SavedState(
+    s.version,
+    s.pid,
+    s.nextId,
+    s.paused,
+    s.reservation,
+    s.evictAfter,
+    s.nominations,
+    jobs.toVector,
+    s.polite
+  )
+  Ok(Recovered(state, problems.toVector))
+
+// `saved` read against `defaults`, an object of the same shape: each of its members is taken from
+// `saved` where the whole still `fits` with it, and kept from `defaults` (and named in `problems`,
+// under `at`) where it does not; a member that is an object in both is repaired member by member.
+private repair(defaults: Json, saved: Json, fits: (Json) -> bool, at: string, problems: Buffer[string]) -> Json
+  var out = defaults
+  for key in defaults.keys
+    val where = if at.isEmpty then key else s"$at.$key"
+    saved.get(key) match
+      None -> problems += s"$where is missing; its default is used"
+      Some(value) ->
+        val tried = out.with(key, value)
+        if fits(tried)
+          out = tried
+        elif defaults(key).asMembers.isDefined && value.asMembers.isDefined
+          val base = out
+          out = out.with(key, repair(defaults(key), value, t -> fits(base.with(key, t)), where, problems))
+        else problems += s"$where cannot be read; its default is used"
+  out
+
+// The highest job id `home` has given: the largest `"id":` in its event log and the largest
+// `jobs/<id>.log`; 0 where it has given none.
+idsUsed(home: string) -> long
+  var most: long = 0
+  for name in fs.listDir(home + "/jobs").getOrElse([])
+    if name.endsWith(".log")
+      for id in name.slice(0, name.byteLength - 4).toLongOption().toList
+        if id > most then most = id
+  val text = fs.readText(home + "/" + EventsFileName).getOrElse("")
+  val key = "\"id\":"
+  var at = text.indexOf(key)
+  while at >= 0
+    var i = at + key.byteLength
+    var id: long = 0
+    while i < text.byteLength && int(text.byteAt(i)) >= 0x30 && int(text.byteAt(i)) <= 0x39
+      id = id * 10 + long(int(text.byteAt(i)) - 0x30)
+      i += 1
+    if id > most then most = id
+    at = text.indexOf(key, i)
+  most
