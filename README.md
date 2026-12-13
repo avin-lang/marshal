@@ -242,7 +242,7 @@ Jobs already running when the window opens finish normally.
 
 ## Reading the queue
 
-`marshal ls` lists the jobs queued and running, then the last 10 ended: ID, OWNER, KIND, LEVEL, STATE,
+`marshal ls` lists the jobs queued and running, then every job that ended in the last hour (at least the last 10): ID, OWNER, KIND, LEVEL, STATE,
 RESV (its reservation), MEM (measured now), ELAPSED, DESCRIPTION and WHY. A queued job's WHY says
 why it has not started:
 

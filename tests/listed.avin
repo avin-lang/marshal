@@ -1,0 +1,77 @@
+module tests
+
+// Which ended jobs `ls` lists (daemon/jobs.avin `listedEnded`): every job that ended within the
+// window, and never fewer than the most recent few, so a finished job stays in sight for the window
+// however many others end after it.
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.protocol.Spec
+
+private val Hour: long = 3600000
+private val Now: long = 100 * Hour
+
+// An ended job `id` that ended `agoMs` before `Now`.
+private ended(id: long, agoMs: long) -> daemon.Job
+  val j = daemon.Job(
+    id,
+    Spec(["true"], "/work", Map(), "normal", "o", "k", ""),
+    s"/home/jobs/$id.log",
+    1000,
+    "normal",
+    "o",
+    "",
+    "o/k",
+    1024,
+    "given",
+    0,
+    "",
+    state = "ended"
+  )
+  j.endedAt = Now - agoMs
+  j
+
+private ids(js: Vector[daemon.Job]) -> Vector[long] = js.map(j -> j.id)
+
+// Jobs 1 to `n`, job `i` ended `i × stepMs` before `Now`.
+private many(n: long, stepMs: long) -> Vector[daemon.Job]
+  val out = Buffer[daemon.Job]()
+  var i: long = 1
+  while i <= n
+    out += ended(i, i * stepMs)
+    i = i + 1
+  out.toVector
+
+@test("listed: every job ended within the hour is listed, more than the least")
+listedWithinHour()
+  val js = many(25, 60000)
+  val got = daemon.listedEnded(js, Now, Hour, 10)
+  assertEq(got.length, 25)
+
+@test("listed: the oldest ending comes first")
+listedOldestFirst()
+  val got = daemon.listedEnded([ended(1, 60000), ended(2, 120000), ended(3, 30000)], Now, Hour, 10)
+  assertEq(ids(got), [2, 1, 3])
+
+@test("listed: with fewer than the least in the hour, the most recent least are listed")
+listedLeastWhenQuiet()
+  val js = many(20, Hour)
+  val got = daemon.listedEnded(js, Now, Hour, 10)
+  assertEq(ids(got), [10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
+
+@test("listed: jobs older than the hour leave once the least are met inside it")
+listedOlderLeave()
+  val recent = many(12, 60000)
+  val got = daemon.listedEnded(recent ++ [ended(99, 2 * Hour)], Now, Hour, 10)
+  assert(!ids(got).contains(99), "an old job is not listed")
+  assertEq(got.length, 12)
+
+@test("listed: a job ending exactly at the window's edge is listed")
+listedEdge()
+  val js = many(10, 1000) ++ [ended(50, Hour), ended(51, Hour + 1)]
+  val got = ids(daemon.listedEnded(js, Now, Hour, 10))
+  assert(got.contains(50), "on the edge")
+  assert(!got.contains(51), "past the edge")
+
+@test("listed: fewer ended jobs than the least lists them all; none lists none")
+listedFew()
+  assertEq(daemon.listedEnded([ended(1, 5 * Hour), ended(2, 3 * Hour)], Now, Hour, 10).length, 2)
+  assertEq(daemon.listedEnded(Vector.empty[daemon.Job](), Now, Hour, 10).length, 0)
