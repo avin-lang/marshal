@@ -176,6 +176,8 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `--description <text>` | a note for people about this run: one line, at most 80 characters |
 | `--mem <size>` | the reservation, exactly (`20G`, `512M`); still learned from |
 | `--exclusive` | reserves the whole budget: starts once nothing runs, and nothing starts beside it (benchmarks) |
+| `--quiet-load auto\|<n>` | with `--exclusive`: once it would start, waits for the 1-minute load average to stay under `n` for 30s, and records the run's load (see Benchmarks) |
+| `--quiet-wait <t>` | the longest `--quiet-load` waits (default `10m`); then it starts, marked noisy |
 | `--external` | its work runs outside its own processes (`docker run`, a VM): it reserves exactly `--mem`, which it must give, and is never learned from |
 | `--deadline <t>` | stops it after `t` (`90s`, `30m`, `2h`; a bare number is minutes) |
 | `--quiet-timeout <t>` | stops it once its log has been silent for `t` |
@@ -214,6 +216,22 @@ then borrowers, then the rest (lowest level, newest). It is requeued once in its
 reservation raised to its peak × 1.25; a second eviction ends it (`evicted`). After an eviction
 nothing more is evicted for `evict_interval`. While pressure is `warn` nothing starts.
 
+## Benchmarks
+
+`--exclusive` keeps marshal's other jobs away, but not a bare build, an IDE or Spotlight. Add
+`--quiet-load auto` (or a number) and the job, once it would start, waits until the 1-minute load
+average has stayed under the threshold for 30s (`quiet_settle`); `auto` is one load per performance
+core. The jobs behind it wait too, since they would only add load, and the wait is bounded: after
+`--quiet-wait` (10m) it starts anyway. Its WHY meanwhile reads `waiting for quiet (load 18.2 > 6, 3m
+of 10m)`. During the run the load is sampled every 2s, less what the job itself keeps busy, and the
+run is marked **noisy** where that other load went over the threshold, or where it started at the
+end of its wait. The verdict is the ended job's WHY in `ls` (`noisy: other load mean 9.1 > 6`), the
+end of `run`'s last line, `load` in `--json`, and the last line of its log:
+
+```sh
+marshal run --exclusive --quiet-load auto --owner sysl --kind bench -- ./bench.sh
+```
+
 ## Reservations
 
 `marshal reserve --owner o --for t` declares a window for one owner's work, such as a release (at
@@ -238,6 +256,7 @@ why it has not started:
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
 | `disk low` | free disk is under `disk_min` |
 | `exclusive #7 running`, `exclusive: 3 running` | an exclusive job runs, or this exclusive job waits for the machine to empty |
+| `waiting for quiet (load 18.2 > 6, 3m of 10m)` | a `--quiet-load` job waits for the load to settle (Benchmarks) |
 | `after #5` | it waits for job 5 (`--after`) |
 | `held`, `queue paused` | held by hand, or the whole queue is paused |
 | `polite: blocked (…)` | it does not fit the polite budget |
@@ -401,6 +420,7 @@ marshal 0.5 left.
 | `kill_floor` | `"1G"` | free memory below which one job is evicted |
 | `evict_interval` | `"10s"` | the pause after an eviction before another |
 | `disk_min` | `"20G"` | the least free disk new jobs start beside; `"0"` for no guard |
+| `quiet_settle` | `"30s"` | how long the load must stay under a `--quiet-load` job's threshold before it starts |
 | `projects` | `"~/dev"` | the directory whose first level names a job's default owner |
 | `nofile` | the hard limit | the soft limit on open files every job inherits |
 | `polite_schedule` | none | windows of the week in which marshal is polite |

@@ -33,16 +33,23 @@ clock, and the e2e ones against a real daemon.
   start as non-borrowers), preempts nothing, holds no nomination, and its WHY reads
   `cannot fit now (needs 40G, at most 34G could be freed)`. The moment the memory outside marshal
   falls so that it could fit, it blocks and preempts as any job does, so its wait stays bounded by
-  marshal's own work once the machine has the room.
+  marshal's own work once the machine has the room. The one wait on something outside marshal that
+  holds back the jobs behind it is a `--quiet-load` job at its quiet gate (3.4): it would start, but
+  waits for the load average to settle, and starts nothing behind it meanwhile, since they would add
+  the load it waits out. That wait is bounded by its `--quiet-wait` (10m by default), after which it
+  starts whatever the load.
 - **I3a No standing nomination.** A nomination exists only for the first eligible job in order that
   could fit and does not fit, and only while it would fit once the jobs already stopping are gone.
   A job held, made unready, killed, started or ended, a job no longer first, and a job whose victims
   have gone while it still does not fit lose theirs in the next pass. So no nomination outlives
   what it was for, and a head job that cannot fit never stalls the queue.
 - **I4 First come, first served within a level.** If A is ahead of B, both eligible, neither
-  borrows, and A could fit (I3), A starts no later than B.
+  borrows, and A could fit (I3), A starts no later than B. A waiting at its quiet gate keeps this:
+  B waits behind it, for at most A's `--quiet-wait`.
 - **I5 No decision rests on a duration.** The admission function takes no duration, ETA or deadline
-  as input. This is checked structurally: `decide` has no such parameter.
+  as input. This is checked structurally: `decide` has no such parameter. (The quiet gate's settle
+  period and longest wait, 3.4, are the daemon's clock; `decide` sees only whether a job's gate is
+  shut.)
 - **I6 Preemption is minimal.** Preempting for J kills only borrowers of J, only when their removal
   makes J fit, and never a victim whose survival would still let J fit.
 - **I7 Preemption is at most once.** A job preempted once is never started as a borrower again, so
@@ -149,6 +156,7 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
   for J in eligible jobs, by order:
       if J.noBorrow and blockedAhead: continue       // anti-churn: it never borrows again
       if fits(J, room(excluding J's own nomination)):
+          if J.quietGate: awaitQuiet(J); break       // 3.4: it and everything behind it wait
           start(J, borrower = blockedAhead); continue
       if blockedAhead: continue                      // only the first blocked job preempts
       if not couldFit(J):                            // I3: more than marshal could free
@@ -234,6 +242,47 @@ alone on macOS, and the record says so.
 - **Exclusive.** `--exclusive` reserves the whole budget and starts only when nothing runs; while
   it runs nothing starts. It is ordered like any job of its level, so a normal exclusive job waits
   behind urgent work and ahead of later normal work.
+- **Quiet load, for benchmarks.** `--exclusive` keeps marshal's other jobs away but cannot see load
+  from outside marshal: benchmarks taken at load averages of 16 to 26 were worthless. `--quiet-load
+  auto|<n>` (with `--exclusive` only; without it the job is refused, since only an exclusive job
+  keeps marshal's own jobs from adding the load it waited out) puts a **quiet gate** before the
+  start:
+  - *When.* The gate is reached in the pass where the job would otherwise start: for an exclusive
+    job, once marshal's other jobs and take-slot's runs have drained and it fits. `decide` then
+    answers `awaitQuiet(J)` instead of `start(J)` and starts nothing after J in that pass (3.2): the
+    jobs behind it **are held back**, as they would only add load. A job ahead of it in the order
+    still starts first, as always; J then no longer fits, leaves the gate, and its wait starts afresh
+    when it comes back, so each stretch of waiting is bounded. A held job, a paused queue or a job
+    that starts beside it also take J off the gate.
+  - *Quiet.* The gate opens once the 1-minute load average, read at every measurement (2s), has
+    stayed under the threshold for `quiet_settle` (30s; config). The load average is already an
+    exponential average over about a minute, so half of that below the line means the machine has
+    gone quiet, not that a gap between two compile steps went past; more would only stall the queue
+    longer. `auto` is one load per performance core (`hw.perflevel0.physicalcpu`; half the logical
+    processors where there are no performance levels; at least 2): benchmarks run on the performance
+    cores, macOS keeps background work on the efficiency cores, and an idle Mac's load sits at about
+    2 to 4, so the line is well above an idle machine and well below the loads that spoiled the
+    benchmarks. An explicit number is allowed.
+  - *The bound.* `--quiet-wait` (10m by default) is the longest J waits. After it J starts anyway,
+    and its run is noisy. A load that cannot be read opens the gate at once (a guard that cannot read
+    the machine never holds the queue on a guess, 3.3), and a run whose load is never read is noisy.
+  - *WHY.* While it waits: `waiting for quiet (load 18.2 > 6, 3m of 10m)`, or, while it settles,
+    `waiting for quiet (load 4.2 < 6 for 12s of 30s, 1m12s of 10m)`. The jobs behind it read
+    `behind #J`.
+  - *The run's load.* At every measurement of the run the load is sampled; the job keeps min, mean
+    and max on its record (`load` in `ls --json`, `status <id> --json` and the ended event). What the
+    job adds itself is taken away by damping its own busy cores with the load average's own
+    one-minute time constant, so a benchmark that keeps eight cores busy is not judged by its own
+    eight; what is left is the **other load**. The run is **noisy** where the other load's mean or
+    maximum went over the threshold (the maximum of a damped average is at least its mean, so the
+    rule is the maximum; the mean is named where it is over too), where it started at the end of its
+    wait, or where the load was never read. Otherwise it is quiet. The verdict is an ended job's WHY
+    (`noisy: other load mean 9.1 > 6`, `quiet: other load max 2.1, at most 6`), the end of `run`'s and
+    `status <id>`'s line, and the last line of its log: `marshal: load during run min/mean/max =
+    3.1/7.9/11.2 (other load mean/max 1.2/2.0, threshold 6); quiet`. A job that runs more threads
+    than it has cores counts the excess as other load.
+  - *Restarts.* The run's record is in the saved state and survives a restart; the wait at the gate
+    does not, and starts afresh.
 - **Pressure versus reservations.** Accounting may say yes while the live check says no, when
   something outside marshal holds memory. The job then waits as `blocked (machine: 6G free)`.
   Preemption for it counts its victims' measured memory as freed.
@@ -611,7 +660,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `--landing` | drop: unknown option (section 9) | replaced by `--critical`; the CLAUDE.md lines are updated with the release |
 | `--quick`, `--quick-anyway` | drop: unknown option (section 9) | a short job fits by memory like any other; the lane admitted by guessed duration outside the budget |
 | `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
-| `--quiet-load` | drop: refused | waiting on load outside marshal blocks every job behind it, for a reason marshal cannot control |
+| `--quiet-load`, `--quiet-wait` | **new form** (after 0.6.4), with `--exclusive` only | 0.5's open-ended wait on outside load blocked every job behind it for a reason marshal cannot control, so 0.6.0 dropped it. The new form bounds that wait (`--quiet-wait`, 10m) and then starts the job marked noisy, and it records the run's load so a benchmark says whether it can be trusted (3.4, I3, I4) |
 | `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
 | `--units`, `--units-exact` | drop: unknown option (section 9) | CPU is a soft share by level, never admission |
 | `--mem` | change: the reservation exactly, for this job | still learned from; one meaning instead of a "ceiling" |
@@ -645,7 +694,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `version`, `daemon` | keep | `version` also shows the platform and containment mode |
 | take-slot sharing | keep, adapted | take-slot runs are measured live (their pids are in `slot-units/`) and charged `max(measured, default_mem)`; marshal's jobs write their learned cores as units; waiters rank as normal by arrival; critical jobs take `land.lock` |
 | config `units`, `raise_after`, `drain_after`, `low_promote_after`, `load_wait`, `deadline_margin` | drop | an unknown key is a config error (section 9) |
-| config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind` |
+| config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind`; `quiet_settle` 30s (after 0.6.4, 3.4) |
 
 **Kinds kept and redefined; job types dropped.**
 
@@ -679,10 +728,11 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 - **Events.** 0.6 writes a new `events.jsonl` under a new name. The 0.5 log is left on disk,
   unread.
 - **CLI.** A removed option or command (`--landing`, `--quick`, `--quick-anyway`, `--units`,
-  `--units-exact`, `--exclusive`'s lane, `--retries`, `--quiet-load`, `train`, `run-type`, the job
-  types) is an ordinary unknown option or command: exit 2 and a pointer to `marshal --help`. There
+  `--units-exact`, `--exclusive`'s lane, `--retries`, `train`, `run-type`, the job types) is an
+  ordinary unknown option or command: exit 2 and a pointer to `marshal --help`. There
   are no aliases, no accepted-and-ignored flags, and no removal messages. Where a 0.5 option kept
-  its name with a new meaning (`--kind`), only the new meaning exists.
+  its name with a new meaning (`--kind`), only the new meaning exists. `--quiet-load` came back after
+  0.6.4 in a new, bounded form (3.4), and 0.5's form of it is not accepted.
 - **Config.** An unknown key in `config.json` is an error naming the key, as any bad config is.
 - **Code and tests.** The old daemon and every module only it used are deleted when the new daemon
   lands, with their tests. Kept modules (logs, `grep`, `tail`, `top`'s rendering, the remote API,

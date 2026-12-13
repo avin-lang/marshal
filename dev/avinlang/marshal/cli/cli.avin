@@ -19,6 +19,7 @@ import dev.avinlang.marshal
 import dev.avinlang.marshal.daemon
 import dev.avinlang.marshal.learn
 import dev.avinlang.marshal.ledger
+import dev.avinlang.marshal.platform
 import dev.avinlang.marshal.platform.Native
 import dev.avinlang.marshal.protocol
 import dev.avinlang.marshal.protocol.{JobView, Reply, Request, Spec, StatusView}
@@ -134,7 +135,12 @@ Options of submit and run:
   --description <text>    a note for people about this run: one line of at most 80 characters
   --mem <size>      the memory it reserves, exactly, such as 20G (default: learned; 8G until then)
   --exclusive       reserve the whole budget: start once nothing runs, and nothing beside it
-  --external        its work runs outside its own processes (docker run, a VM): it reserves exactly
+  --quiet-load <n>  with --exclusive, for a benchmark: once it would start, wait until the 1-minute
+                    load average has stayed under n for 30s (auto: one per performance core);
+                    the jobs behind it wait too. Its run's load is recorded, and the run marked
+                    noisy where other load went over n
+  --quiet-wait <t>  the longest --quiet-load waits (default 10m); then it starts, marked noisy
+  --external       its work runs outside its own processes (docker run, a VM): it reserves exactly
                     --mem, which it must give, and is never learned from
   --deadline <t>    stop it after t: minutes, or 90s, 30m, 2h (default: learned from its runs, 2h
                     until then)
@@ -273,6 +279,8 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
   var runDir = dir
   var after: Vector[long] = []
   var afterMode = ""
+  var quietLoad: long = 0
+  var quietWaitMs: long = 0
   var i = 0
   val value = (name: string) ->
     if i + 1 >= args.length then Err(s"$name needs a value") else Ok(args(i + 1))
@@ -309,6 +317,16 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
         val v = value(word)?
         quietMs = marshal.parseDeadline(v).okOr(s"--quiet-timeout is a time such as 90s, 30m or 2h, not `$v`")?
         i += 1
+      "--quiet-load" ->
+        val v = value(word)?
+        quietLoad = marshal.parseQuietLoad(v, platform.perfCores(), Native.machine().cpus).okOr(
+          s"--quiet-load is auto or a load above 0, such as 6, not `$v`"
+        )?
+        i += 1
+      "--quiet-wait" ->
+        val v = value(word)?
+        quietWaitMs = marshal.parseDeadline(v).okOr(s"--quiet-wait is a time such as 90s, 10m or 1h, not `$v`")?
+        i += 1
       "--dir" ->
         val v = value(word)?
         runDir = if v.startsWith("/") then v else dir + "/" + v
@@ -326,6 +344,7 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
   val argv = args.drop(i + 1)
   if i >= args.length || argv.isEmpty then return Err("give the command after --")
   for why in marshal.externalRefusal(external, mem >= 0).toList do return Err(why)
+  for why in marshal.quietRefusal(quietLoad, quietWaitMs, exclusive).toList do return Err(why)
   Ok(
     Spec(
       argv,
@@ -342,7 +361,9 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
       deadlineMs,
       quietMs,
       after,
-      afterMode == "any"
+      afterMode == "any",
+      quietLoad,
+      quietWaitMs
     )
   )
 
@@ -392,7 +413,9 @@ withPlace(s: Spec, place: string) -> Spec =
     s.deadlineMs,
     s.quietMs,
     s.after,
-    s.afterAny
+    s.afterAny,
+    s.quietLoad,
+    s.quietWaitMs
   )
 
 // Waits for job `id`, prints its result line and answers its exit status. A connection that drops
@@ -419,7 +442,8 @@ resultLine(j: JobView) -> string
     "lost" -> "was lost with its daemon"
     "cancelled" -> "was cancelled: a job it waited for did not succeed"
     other -> other
-  s"job ${j.id} $how$ran"
+  val load = j.load.filter(l -> l.verdict.nonEmpty).map(l -> s" (${l.verdict})").getOrElse("")
+  s"job ${j.id} $how$ran$load"
 
 // ---- listing ----
 
@@ -570,9 +594,17 @@ takeSlotLine(t: TakeSlotView) -> string
 // One job's state, as `status <id>` prints it.
 jobStatus(j: JobView) -> string = j.state match
   "ended" -> resultLine(j)
-  "running" -> s"job ${j.id} running${if j.borrower then " (borrowing)" else ""}"
+  "running" -> s"job ${j.id} running${if j.borrower then " (borrowing)" else ""}${runningLoad(j)}"
   "stopping" -> s"job ${j.id} stopping"
   other -> s"job ${j.id} $other${if j.why.nonEmpty then s" (${j.why})" else ""}"
+
+// A running `--quiet-load` job's load so far, as `status <id>` adds it: `; load mean/max 3.1/4.2
+// (other 0.4/1.0) against 6`; "" for any other job, or before the load is sampled.
+runningLoad(j: JobView) -> string = j.load.filter(l -> l.samples > 0).map(
+  l -> s"; load mean/max ${marshal.formatCores(l.mean)}/${marshal.formatCores(l.max)} (other ${marshal.formatCores(
+    l.otherMean
+  )}/${marshal.formatCores(l.otherMax)}) against ${marshal.formatCores(l.threshold)}"
+).getOrElse("")
 
 // ---- kill, reserve ----
 

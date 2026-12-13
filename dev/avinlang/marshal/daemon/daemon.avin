@@ -51,7 +51,8 @@ import dev.avinlang.marshal.protocol.{Amend, Rerun, Polite, Kinds}
 import dev.avinlang.marshal.ledger
 import dev.avinlang.marshal.remote
 import dev.avinlang.marshal.sched
-import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Unnominate, Evict}
+import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Unnominate, Evict, AwaitQuiet}
+import dev.avinlang.marshal.{GateVerdict, QuietGate}
 import dev.avinlang.marshal.takeslot
 import dev.avinlang.marshal.protocol.{HolderView, TakeSlotView}
 
@@ -72,7 +73,10 @@ data Message
     reading: MemoryReading,
     diskFree: long,
     // take-slot's live runs: pid and the bytes its tree uses
-    outside: Vector[(long, long)] = []
+    outside: Vector[(long, long)] = [],
+    // the 1-minute load average in hundredths, read only while a `--quiet-load` job waits at its gate
+    // or runs: -2 not read, -1 unreadable
+    load: long = -2
   )
   // a connection has written a reply
   Written
@@ -182,8 +186,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     FromClient(request, reply) -> answer(request, reply)
     Exit(id, pid, status, cpuMs) -> exited(id, pid, status, cpuMs)
     Tick -> tick()
-    Measured(at, sizes, cpu, groups, r, disk, outside) ->
+    Measured(at, sizes, cpu, groups, r, disk, outside, load) ->
       measured(at, sizes, cpu, groups, r, disk)
+      measuredLoad(at, load)
       measuredOutside(at, outside)
       tidyProcesses()
     Written ->
@@ -380,6 +385,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     if spec.kind.nonEmpty then for why in learn.kindRefusal(spec.kind).toList do return Failed(why)
     if spec.owner.nonEmpty then for why in learn.ownerRefusal(spec.owner).toList do return Failed(why)
     for why in marshal.externalRefusal(spec.external, spec.mem >= 0).toList do return Failed(why)
+    for why in marshal.quietRefusal(spec.quietLoad, spec.quietWaitMs, spec.exclusive).toList do return Failed(why)
     if spec.mem > config.budget
       return Failed(
         s"--mem ${marshal.roundSize(spec.mem)} is more than the memory budget, ${marshal.roundSize(config.budget)}"
@@ -447,6 +453,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val _ = fs.writeText(j.log, marshal.logHeader(j.id, j.owner, j.spec.dir))
     else
       val _ = fs.appendText(j.log, s"marshal: job ${j.id} starts again, after it was ${lastStop(j)}\n")
+    // a `--quiet-load` job's run record starts with how its wait at the gate ended
+    if j.spec.quietLoad > 0
+      val waited = if j.gate.since > 0 then t - j.gate.since else 0
+      j.load = marshal.runStarted(j.spec.quietLoad, quietWaitOf(j.spec), waited, gateOf(j, t), t)
+      val _ = fs.appendText(j.log, marshal.loadStartLine(j.load, j.gate))
+      j.gate = QuietGate()
     var command = program.inDir(j.spec.dir)
     if j.spec.env.nonEmpty then command = command.withEnvironment(j.spec.env)
     command = command.withEnv("MARSHAL_JOB", j.id.toString()).withEnv("MARSHAL_HOME", home).appendTo(
@@ -602,6 +614,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.code = code
     j.endedAt = now()
     j.why = ""
+    // a `--quiet-load` run's verdict is its WHY from here on, and its log's last line
+    if ran && j.spec.quietLoad > 0 && j.load.start.nonEmpty
+      j.why = marshal.loadVerdict(j.load)
+      val _ = fs.appendText(j.log, marshal.loadLogLine(j.load))
     nominations = nominations.filter(n -> n.id != j.id)
     val name = if outcome == learn.Exited || outcome == learn.Signalled then "finished" else outcome
     record(
@@ -647,7 +663,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val shared = slots
     val events = self.events
     val home = self.home
+    val wantLoad = jobs.values.exists(j -> atGate(j) || (j.state == "running" && j.spec.quietLoad > 0))
     spawn(() ->
+      val load = if wantLoad then marshal.readLoad() else long(-2)
       val table = marshal.processTimes()
       val outside = shared.map(d -> d.holders(ours)).getOrElse([]).map(
         pid -> (pid, marshal.residentOf(takeslot.treeOf(table, pid), p -> Native.footprint(p)))
@@ -664,7 +682,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         groups += (id, tree.groups)
       val r = marshal.readMemory()
       val disk = marshal.diskFree(dirs).getOrElse(-1)
-      events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk, outside)))
+      events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk, outside, load)))
 
   // After a sample at `at`: a job sizing itself by measurement whose peak has held still for the
   // settle window settles, and from then on holds what it was measured using (design 3.5, 3.6); the
@@ -696,6 +714,42 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   measuredOutside(at: long, found: Vector[(long, long)])
     val before = outside
     outside = found.map(f -> (f.0, before.find(o -> o.0 == f.0).map(o -> o.1).getOrElse(at), f.1))
+
+  // ---- --quiet-load (quietload.avin) ----
+
+  // After a measurement at `at` that read the load (`load`, -1 unreadable; -2 not read): each job
+  // waiting at its quiet gate counts it towards quiet, and each running `--quiet-load` job adds it to
+  // its run's record, beside the cores the job itself kept busy.
+  measuredLoad(at: long, load: long)
+    if load == -2 then return
+    for j in jobs.values.toVector
+      if atGate(j)
+        j.gate = marshal.gateSampled(j.gate, at, load, j.spec.quietLoad)
+      elif j.state == "running" && j.spec.quietLoad > 0 && j.load.start.nonEmpty
+        j.load = marshal.loadSampled(j.load, at, load, j.meter.now)
+        dirty = true
+
+  // What job `j`'s quiet gate says at `t`.
+  gateOf(j: Job, t: long) -> GateVerdict =
+    marshal.gateVerdict(j.gate, t, config.quietSettleMs, quietWaitOf(j.spec))
+
+  // Whether job `j`'s quiet gate is shut at `t`: it is a `--quiet-load` job that has not reached the
+  // gate, or waits at it still.
+  gateShut(j: Job, t: long) -> bool = j.spec.quietLoad > 0 && !marshal.gateOpen(gateOf(j, t))
+
+  // After a pass at `t` that found the jobs in `awaited` at their gates: each reaches it if it had
+  // not, and a job that left its gate (something of marshal's or take-slot's runs, or it was held or
+  // the queue paused) waits afresh when it comes back, so its longest wait is one stretch of waiting.
+  tendGates(t: long, awaited: Vector[long])
+    val busy = jobs.values.exists(x -> alive(x.state)) || outside.nonEmpty
+    for j in jobs.values.toVector
+      if awaited.contains(j.id)
+        if j.gate.since == 0
+          j.gate = marshal.gateReached(j.gate, t)
+          dirty = true
+      elif atGate(j) && (busy || holdsAll() || j.state != "queued")
+        j.gate = QuietGate()
+        dirty = true
 
   measured(
       at: long,
@@ -790,7 +844,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val r = schedReading()
     val res = standing()
     val queued = jobs.values.filter(j -> notStarted(j.state)).map(
-      j -> schedJob(j, holdsAll())
+      j -> schedJob(j, holdsAll(), gateShut(j, t))
     ).toVector ++ schedWaiters()
     val running = schedRunningAll()
     val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
@@ -805,6 +859,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       res.map(v -> sched.Reservation(v.owner, v.since))
     )
     val victims = MutableMap[long, Vector[long]]()
+    val awaited = Buffer[long]()
     for a in actions
       a match
         Start(id, borrower) -> start(jobs(id), borrower)
@@ -820,6 +875,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         Evict(id) ->
           evictAfter = t + config.evictIntervalMs
           stopJob(jobs(id), learn.Evicted, config.preemptGraceMs)
+        AwaitQuiet(id) -> awaited += id
+    tendGates(t, awaited.toVector)
     shareSlots()
     explain(cfg, r, res)
     checkMoments()
@@ -928,7 +985,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         continue
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
-      val why = whyOf(
+      val said = whyOf(
         sj,
         j.state,
         if j.state == "waiting" then firstAfter else None,
@@ -942,6 +999,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         res.map(v -> v.owner),
         cfg.budget < config.budget
       )
+      // a job that would start but waits at its quiet gate says how its wait stands
+      val t = now()
+      val why = if said == "starting" && atGate(j)
+        marshal.gateWhy(j.gate, t, j.spec.quietLoad, config.quietSettleMs, quietWaitOf(j.spec))
+      else said
       if why != j.why
         val kind = whyKind(why)
         val changed = kind != whyKind(j.why)

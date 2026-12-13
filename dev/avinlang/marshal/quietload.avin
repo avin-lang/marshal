@@ -1,0 +1,273 @@
+module dev.avinlang.marshal
+
+// `--quiet-load`: a benchmark's bounded wait for a quiet machine, and the load its run saw.
+//
+// `--exclusive` keeps marshal's other jobs away, but it cannot see load from outside marshal (a bare
+// build, an IDE, an indexer, a browser). A `--quiet-load` job, once it would otherwise start, waits
+// at the quiet gate until the 1-minute load average has stayed under its threshold for the settle
+// period (`quiet_settle`, 30s), and no longer than its quiet wait (`--quiet-wait`, 10m): then it starts
+// anyway, and its run is marked noisy. While it waits it holds back every job after it, which would
+// only add load; the wait is what bounds that stall.
+//
+// During the run the load is sampled at every measurement. What the job itself adds to the load
+// average is taken away by damping its own busy cores the way the kernel damps the load average (a
+// one-minute exponential average), so a benchmark that keeps eight cores busy is not judged by its
+// own eight. The run is noisy where that other load went over the threshold (its maximum, which is at
+// least its mean), where it started at the end of its wait without quiet, or where the load could not
+// be read at all.
+//
+// Loads are hundredths of a load (`Centi`), as cores are.
+import avin.fs
+import avin.math
+import avin.process
+import dev.avinlang.json.{JsonDecoder, JsonEncoder}
+import dev.avinlang.marshal.platform.{Native, Platform}
+import dev.avinlang.marshal.protocol.LoadView
+
+// How long the load must stay under the threshold before a waiting job starts. The 1-minute load
+// average is itself an exponential average over about a minute, so half of that below the line
+// means the machine has gone quiet, not that a gap between two compile steps went past; every second
+// more is a second the queue behind the job stands still.
+val QuietSettleMs: long = 30000
+
+// The longest a job waits for quiet when `--quiet-wait` gives none.
+val QuietWaitMs: long = 600000
+
+// The time constant of the kernel's 1-minute load average, which the job's own cores are damped by.
+val OwnLoadTauMs: long = 60000
+
+// The threshold `auto` gives a machine with `perfCores` performance cores and `cpus` logical
+// processors (each 0 where unknown), in hundredths: one load per performance core, or, where the
+// kernel names no performance cores, half the processors; at least 2. A benchmark runs on the
+// performance cores, macOS keeps its background work on the efficiency cores, and an idle Mac's load
+// sits at about 2 to 4 from its own daemons: a line at the performance cores is well above that idle
+// load and well below the 16 to 26 that made benchmarks worthless.
+autoThreshold(perfCores: int, cpus: int) -> long
+  val cores: long = if perfCores > 0 then long(perfCores) elif cpus > 0 then long(cpus) / 2 else 0
+  (if cores > 2 then cores else 2) * Centi
+
+// `--quiet-load`'s value: `auto` (`autoThreshold`) or a load above 0 such as `6` or `4.5`, in
+// hundredths; None for anything else.
+parseQuietLoad(text: string, perfCores: int, cpus: int) -> Option[long]
+  if text == "auto" then return Some(autoThreshold(perfCores, cpus))
+  if text.isEmpty || !text.chars.forall(c -> '0' <= c <= '9' || c == '.') then return None
+  val x = text.toRealOption()?
+  if !(0.0 < x <= 100000.0) then return None
+  val centi = long(x * real(Centi) + 0.5)
+  if centi > 0 then Some(centi) else None
+
+// Why a job with the threshold `quietLoad` (hundredths, 0 for none) and the longest wait
+// `quietWaitMs` (0 for the default) cannot be submitted, if it cannot. `--quiet-load` needs
+// `--exclusive`: waiting for quiet is for a benchmark, and only an exclusive job keeps marshal's own
+// jobs from adding the load it waited out; `--quiet-wait` needs `--quiet-load`.
+quietRefusal(quietLoad: long, quietWaitMs: long, exclusive: bool) -> Option[string]
+  if quietLoad < 0 then return Some("--quiet-load is auto or a load above 0, such as 6")
+  if quietWaitMs < 0 then return Some("--quiet-wait is a time such as 90s, 10m or 1h")
+  if quietWaitMs > 0 && quietLoad == 0 then return Some(
+    "--quiet-wait is the longest wait for --quiet-load; give --quiet-load too"
+  )
+  if quietLoad > 0 && !exclusive then return Some(
+    "--quiet-load needs --exclusive: only an exclusive job keeps marshal's other jobs from adding load"
+  )
+  None
+
+// The 1-minute load average now, in hundredths; -1 where it cannot be read. A test names a file
+// holding the load as a number instead (`$MARSHAL_TEST_LOAD`); a file that cannot be read is no
+// reading.
+readLoad(p: Platform = Native) -> long = process.env("MARSHAL_TEST_LOAD") match
+  Some(file) if file.nonEmpty -> fs.readText(file).ok.map(t -> loadOf(t.trim)).getOrElse(-1)
+  _ -> p.loadAverage().headOption.map(x -> centiLoad(x)).getOrElse(-1)
+
+// A load written as a number, in hundredths; -1 for text that is not a load.
+loadOf(text: string) -> long = text.toRealOption().map(x -> centiLoad(x)).getOrElse(-1)
+
+private centiLoad(x: real) -> long = if 0.0 <= x <= 1000000.0 then long(x * real(Centi) + 0.5) else -1
+
+// ---- the gate ----
+
+// A queued job's wait at the quiet gate: `since` when a pass first found it would start (0: not at
+// the gate), `quietSince` since when the load has stayed under its threshold (0: it has not), and
+// `load` the load last read there (-2 none read yet, -1 unreadable).
+data QuietGate(since: long = 0, quietSince: long = 0, load: long = -2)
+
+// What the gate says: wait; open because the load has been quiet for the settle period; open because
+// the load cannot be read (a guard that cannot read the machine never holds the queue on a guess);
+// open because the longest wait is over.
+data GateVerdict
+  GateWaiting
+  GateQuiet
+  GateUnread
+  GateGaveUp
+
+// Whether verdict `v` lets the job start.
+gateOpen(v: GateVerdict) -> bool = v match
+  GateWaiting -> false
+  _ -> true
+
+// A job reaching the gate at `at`; one already at it keeps its wait.
+gateReached(g: QuietGate, at: long) -> QuietGate = if g.since > 0 then g else QuietGate(at, 0, -2)
+
+// The gate after the load `load` (-1 unread) was read at `at`, against `threshold`: a load at or over
+// it starts the settle period afresh. A gate the job has not reached reads nothing.
+gateSampled(g: QuietGate, at: long, load: long, threshold: long) -> QuietGate
+  if g.since == 0 then return g
+  val under = load >= 0 && load < threshold
+  val from = if !under then long(0) elif g.quietSince > 0 then g.quietSince elif at > g.since then at else g.since
+  QuietGate(g.since, from, load)
+
+// What gate `g` says at `now`, with the settle period `settleMs` and the longest wait `waitMs`.
+gateVerdict(g: QuietGate, now: long, settleMs: long, waitMs: long) -> GateVerdict
+  if g.since == 0 then return GateWaiting
+  if g.load == -1 then return GateUnread
+  if g.quietSince > 0 && now - g.quietSince >= settleMs then return GateQuiet
+  if now - g.since >= waitMs then return GateGaveUp
+  GateWaiting
+
+// The WHY of a job waiting at gate `g` at `now`: `waiting for quiet (load 18.2 > 6, 3m of 10m)`.
+gateWhy(g: QuietGate, now: long, threshold: long, settleMs: long, waitMs: long) -> string
+  val waited = s"${shortTime(now - g.since)} of ${shortTime(waitMs)}"
+  if g.load < 0 then return s"waiting for quiet (load not read yet, $waited)"
+  val t = formatCores(threshold)
+  if g.quietSince > 0
+    return s"waiting for quiet (load ${formatCores(g.load)} < $t for ${shortTime(now - g.quietSince)} of ${shortTime(settleMs)}, $waited)"
+  val op = if g.load > threshold then ">" else "="
+  s"waiting for quiet (load ${formatCores(g.load)} $op $t, $waited)"
+
+// ---- the run ----
+
+// A `--quiet-load` job's latest run as sampled: its `threshold` and longest wait `waitMs`, how long
+// it waited (`waitedMs`) and how it started (`start`: `quiet`, `late` at the end of its wait, or
+// `unread`); the last sample's instant `at`; over `samples` readings the load's `min` (-1 none),
+// `sum` and `max`, and the load other than its own (`otherSum`, `otherMax`); and `own`, its busy
+// cores damped as the load average is, in `OwnScale`ths of a hundredth, fine enough that rounding at
+// each sample never stalls it short of what it approaches.
+data LoadRun(
+    threshold: long = 0,
+    waitMs: long = 0,
+    waitedMs: long = 0,
+    start: string = "",
+    at: long = 0,
+    samples: long = 0,
+    min: long = -1,
+    sum: long = 0,
+    max: long = -1,
+    otherSum: long = 0,
+    otherMax: long = -1,
+    own: long = 0
+) derives JsonEncoder, JsonDecoder
+
+val OwnScale: long = 100
+
+// The start word a gate's verdict gives a run.
+startOf(v: GateVerdict) -> string = v match
+  GateGaveUp -> "late"
+  GateUnread -> "unread"
+  _ -> "quiet"
+
+// A run starting at `at` after waiting `waitedMs`, as gate verdict `v` let it.
+runStarted(threshold: long, waitMs: long, waitedMs: long, v: GateVerdict, at: long) -> LoadRun =
+  LoadRun(threshold, waitMs, waitedMs, startOf(v), at)
+
+// Run `r` after a sample at `at`: the load `load` (-1 unread) while the job kept `cores` busy
+// (hundredths, below 0 unmeasured). Its own load is damped over the time since the last sample as the
+// kernel damps the load average, and what is left of the load is other work's.
+loadSampled(r: LoadRun, at: long, load: long, cores: long) -> LoadRun
+  if at <= r.at then return r
+  val keep = math.exp(-real(at - r.at) / real(OwnLoadTauMs))
+  val busy: long = if cores > 0 then cores else 0
+  val own = long(real(r.own) * keep + real(busy * OwnScale) * (1.0 - keep) + 0.5)
+  if load < 0
+    return LoadRun(
+      r.threshold,
+      r.waitMs,
+      r.waitedMs,
+      r.start,
+      at,
+      r.samples,
+      r.min,
+      r.sum,
+      r.max,
+      r.otherSum,
+      r.otherMax,
+      own
+    )
+  val ownLoad = (own + OwnScale / 2) / OwnScale
+  val other: long = if load > ownLoad then load - ownLoad else 0
+  LoadRun(
+    r.threshold,
+    r.waitMs,
+    r.waitedMs,
+    r.start,
+    at,
+    r.samples + 1,
+    if r.min < 0 || load < r.min then load else r.min,
+    r.sum + load,
+    if load > r.max then load else r.max,
+    r.otherSum + other,
+    if other > r.otherMax then other else r.otherMax,
+    own
+  )
+
+// The mean of the load and of the other load over run `r`, -1 unsampled.
+loadMean(r: LoadRun) -> long = if r.samples == 0 then -1 else (r.sum + r.samples / 2) / r.samples
+otherMean(r: LoadRun) -> long = if r.samples == 0 then -1 else (r.otherSum + r.samples / 2) / r.samples
+
+// Whether run `r` was noisy (`loadVerdict`).
+noisy(r: LoadRun) -> bool = loadVerdict(r).startsWith("noisy")
+
+// Run `r`'s verdict: noisy where it started at the end of its wait, where no load was read, or where
+// the other load's mean or maximum went over the threshold (the mean is named where it did, since the
+// maximum always does then too); quiet otherwise.
+loadVerdict(r: LoadRun) -> string
+  if r.start == "late" then return s"noisy: started after the ${shortTime(r.waitMs)} quiet wait"
+  if r.samples == 0 then return "noisy: load unread"
+  val t = formatCores(r.threshold)
+  val mean = otherMean(r)
+  if mean > r.threshold then return s"noisy: other load mean ${formatCores(mean)} > $t"
+  if r.otherMax > r.threshold then return s"noisy: other load max ${formatCores(r.otherMax)} > $t"
+  s"quiet: other load max ${formatCores(r.otherMax)}, at most $t"
+
+// The line appended to the job's log as its run ends.
+loadLogLine(r: LoadRun) -> string
+  val verdict = loadVerdict(r)
+  if r.samples == 0 then return s"marshal: load during run unread; $verdict\n"
+  val loads = s"${formatCores(r.min)}/${formatCores(loadMean(r))}/${formatCores(r.max)}"
+  val other = s"${formatCores(otherMean(r))}/${formatCores(r.otherMax)}"
+  s"marshal: load during run min/mean/max = $loads (other load mean/max $other, threshold ${formatCores(r.threshold)}); $verdict\n"
+
+// The line appended to the job's log as it starts, after the gate `g` let it: how long it waited and
+// why it went.
+loadStartLine(r: LoadRun, g: QuietGate) -> string
+  val t = formatCores(r.threshold)
+  r.start match
+    "late" ->
+      val last = if g.load >= 0 then s" (load ${formatCores(g.load)})" else ""
+      s"marshal: starting without quiet: the load did not stay under $t for the whole ${shortTime(r.waitMs)} quiet wait$last\n"
+    "unread" -> "marshal: starting without a quiet check: the load average cannot be read\n"
+    _ -> s"marshal: quiet after waiting ${shortTime(r.waitedMs)} (load ${formatCores(g.load)}, under $t)\n"
+
+// Run `r` as a client sees it, its verdict given once `ended`.
+loadView(r: LoadRun, ended: bool) -> LoadView =
+  LoadView(
+    r.threshold,
+    r.waitMs,
+    r.waitedMs,
+    r.start == "late",
+    r.samples,
+    r.min,
+    loadMean(r),
+    r.max,
+    otherMean(r),
+    r.otherMax,
+    ended && noisy(r),
+    if ended then loadVerdict(r) else ""
+  )
+
+// A length of time for a WHY: `45s`, `3m`, `3m12s`, `1h05m`.
+shortTime(ms: long) -> string
+  val s = (if ms > 0 then ms else 0) / 1000
+  if s < 60 then return s"${s}s"
+  if s < 3600 then return if s % 60 == 0 then s"${s / 60}m" else s"${s / 60}m${pad2(s % 60)}s"
+  s"${s / 3600}h${pad2(s / 60 % 60)}m"
+
+private pad2(n: long) -> string = if n < 10 then s"0$n" else n.toString()
