@@ -1,0 +1,48 @@
+module tests
+
+// A process that has ended and waits for its parent is not alive: take-slot's liveness check says so,
+// and the daemon reaps such children it has no job for, by pid, leaving a tracked job's status alone.
+import avin.process
+import avin.process.Command
+import avin.threads
+import avin.time.millis
+import dev.avinlang.marshal.platform.Native
+import dev.avinlang.marshal
+import dev.avinlang.marshal.takeslot
+
+// A child of this process that has ended and been left unwaited for: a zombie; answers its pid.
+private zombie() -> long
+  val child = Command("true").start().ok.get
+  val pid = child.pid()
+  val _ = child.detach()
+  assert(within(10000, () -> Native.isZombie(pid)), "the child became a zombie")
+  pid
+
+@test("zombie: it answers kill -0 but is not alive, and a process that runs, or none, is not a zombie")
+zombieIsNotAlive()
+  val pid = zombie()
+  assert(process.signal(pid, 0).isOk, "kill -0 still reaches a zombie")
+  assert(Native.isZombie(pid))
+  assert(!takeslot.alive(pid))
+  assert(takeslot.alive(process.pid()))
+  assert(!Native.isZombie(process.pid()))
+  assert(!Native.isZombie(NoProcess))
+  assert(!Native.isZombie(0))
+  assert(!takeslot.alive(NoProcess))
+  assert(Native.zombieChildren(process.pid()).contains(pid))
+  assert(process.tryWaitPid(pid).isOk, "cleans up")
+  assert(!Native.isZombie(pid))
+
+@test("reap: an untracked zombie is reaped by its pid, a tracked one is left for its waiter")
+reapsOnlyUntracked()
+  val loose = zombie()
+  val tracked = zombie()
+  assertEq(marshal.reapUntracked([loose, tracked], [tracked]), [loose])
+  assertEq(process.tryWaitPid(loose).isErr, true)
+  assert(Native.isZombie(tracked), "the tracked job's status is still there to be waited for")
+  assert(process.tryWaitPid(tracked).isOk)
+
+@test("reap: nothing to reap, and a pid that is not this process's child, reap nothing")
+reapsNothing()
+  assertEq(marshal.reapUntracked([], []), [])
+  assertEq(marshal.reapUntracked([NoProcess], []), [])

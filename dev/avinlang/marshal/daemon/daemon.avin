@@ -103,7 +103,10 @@ private now() -> long = time.now().epochMillis
 
 // The state file's text as it is saved. For the tests, `$MARSHAL_TEST_SAVE_RENAME` (`field=other`)
 // writes every `field` as `other`, as a version whose fields differ from this one's would.
+// `$MARSHAL_TEST_SAVE_NOT_JSON` saves text that is not JSON at all, which a resumed daemon sets aside
+// and starts without a job, leaving its running children untracked.
 private savedText(text: string) -> string
+  if process.env("MARSHAL_TEST_SAVE_NOT_JSON").isDefined then return "not json"
   val rename = process.env("MARSHAL_TEST_SAVE_RENAME").getOrElse("")
   val eq = rename.indexOf("=")
   if eq <= 0 then return text
@@ -182,6 +185,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     Measured(at, sizes, cpu, groups, r, disk, outside) ->
       measured(at, sizes, cpu, groups, r, disk)
       measuredOutside(at, outside)
+      tidyProcesses()
     Written ->
       for program in execAfter.toList do become(program)
       if leaving then leave()
@@ -482,7 +486,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       process.waitPidCpu(pid) match
         Ok((status, cpu)) -> events.send(Exit(id, pid, Ok(status), cpu.total.toMillis))
         Err(e) ->
-          while process.signal(pid, 0).isOk do threads.sleep(millis(1000))
+          while takeslot.alive(pid) do threads.sleep(millis(1000))
           events.send(Exit(id, pid, Err(e), -1)))
 
   // Ends running job `j` for `why` (`preempted`, `evicted`, `killed`): SIGTERM to its whole tree, and
@@ -665,6 +669,19 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   // take-slot's live runs as measured at `at` (pid, bytes): a run seen before keeps its arrival, one
   // not found any more has ended and is charged no longer.
+  // After each measurement: the daemon's ended children that no job accounts for are reaped (by pid,
+  // so a running job's status stays for the thread waiting on it), and take-slot's units files that
+  // count no run (a dead or ended pid, or a process of the daemon's that is no running job) are removed.
+  tidyProcesses()
+    val live = jobs.values.filter(j -> alive(j.state) && j.pid > 0).map(j -> j.pid).toVector
+    for pid in marshal.reapUntracked(Native.zombieChildren(process.pid()), live)
+      eprintln(s"marshal: reaped untracked child $pid")
+      recordRaw("reaped_untracked", [("pid", Json.num(pid))])
+    for d in slots.toList
+      d.lock()
+      d.sweep(live)
+      d.unlock()
+
   measuredOutside(at: long, found: Vector[(long, long)])
     val before = outside
     outside = found.map(f -> (f.0, before.find(o -> o.0 == f.0).map(o -> o.1).getOrElse(at), f.1))
@@ -1043,7 +1060,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       j.meter = marshal.resumedMeter(t, j.cores, 0)
       j.sampledAt = t
       j.quiet = marshal.quietStart(fs.size(j.log).getOrElse(0), t)
-      if j.pid <= 0 || (!mine && process.signal(j.pid, 0).isErr)
+      if j.pid <= 0 || (!mine && !takeslot.alive(j.pid))
         finish(j, "lost", 0)
         continue
       awaitExit(j.id, j.pid)

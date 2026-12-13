@@ -22,6 +22,7 @@ import avin.threads
 import avin.time.millis
 import dev.avinlang.marshal
 import dev.avinlang.marshal.GroupedCpu
+import dev.avinlang.marshal.platform.{Native, Platform}
 
 // The take-slot directory to share, if any. `MARSHAL_TAKE_SLOT_DIR` (`env`) wins over config.json's
 // `take_slot` (`configured`); empty text in either turns sharing off, and with neither nothing is
@@ -38,8 +39,9 @@ unitsFor(centi: long) -> long = if centi <= 100 then 1 else (centi + 99) / 100
 // nothing of what its runs will come to use.
 charged(measured: long, defaultMem: long) -> long = if measured > defaultMem then measured else defaultMem
 
-// Whether `pid` is a live process this program may signal: take-slot's `kill -0`.
-alive(pid: long) -> bool = pid > 0 && process.signal(pid, 0).isOk
+// Whether `pid` is a live process this program may signal: take-slot's `kill -0`, except that a
+// process that has ended and waits to be reaped (a zombie, which `kill -0` still reaches) is not alive.
+alive(pid: long, p: Platform = Native) -> bool = pid > 0 && process.signal(pid, 0).isOk && !p.isZombie(pid)
 
 // The processes of the run `pid` in the listing `table`: it, every descendant by parent pid, and
 // the members of a group one of them leads. Just `pid` where the listing has none of them.
@@ -105,12 +107,21 @@ class Dir(val dir: string, val me: long)
     val _ = fs.remove(mutex() + "/pid")
     val _ = fs.removeDir(mutex())
 
-  // The live take-slot runs holding units, by pid, leaving out marshal's own jobs (`ours`). A file of
-  // a dead pid, or one not named by a pid, is ignored.
+  // The live take-slot runs holding units, by pid, leaving out marshal's own jobs (`ours`) and every
+  // process the daemon started (a file of one was written by marshal, never by take-slot). A file of a
+  // dead or ended pid, or one not named by a pid, is ignored.
   holders(ours: Vector[long]) -> Vector[long] =
+    val children = process.children(me).getOrElse([])
     fs.listDir(held()).getOrElse([]).flatMap(name -> name.toLongOption().toList).filter(
-      pid -> !ours.contains(pid) && alive(pid)
+      pid -> !ours.contains(pid) && !children.contains(pid) && alive(pid)
     ).sorted
+
+  // Removes the units files that count no run: one of a dead or ended pid, and one marshal wrote for
+  // a process that is the daemon's child but no job of `keep`. Call with the mutex held.
+  sweep(keep: Vector[long])
+    val children = process.children(me).getOrElse([])
+    for pid in fs.listDir(held()).getOrElse([]).flatMap(name -> name.toLongOption().toList)
+      if !keep.contains(pid) && (children.contains(pid) || !alive(pid)) then unregister(pid)
 
   // take-slot's live waiters, earliest first: every ticket in `slot-waiting/` of a live pid but this
   // daemon's own. A ticket of a dead pid, or a name take-slot never makes, is ignored.

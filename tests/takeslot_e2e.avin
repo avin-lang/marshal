@@ -276,3 +276,69 @@ tsScriptWaits()
   assert(within(20000, () -> code.load() >= 0), "take-slot never took its slot")
   assertEq(code.load(), 0)
   assert(fs.exists(home + "/marker"))
+
+// A zombie child of the test, which `kill -0` reaches and `ps` shows as `Z`; answers its pid.
+tsZombie() -> long
+  val child = Command("true").start().ok.get
+  val pid = child.pid()
+  val _ = child.detach()
+  assert(
+    within(
+      10000,
+      () -> fs.exists("/bin/ps") && Command(
+        "ps",
+        "-o",
+        "stat=",
+        "-p",
+        pid.toString()
+      ).output().getOrElse("").trim.startsWith("Z")
+    ),
+    "a zombie"
+  )
+  pid
+
+@test("take-slot: the units file of a zombie is not charged, is removed, and a queued job starts")
+tsZombieNotCharged()
+  val zombie = tsZombie()
+  defer {val _ = process.tryWaitPid(zombie)}
+  val home = tsHome(h -> fs.writeText(tsSlots(h) + s"/slot-units/$zombie", "4\n").ok.get)
+  defer cleanUp(home)
+  val id = sleeper(home, "--mem", "9G")
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  assertEq(tsShare(home).holders, [])
+  assertEq(tsShare(home).charged, long(0))
+  assert(
+    m(home, "status").out.contains("take-slot: 0 runs") || !m(home, "status").out.contains("take-slot: 1 run"),
+    m(home, "status").out
+  )
+  assert(within(6000, () -> !tsHeld(home).contains(zombie.toString())), tsHeld(home).mkString(" "))
+  assertEq(m(home, "kill", id.toString()).code, 0)
+
+@test("take-slot: a units file marshal wrote for a daemon child that is no job is not charged, and is removed")
+tsOwnChildNotCharged()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val env = [("MARSHAL_TAKE_SLOT_DIR", tsSlots(home)), ("MARSHAL_TEST_SAVE_NOT_JSON", "1")]
+  fs.createDirAll(tsSlots(home) + "/slot-units").ok.get
+  val a = mWith(home, env, "submit", "--mem", "1G", "--", "sleep", "300")
+  assert(a.code == 0, a.out)
+  val id = idIn(a.out)
+  assert(reaches(home, id, "running"), "the job runs")
+  val pid = view(home, id).pid
+  assert(within(3000, () -> tsHeld(home) == [pid.toString()]), tsHeld(home).mkString(" "))
+  // the restart in place saves a state that is not JSON: the daemon starts without the job, which is still its child
+  val r = mWith(home, [("MARSHAL_TEST_RESTART_UNCHECKED", "1")], "restart")
+  assert(r.code == 0, r.out)
+  assert(within(8000, () -> tsHeld(home).isEmpty), tsHeld(home).mkString(" "))
+  assertEq(tsShare(home).holders, [])
+  assertEq(tsShare(home).charged, long(0))
+  // it ends as a zombie nobody waits for, together with a tracked job: the daemon reaps the one and
+  // says so, and the other's exit code is still recorded
+  val tracked = submitted(home, "--mem", "1G", "--", "sh", "-c", "sleep 2; exit 7")
+  assert(reaches(home, tracked, "running"), "the tracked job runs")
+  threads.sleep(millis(1500))
+  assertEq(process.signal(pid, 9).isOk, true)
+  assertEq(m(home, "wait", tracked.toString()).code, 7)
+  assertEq(view(home, tracked).code, long(7))
+  assert(logged(home, "reaped_untracked", 15000), "the untracked child was reaped")
+  assert(process.signal(pid, 0).isErr, "the child is gone, not a zombie")
