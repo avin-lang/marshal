@@ -101,6 +101,66 @@ auditBorrowedWhileFit()
   )
   assertEq(a.jumps.toVector.map(x -> x.reason), ["unexplained"])
 
+// A daemon_started event with `extra` members (a comma first).
+dstart(ts: long, resumed: bool, extra: string) -> string =
+  s"{\"ts\":$ts,\"event\":\"daemon_started\",\"resumed\":$resumed,\"budget\":${10 * Gb}$extra}"
+
+@test("audit: a job a resumed daemon did not take over is lost, and no later start jumps it")
+auditLostAcrossRestart()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 6),
+      au(1001, "submitted", 2, "queued", "normal", 6),
+      dstart(2000, true, ",\"running\":0,\"queued\":1,\"jobs\":[2]"),
+      au(2001, "submitted", 3, "queued", "normal", 1),
+      au(2002, "started", 3, "running", "normal", 1, ",\"borrower\":true")
+    ]
+  )
+  assertEq(a.lost, 1)
+  // job 1 is gone; job 2 is still tracked, so job 3 jumped only it
+  assertEq(a.jumps.toVector.map(x -> x.earlier), [2])
+  assert(audit.text(a).contains("1 jobs lost across a restart"), audit.text(a))
+
+@test("audit: an older daemon_started without ids drops every live job when it took over none")
+auditLostOldFormatZero()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 6),
+      dstart(2000, true, ",\"running\":0,\"queued\":0"),
+      au(2001, "submitted", 2, "queued", "normal", 1),
+      au(2002, "started", 2, "running", "normal", 1)
+    ]
+  )
+  assertEq(a.lost, 1)
+  assertEq(a.jumps.length, 0)
+  assertEq(a.orderProblems(), 0)
+
+@test("audit: an older daemon_started without ids that took over some jobs keeps what was live")
+auditLostOldFormatSome()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 6),
+      dstart(2000, true, ",\"running\":0,\"queued\":1"),
+      au(2001, "submitted", 2, "queued", "normal", 1),
+      au(2002, "started", 2, "running", "normal", 1)
+    ]
+  )
+  assertEq(a.lost, 0)
+  assertEq(a.jumps.length, 1)
+
+@test("audit: a daemon that did not resume lost every job live before it")
+auditLostNotResumed()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 6),
+      dstart(2000, false, ",\"running\":0,\"queued\":0,\"jobs\":[]"),
+      au(2001, "submitted", 2, "queued", "normal", 1),
+      au(2002, "started", 2, "running", "normal", 1)
+    ]
+  )
+  assertEq(a.lost, 1)
+  assertEq(a.jumps.length, 0)
+
 @test("audit: a job preempted twice is flagged, and counts as a disruption each time")
 auditDoublePreemption()
   val a = auditOf(
