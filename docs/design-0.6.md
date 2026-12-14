@@ -1,9 +1,9 @@
 # marshal 0.6.0 design record
 
 marshal keeps one machine from running out of memory while many sessions share it, and lets the
-important work go first. This record replaces every earlier decision in `docs/decisions/`: 0.5's
+important work go first. This record replaces every earlier decision record (0.3 to 0.5): 0.5's
 commands, saved state, protocol and platform code were read only to know what exists and what must
-migrate. Where this record and an older decision disagree, this record holds.
+migrate.
 
 ## 1. Purpose and invariants
 
@@ -807,6 +807,40 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
   branch arguments never could. The train's safety rules (fast-forward only, `-d` never `-D`, no
   forced worktree removal, deletion only of what landed) move into the script unchanged, along with
   its tests.
+
+**Reasons that outlived the older decision records** (for behaviour 0.6 kept as it was):
+
+- *`restart` execs in place* (`process.exec`, `daemon --resume`): only a parent learns how its
+  child ended, so the new program must be the same process to wait for the jobs by pid and record
+  their real exit status. A new process could only watch pids and would record every job as lost;
+  `stop --wait` then start waits out every job, and a separate supervisor is a second daemon to
+  install and upgrade.
+- *`grep`, `tail`, `history` and `stats` read the log files themselves* and ask the daemon nothing,
+  so they work with no daemon, after a crash and across `restart`, and a large log never goes
+  through the socket or memory whole. A line on which the regex spends its step budget ends the
+  search with exit 2: a count or match list that silently skipped a line would be wrong in a way
+  the caller cannot see.
+- *The quiet clock watches the log's size, not its mtime*: size changes exactly when the job
+  writes; an mtime can move without output (`touch`, a backup tool) and is wall-clock time, while
+  the quiet clock is monotonic.
+- *Files another process reads are written to a temporary name and renamed into place*
+  (`atomic.avin`), so a reader sees the old file or the new one, never half. A torn pid file would
+  read as a dead process and a live lock would be removed.
+- *Memory is the physical footprint* (`proc_pid_rusage`, the figure Activity Monitor shows), not
+  the resident size, which counts shared and droppable pages and misses compressed ones.
+- *The daemon raises its soft open-files limit at start*, and every job inherits it: launchd's
+  default of 256 made tests that pass in a login shell fail with `EMFILE` under marshal. One
+  place sets it, however a job is started.
+- *`wait <id> --timeout` exits 124 as `wait --until` does*, so a script has one code for "gave up
+  waiting"; `--since` with a job id is refused, not ignored, since an ended job is answered at once
+  and a silently accepted option would suggest it did something.
+- *`clean` removes only jobs that ended for good*, never a running, queued or held one, and refuses
+  an age with no unit (`--deadline`'s bare number means minutes, so "7" would be ambiguous).
+- *`top` hides the selection highlight after 5 seconds without a key and keeps the first line
+  selected as jobs arrive*, so a screen left open for hours shows the newest work, not whichever
+  job was selected when the highlight last mattered.
+- *Times in `ls`, `top`, `history` and `stats` are in the caller's local zone* (`TZ`, else the
+  host's); `--json` carries instants in milliseconds.
 
 ## 9. No migration: 0.6 starts fresh
 

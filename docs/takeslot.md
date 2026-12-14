@@ -23,7 +23,8 @@ overrides it (empty for none).
   their WHY says `land.lock held by take-slot`; other jobs are not held.
 
 `ls` and `status` show take-slot's share in one line, `take-slot: 2 runs charged 16G (measured
-3.1G); land.lock free`, and `status --json` has it under `takeSlot` (`holders` with each run's pid,
+3.1G), 1 waiting; land.lock free` (the lock reads `held by #<id>` when a marshal job holds it, or
+`held by take-slot (pid N)`), and `status --json` has it under `takeSlot` (`holders` with each run's pid,
 `measured` and `charged`; `charged` in all; `landing`, the lock holder's pid, and `landingJob`, the
 marshal job holding it). A job held back by take-slot's memory says so in its WHY: `blocked (needs
 3.0G, 2.0G free; take-slot holds 8.0G)`.
