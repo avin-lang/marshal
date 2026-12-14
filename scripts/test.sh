@@ -16,6 +16,7 @@ export AVIN="$avin"
 # unless its pid file still names a live process, which is then not this tree's to remove.
 bin="$PWD/.avin/test/marshal"
 reap() {
+    [ -z "$follower" ] || kill "$follower" 2>/dev/null
     for entry in .avin/test/homes/*; do
         [ -f "$entry" ] || continue
         home=$(sed -n 1p "$entry")
@@ -50,4 +51,21 @@ trap 'exit 143' TERM
 # And the merge train, against a stub of marshal, in throwaway repositories.
 [ -n "$STUB_ROOT" ] || sh scripts/train_test.sh || exit $?
 "$avin" build . -o .avin/test/marshal || exit $?
-MARSHAL_BIN="$bin" "$avin" test . "$@"
+# The whole report is kept in .avin/test/last.log, and each failing test (its FAIL line, with the
+# reason and output the compiler prints under it) is shown again at the end, so a single failure in
+# a long run is never lost in the scroll.
+log=.avin/test/last.log
+: > "$log"
+# A follower shows the report as it grows; it is a child of this script, ended before the summary.
+tail -f "$log" &
+follower=$!
+MARSHAL_BIN="$bin" "$avin" test . "$@" > "$log" 2>&1
+code=$?
+sleep 1
+kill "$follower" 2>/dev/null
+failing=$(grep -c '^  FAIL' "$log")
+if [ "$failing" != 0 ]; then
+    echo "--- $failing failing test(s), from $log:"
+    grep -A8 '^  FAIL' "$log"
+fi
+exit "$code"
