@@ -19,7 +19,7 @@ clock, and the e2e ones against a real daemon.
 
 - **I1 Memory fit.** No job starts unless `Σ held(running) + Σ nominated + resv(J) ≤ budget` and the
   live check (3.3) passes. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
-  now: its reservation, or, for a job without `--mem` once it has settled, twice its peak (at least
+  now: its reservation, or, for a job without `--mem` once it has settled, twice its peak, 1.1 times for a well-known kind (at least
   1G, and for a learned job at most its learned reservation) (3.6).
 - **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
 - **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
@@ -440,7 +440,9 @@ held(R)   = max(hold(R), measured(R))                       // what I1 charges
   (`settle_window`, 30s), has at least four samples, and its peak so far is above zero and no more
   than 10% above its peak three samples earlier. Until then it holds its reservation (the default,
   or what its key learned); a job whose peak is still rising keeps holding it.
-- **Settled.** From the settle point it holds twice its peak so far, at least 1G. That figure
+- **Settled.** From the settle point it holds twice its peak so far, at least 1G; for a well-known kind (its own record counts at
+  least 5 runs and its peaks are not spread-flagged, 3.5) it holds 1.1 times its peak, nothing added.
+  That figure
   follows the peak upward and never falls; the settle point is the only time a hold falls. A learned
   job's hold never goes above its learned reservation: its key's runs say it may need that much, so
   past it the job is charged what it measures (`held`), as any job over its reservation is. A

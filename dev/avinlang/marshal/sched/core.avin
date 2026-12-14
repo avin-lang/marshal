@@ -101,10 +101,12 @@ val MaxStops: int = 3
 // for the settle window (`settles`); from then on it holds `settledHold` of its peak so far, which
 // only follows the peak upward, and never more than `cap` where `cap` is above 0 (a learned job's
 // reservation: what its key's runs say it may need; 0 for a defaulted one, whose default says nothing).
+// `wellKnown`: its key has enough runs, and peaks that do not spread, for its peak to be trusted: it
+// then holds `WellKnownTenths` tenths of its peak instead of `SettledTenths` (`settledHold`).
 data Sizing
   Fixed
   Settling
-  Settled(peak: long, cap: long = 0)
+  Settled(peak: long, cap: long = 0, wellKnown: bool = false)
 
 // A running job: started at `startedAt` (the daemon's clock), using `measured` bytes now, a borrower
 // when it started while an eligible job ahead of it did not fit. `stopping` is a job already being
@@ -181,7 +183,10 @@ eligible(j: Job) -> bool = !j.held && j.ready
 
 // The least a settled job holds, and the multiple of its peak it holds above that.
 val SettledMin: long = 1024 * 1024 * 1024
-val SettledFactor: long = 2
+val SettledTenths: long = 20
+
+// The multiple of its peak, in tenths, a settled job of a well-known kind holds: 1.1 times.
+val WellKnownTenths: long = 11
 
 // The settle window's default, and how much a peak may rise over the last `SettleSamples` samples
 // while it still counts as settled: 10%.
@@ -189,14 +194,16 @@ val SettleWindowMs: long = 30000
 val SettleSamples: int = 3
 
 // The reservation running job `r` holds in the books now: its own reservation, or, once it has
-// settled, twice its peak so far and at least `SettledMin`, capped at `cap` where it has one. Since a
+// settled, twice its peak so far (1.1 times for a well-known kind) and at least `SettledMin`, capped
+// at `cap` where it has one. Since a
 // peak never falls, neither does a settled hold; it can fall only once, at the settle point.
 holding(r: Running) -> long = r.sizing match
-  Settled(_, cap) -> capped(settledHold(r.peak), cap)
+  Settled(_, cap, known) -> capped(settledHold(r.peak, known), cap)
   _ -> r.job.resv
 
-// What a settled job holds for a peak of `peak` bytes.
-settledHold(peak: long) -> long = larger(peak * SettledFactor, SettledMin)
+// What a settled job holds for a peak of `peak` bytes: of a well-known kind, 1.1 times it.
+settledHold(peak: long, wellKnown: bool = false) -> long =
+  larger(peak * (if wellKnown then WellKnownTenths else SettledTenths) / 10, SettledMin)
 
 // `bytes`, but no more than `cap` where `cap` is above 0.
 private capped(bytes: long, cap: long) -> long = if cap > 0 && bytes > cap then cap else bytes
@@ -208,13 +215,13 @@ held(r: Running) -> long = larger(holding(r), r.measured)
 // for a settled job what it held when it settled. A settled job that grows past that is the job that
 // changed, so it goes first, though its hold has followed it.
 basis(r: Running) -> long = r.sizing match
-  Settled(p, cap) -> capped(settledHold(p), cap)
+  Settled(p, cap, known) -> capped(settledHold(p, known), cap)
   _ -> r.job.resv
 
 // Whether running job `r` settled and has since grown past what it held when it settled (`basis`):
 // the cost of settling down, which `marshal audit` counts where such a job is preempted or evicted.
 grewAfterSettling(r: Running) -> bool = r.sizing match
-  Settled(_, _) -> larger(r.peak, r.measured) > basis(r)
+  Settled(_, _, _) -> larger(r.peak, r.measured) > basis(r)
   _ -> false
 
 // Whether a job probing its size has settled at `now`: it started at `startedAt` at least `window`

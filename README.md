@@ -114,7 +114,7 @@ learned is kept in `memory.v7.json`.
 
 **What a running job holds.** A job without `--mem` holds its reservation (learned, or `default_mem`)
 only until its memory settles: after `settle_window` (30s), once its peak has grown under 10% over
-the last three 2s samples. From then on it holds twice its peak so far, at least 1G, following the
+the last three 2s samples. From then on it holds twice its peak so far (1.1 times for a well-known kind: at least 5 counted runs, peaks not spread widely), at least 1G, following the
 peak upward and never falling; a learned job never holds more than its learned reservation, and is
 charged what it measures if it goes past that. So a broad kind's small runs free their room within
 a minute. A `--mem` is your word and is held as given all the run. A settled job that grows past what

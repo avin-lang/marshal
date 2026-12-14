@@ -5,7 +5,9 @@ module tests
 // upward; learned, given and external reservations are held as they were; what that frees starts
 // queued jobs in the same pass, polite mode's share included; a settled job that grows is evicted
 // first; and which of the daemon's jobs probe their size.
+import dev.avinlang.json
 import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.learn
 import dev.avinlang.marshal.protocol.Spec
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Start, Evict, Fixed, Settling, Settled}
@@ -290,3 +292,74 @@ szGrewAfterSettling()
   // a job that has not settled never counts, however far over its reservation
   assert(!sched.grewAfterSettling(szRun(szJob(1, 1 * szG), 5 * szG, 5 * szG, Settling)), "settling")
   assert(!sched.grewAfterSettling(szRun(szJob(1, 1 * szG), 5 * szG, 5 * szG, Fixed)), "fixed")
+
+// --- a well-known kind holds 1.1 times its peak once settled ---
+
+private wkRuns(key: string, peaksG: Vector[long]) -> learn.Learned
+  var out: learn.Learned = Map()
+  for p in peaksG do out = learn.recorded(
+    out,
+    key,
+    learn.Ending(learn.Exited, 0, 60000, p * szG, 150),
+    learn.Settings()
+  )
+  out
+
+@test("sizing: a kind is well known from 5 counted runs whose peaks do not spread, its own record only")
+szWellKnownKinds()
+  assert(learn.wellKnown(wkRuns("o/k", [2, 2, 2, 2, 2]), "o/k"), "five runs")
+  assert(!learn.wellKnown(wkRuns("o/k", [2, 2, 2, 2]), "o/k"), "four runs")
+  assert(!learn.wellKnown(wkRuns("o/k", []), "o/k"), "none")
+  assert(!learn.wellKnown(wkRuns("o/k", [2, 2, 2, 2, 2]), "o/other"), "another key")
+  // spread: highest at least 4x and 2G above the lowest
+  assert(!learn.wellKnown(wkRuns("o/k", [1, 1, 1, 1, 8]), "o/k"), "spread")
+  assert(learn.wellKnown(wkRuns("o/k", [1, 1, 1, 1, 3]), "o/k"), "wide but under 4x")
+  assert(learn.wellKnown(wkRuns("o/k", [2, 3, 4, 2, 4]), "o/k"), "narrow")
+
+@test("sizing: a well-known settled job holds 1.1 times its peak; any other holds twice; floor and cap still apply")
+szWellKnownHold()
+  val j = szJob(1, 8 * szG)
+  assertEq(sched.holding(szRun(j, 2 * szG, 2 * szG, Settled(2 * szG, 0, true))), 2 * szG * 11 / 10)
+  assertEq(sched.holding(szRun(j, 2 * szG, 2 * szG, Settled(2 * szG, 0, false))), 4 * szG)
+  assertEq(sched.holding(szRun(j, 2 * szG, 2 * szG, Settled(2 * szG))), 4 * szG)
+  // it follows the peak upward at 1.1
+  assertEq(sched.holding(szRun(j, 4 * szG, 4 * szG, Settled(2 * szG, 0, true))), 4 * szG * 11 / 10)
+  // the 1G floor
+  assertEq(sched.holding(szRun(j, 100 * szM, 100 * szM, Settled(100 * szM, 0, true))), szG)
+  // the learned cap
+  assertEq(sched.holding(szRun(szJob(1, 3 * szG), 3 * szG, 3 * szG, Settled(2 * szG, 3 * szG, true))), 3 * szG)
+  assertEq(
+    sched.holding(szRun(szJob(1, 6 * szG), 3 * szG, 3 * szG, Settled(2 * szG, 6 * szG, true))),
+    3 * szG * 11 / 10
+  )
+  // a job that outgrows it is charged what it measures
+  assertEq(sched.held(szRun(szJob(1, 3 * szG), 4 * szG, 4 * szG, Settled(2 * szG, 3 * szG, true))), 4 * szG)
+
+@test("sizing: the daemon's sizing carries wellKnown; an unlearned or defaulted job never has it")
+szWellKnownSizing()
+  val spec = Spec(["true"], "/tmp")
+  val j = dmJobOf(spec, "learned", 6 * szG)
+  j.settledPeak = 2 * szG
+  j.peak = 2 * szG
+  assertEq(daemon.sizingOf(j), Settled(2 * szG, 6 * szG, false))
+  j.wellKnown = true
+  assertEq(daemon.sizingOf(j), Settled(2 * szG, 6 * szG, true))
+  assertEq(sched.holding(daemon.schedRunning(j)), 2 * szG * 11 / 10)
+  // a defaulted job keeps twice even if flagged
+  val probe = dmJobOf(spec, "default", 8 * szG)
+  probe.settledPeak = 2 * szG
+  probe.peak = 2 * szG
+  assertEq(sched.holding(daemon.schedRunning(probe)), 4 * szG)
+
+@test("sizing: a saved job without the wellKnown field reads, and holds twice its peak")
+szWellKnownOldState()
+  val j = dmJobOf(Spec(["true"], "/tmp"), "learned", 6 * szG)
+  j.settledPeak = 2 * szG
+  j.peak = 2 * szG
+  val text = json.encode(j)
+  assert(text.contains("\"wellKnown\":false"), text)
+  val old = text.replace("\"wellKnown\":false,", "")
+  assert(!old.contains("wellKnown"), old)
+  val back = json.decode[daemon.Job](old).ok.get
+  assert(!back.wellKnown, "default")
+  assertEq(sched.holding(daemon.schedRunning(back)), 4 * szG)
