@@ -1,0 +1,79 @@
+module tests
+
+// What a client sees of a job that is not running: a requeued job (preempted, evicted, or restored
+// from state after a restart), a released one, and one that started again show no memory and no
+// elapsed time from a run that is over, while the job itself keeps them for the scheduler and learning.
+import avin.time
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.protocol.Spec
+
+private val rqM: long = 1048576
+
+// A job that ran for a while (started a minute ago, peak 900M) and is now in `state`.
+private rqRan(state: string) -> daemon.Job =
+  val j = daemon.Job(
+    1,
+    Spec(["true"], "/tmp"),
+    "/dev/null",
+    0,
+    "normal",
+    "o",
+    "d",
+    "k",
+    8 * rqM * 1024,
+    "default",
+    0,
+    "default"
+  )
+  j.startedAt = time.now().epochMillis - 60000
+  j.measured = 800 * rqM
+  j.peak = 900 * rqM
+  j.state = state
+  j
+
+@test("requeue view: a preempted job back in the queue shows no memory, no start and no elapsed")
+rqRequeued()
+  val j = rqRan("queued")
+  j.noBorrow = true
+  val v = daemon.viewOf(j, 6 * 60000)
+  assertEq(v.measured, 0)
+  assertEq(v.peak, 0)
+  assertEq(v.startedAt, 0)
+  assertEq(v.elapsedMs, 0)
+  assertEq(v.etaMs, None)
+  // the job itself keeps what the run measured
+  assertEq(j.peak, 900 * rqM)
+  assert(j.startedAt > 0, "the run's start is kept")
+
+@test("requeue view: held, released and waiting jobs that ran before show nothing of that run")
+rqNeighbours()
+  for state in ["held", "waiting", "queued"] do
+    val v = daemon.viewOf(rqRan(state))
+    assertEq(v.elapsedMs, 0)
+    assertEq(v.peak, 0)
+    assertEq(v.measured, 0)
+
+@test("requeue view: a job restored from state while queued is shown the same, and a running one is unchanged")
+rqRestoredAndRunning()
+  val running = daemon.viewOf(rqRan("running"))
+  assertEq(running.peak, 900 * rqM)
+  assertEq(running.measured, 800 * rqM)
+  assert(running.elapsedMs >= 59000, s"${running.elapsedMs}")
+  assert(running.startedAt > 0, "running has a start")
+
+@test("requeue view: a job started again counts elapsed from its new start, and an ended job keeps its run")
+rqStartedAgain()
+  val j = rqRan("queued")
+  assertEq(daemon.viewOf(j).elapsedMs, 0)
+  j.state = "running"
+  j.startedAt = time.now().epochMillis - 2000
+  j.measured = 0
+  j.peak = 0
+  val v = daemon.viewOf(j)
+  assert(v.elapsedMs >= 1900 && v.elapsedMs < 30000, s"${v.elapsedMs}")
+  j.state = "ended"
+  j.endedAt = j.startedAt + 5000
+  j.peak = 100 * rqM
+  val e = daemon.viewOf(j)
+  assertEq(e.elapsedMs, 5000)
+  assertEq(e.peak, 100 * rqM)
