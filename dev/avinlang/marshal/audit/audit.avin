@@ -98,6 +98,8 @@ class Audit(val budget: long, val since: long)
   // lifecycle and pressure events, in the window
   var daemonStarts = 0
   var resumedStarts = 0
+  // jobs the log shows a daemon start did not carry over
+  var lost = 0
   val daemonStops = Buffer[string]()
   val periods = Buffer[Period]()
   var pressureNow = "normal"
@@ -290,6 +292,18 @@ class Audit(val budget: long, val since: long)
   private daemonEvent(name: string, ev: Json, ts: long, counted: bool)
     if name == "daemon_started"
       fullBudget = num(ev, "budget")
+      // a job the new daemon did not take over is gone: it will never start or end
+      val kept: Option[Vector[long]] = if !flag(ev, "resumed")
+        Some([])
+      else
+        ev.get("jobs").flatMap(a -> a.asVector) match
+          Some(ids) -> Some(ids.map(x -> x.asLong.getOrElse(0)))
+          None -> if num(ev, "running") + num(ev, "queued") == 0 then Some([]) else None
+      for keep in kept.toList
+        for id in live.keys.toVector
+          if !keep.contains(id)
+            live.remove(id)
+            if counted then lost += 1
       if counted
         daemonStarts += 1
         if flag(ev, "resumed") then resumedStarts += 1
@@ -411,7 +425,8 @@ private lifeText(a: Audit) -> string
   val stops = if a.daemonStops.isEmpty then "" else ", stopped: " + a.daemonStops.toVector.distinct.map(
     h -> s"$h ${a.daemonStops.filter(x -> x == h).length}"
   ).mkString(", ")
-  s"${a.daemonStarts} starts$resumed$stops"
+  val lostText = if a.lost > 0 then s", ${a.lost} jobs lost across a restart" else ""
+  s"${a.daemonStarts} starts$resumed$stops$lostText"
 
 // Pressure in the window: its periods, and the time in them.
 private pressureText(a: Audit) -> string
