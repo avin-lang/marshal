@@ -347,6 +347,35 @@ pattern that begins with `-`.
   `2h`, `3d`, `1w`, or a local date `2026-11-07`, `2026-11-07T14:30`) and `--json`.
 - `marshal kinds` lists what is learned ([How marshal learns](#how-marshal-learns)).
 
+## Auditing the scheduler
+
+`marshal audit [--since <t>] [--json]` judges how the daemon scheduled from the event log alone (no
+daemon is needed): the order starts took, how long each level waited, how well reservations matched
+peaks, what the daemon stopped itself, and how jobs ended. It reads `events.v7.jsonl` and, where one
+exists, the rotated `events.v7.1.jsonl` before it; the window is since the daemon last started unless
+`--since` says otherwise. A log from an older marshal reads too: a line the report would use that the
+log does not carry falls back to what it said before.
+
+What lets it name a cause, not only an outcome:
+
+- **Machine waits.** The daemon writes a `sample` event every 10 seconds (about 200 bytes, a few MB a
+  day): memory available, pressure, swap, compressed memory, what marshal's jobs hold and are measured
+  using, memory used outside marshal, and each running job's bytes. For jobs that waited on the live
+  reading (`machine`), audit uses the nearest sample to say whether memory used outside marshal or
+  marshal's own untouched holds kept them out (`machine waits: 3 (memory used outside marshal 2, ...)`).
+  A `waiting` event carries the same admission numbers a `started` event does.
+- **Kills.** A `killed` event says its `cause`: `kill` (`marshal kill <id>`), `kill_many` (`--owner`,
+  `--description`, `--all`), `stop_force`, `terminated` (the daemon was told to end) or `restart` (the
+  stop began under an earlier daemon image), with `by_pid` for the asking process and `was`, the state it
+  was killed in. A kill of a job that never ran (`queued`, `held`, `waiting`) and one by `stop_force` or
+  `terminated` end with code 0, which is what `code 0` kills in a log are; audit's `kills` section counts
+  them apart. A preempted job's event names the job it was preempted for (`by`).
+- **Order.** A `started` event lists the jobs it passed over (`passed_over`: id and why-kind of each
+  eligible job of a higher level or an earlier submission left queued), so a "fitted" inversion says
+  what the daemon thought held that job back.
+- **Rotation.** `events.v7.jsonl` is renamed to `events.v7.1.jsonl` (replacing an older one) when it
+  passes 64 MB. `history`, `stats` and `events` read the current file only.
+
 ## Amending and rerunning
 
 `marshal amend <id> [options]` changes a job in place, so a slip costs neither its place in the queue

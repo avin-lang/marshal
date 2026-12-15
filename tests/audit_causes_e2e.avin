@@ -1,0 +1,185 @@
+module tests
+
+// What a real daemon logs so that `marshal audit` can find the cause of a wait, a kill or an order
+// problem: a `sample` of the machine, the admission numbers on a `waiting` event, the job a
+// preemption was for, the jobs a start passed over, the cause of each kind of kill, and the log's
+// rotation. A daemon with `$MARSHAL_TEST_SAMPLE_MS` samples that often, and one with
+// `$MARSHAL_TEST_EVENTS_LIMIT` rotates its log at that size.
+import avin.fs
+import avin.process
+import avin.signal
+import dev.avinlang.json
+import dev.avinlang.json.Json
+
+private val SampleEnv: Vector[(string, string)] = [("MARSHAL_TEST_SAMPLE_MS", "500")]
+
+// The kill events of job `id`.
+private killOf(home: string, id: long) -> Json =
+  named(home, "killed").filter(e -> e("id").asLong == Some(id))(0)
+
+@test("audit causes: the daemon samples the machine, an empty one first, then with each running job's bytes")
+auditCausesSamples()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 123456, 30 * G)
+  assertEq(mWith(home, SampleEnv, "ls").code, 0)
+  assert(logged(home, "sample"), "a sample is written")
+  val first = named(home, "sample")(0)
+  assertEq(first("jobs").render, "[]")
+  assertEq(first("pressure").asString, Some("normal"))
+  assertEq(first("available").asLong, Some(30 * G))
+  assertEq(first("swap").asLong, Some(123456))
+  assertEq(first("holds").asLong, Some(0))
+  assertEq(first("used").asLong, Some(0))
+  assert(first("outside").asLong.isDefined, first.render)
+  assert(first("compressed").asLong.isDefined, first.render)
+  val a = sleeper(home, "--mem", "2G")
+  assert(reaches(home, a, "running"), "a runs")
+  assert(
+    within(15000, () -> named(home, "sample").exists(s -> s("jobs").render.contains(s"[$a,"))),
+    "a sample lists the running job"
+  )
+  val s = named(home, "sample").filter(x -> x("jobs").render.contains(s"[$a,"))(0)
+  assertEq(s("holds").asLong, Some(2 * G))
+  assert(s.render.byteLength < 400, s.render)
+  // samples are not written faster than they are asked for
+  val samples = named(home, "sample").map(x -> x("ts").asLong.get)
+  assert(samples.length < 2 || samples.zip(samples.drop(1)).forall(p -> p.1 - p.0 >= 400), samples.toString())
+
+@test(
+  "audit causes: a waiting event carries the admission numbers, a start lists what it passed, a preemption names its job"
+)
+auditCausesWaitingPassedOverPreempted()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 30 * G)
+  val a = sleeper(home, "--mem", "2G")
+  assert(reaches(home, a, "running"), "a runs")
+  val b = sleeper(home, "--mem", "9G")
+  assert(within(10000, () -> view(home, b).why.startsWith("blocked")), m(home, "ls").out)
+  val c = sleeper(home, "--mem", "3G")
+  assert(reaches(home, c, "running"), "c starts past b, which does not fit")
+  // b's waiting event: the numbers a start carries, and no why_before
+  val waiting = named(home, "waiting").filter(e -> e("id").asLong == Some(b))(0)
+  assertEq(waiting("why_kind").asString, Some("memory"))
+  assertEq(waiting("budget").asLong, Some(10 * G))
+  assertEq(waiting("holds").asLong, Some(2 * G))
+  assert(waiting("untouched").asLong.isDefined, waiting.render)
+  assert(waiting("nominated").asVector.isDefined, waiting.render)
+  assertEq(waiting("available").asLong, Some(30 * G))
+  assertEq(waiting("pressure").asString, Some("normal"))
+  assertEq(waiting("mem_floor").asLong, Some(2 * G))
+  assertEq(waiting("disk_ok").asBool, Some(true))
+  assert(waiting.get("why_before").isEmpty, waiting.render)
+  // c started past b: its start lists b with b's why-kind; a's start passed nothing over
+  val start = named(home, "started").filter(e -> e("id").asLong == Some(c))(0)
+  val passed = start("passed_over").asVector.get
+  assertEq(passed.map(p -> p("id").asLong.get), [b])
+  assertEq(passed.map(p -> p("why_kind").asString.get), ["memory"])
+  val first = named(home, "started").filter(e -> e("id").asLong == Some(a))(0)
+  assertEq(first("passed_over").render, "[]")
+  // b starts when a goes, and c is preempted for it
+  assertEq(m(home, "kill", a.toString()).code, 0)
+  assert(reaches(home, b, "running"), m(home, "ls").out)
+  val preempted = named(home, "preempted").filter(e -> e("id").asLong == Some(c))(0)
+  assertEq(preempted("by").asLong, Some(b))
+  val t = m(home, "audit").out
+  assert(t.contains(s"job $c preempted by job $b"), t)
+
+@test("audit causes: each kill says who asked, the state it was in and its cause")
+auditCausesKills()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 30 * G)
+  assertEq(m(home, "pause").code, 0)
+  val queued = sleeper(home, "--mem", "1G")
+  val held = sleeper(home, "--mem", "1G")
+  assertEq(m(home, "hold", held.toString()).code, 0)
+  val waiting = submitted(home, "--mem", "1G", "--after-any", queued.toString(), "--", "true")
+  assertEq(view(home, waiting).state, "waiting")
+  for id in [waiting, held, queued] do assertEq(m(home, "kill", id.toString()).code, 0)
+  // a job that never ran ends with code 0, and says what it was
+  for (id, was) in [(queued, "queued"), (held, "held"), (waiting, "waiting")]
+    val k = killOf(home, id)
+    assertEq(k("cause").asString, Some("kill"))
+    assertEq(k("was").asString, Some(was))
+    assertEq(k("code").asLong, Some(0))
+    assert(k("by_pid").asLong.exists(p -> p > 0), k.render)
+  assertEq(m(home, "resume").code, 0)
+  // a running job killed by id
+  val one = sleeper(home, "--mem", "1G")
+  assert(reaches(home, one, "running"), "one runs")
+  assertEq(m(home, "kill", one.toString()).code, 0)
+  assert(reaches(home, one, "ended"), "one ends")
+  val ko = killOf(home, one)
+  assertEq(ko("cause").asString, Some("kill"))
+  assertEq(ko("was").asString, Some("running"))
+  assert(ko("by_pid").asLong.exists(p -> p > 0), ko.render)
+  // running jobs killed together
+  val x = sleeper(home, "--mem", "1G", "--owner", "pair")
+  val y = sleeper(home, "--mem", "1G", "--owner", "pair")
+  assert(reaches(home, x, "running") && reaches(home, y, "running"), "both run")
+  assertEq(m(home, "kill", "--owner", "pair").code, 0)
+  assert(reaches(home, x, "ended") && reaches(home, y, "ended"), "both end")
+  for id in [x, y]
+    assertEq(killOf(home, id)("cause").asString, Some("kill_many"))
+    assert(killOf(home, id)("by_pid").asLong.exists(p -> p > 0), killOf(home, id).render)
+  // a queued job killed together with others is still `queued`
+  assertEq(m(home, "pause").code, 0)
+  val late = sleeper(home, "--mem", "1G", "--owner", "late")
+  assertEq(m(home, "kill", "--owner", "late").code, 0)
+  assertEq(killOf(home, late)("cause").asString, Some("kill_many"))
+  assertEq(killOf(home, late)("was").asString, Some("queued"))
+  assertEq(m(home, "resume").code, 0)
+  // the daemon stopped with --force kills what runs
+  val last = sleeper(home, "--mem", "1G")
+  assert(reaches(home, last, "running"), "last runs")
+  assertEq(m(home, "stop", "--force").code, 0)
+  val kl = killOf(home, last)
+  assertEq(kl("cause").asString, Some("stop_force"))
+  assertEq(kl("was").asString, Some("running"))
+  assertEq(kl("code").asLong, Some(0))
+  assert(kl.get("by_pid").isEmpty, kl.render)
+  val t = m(home, "audit").out
+  assert(t.contains("kills"), t)
+  assert(t.contains("kill_many 3"), t)
+  assert(t.contains("stop_force 1"), t)
+  assert(t.contains(s"job $queued killed by kill ("), t)
+
+@test("audit causes: a kill under way when the daemon restarts ends as a restart's")
+auditCausesRestart()
+  val home = newHome("{\"memory\": \"10G\", \"preempt_grace\": \"30s\", \"kill_grace\": \"1s\"}")
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 30 * G)
+  val id = submitted(home, "--mem", "1G", "--", "sh", "-c", "trap '' TERM; sleep 300")
+  assert(reaches(home, id, "running"), "it runs")
+  assertEq(m(home, "kill", id.toString()).code, 0)
+  assert(reaches(home, id, "stopping"), "it ignores the TERM")
+  val pid = view(home, id).pid
+  assertEq(m(home, "restart").code, 0)
+  assert(reaches(home, id, "stopping"), "the new daemon goes on with its stop")
+  assert(process.signal(-pid, signal.Kill).isOk, "its group is killed from outside")
+  assert(reaches(home, id, "ended"), "it ends")
+  val k = killOf(home, id)
+  assertEq(k("cause").asString, Some("restart"))
+  assertEq(k("was").asString, Some("stopping"))
+
+@test("audit causes: the log is renamed at the size limit and audit reads both files")
+auditCausesRotation()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 30 * G)
+  val env = [("MARSHAL_TEST_EVENTS_LIMIT", "30000")]
+  assertEq(mWith(home, env, "ls").code, 0)
+  var i = 0
+  while i < 12 && !fs.exists(home + "/events.v7.1.jsonl")
+    val r = mWith(home, env, "run", "--", "true")
+    assertEq(r.code, 0)
+    i += 1
+  assert(fs.exists(home + "/events.v7.1.jsonl"), "the log rotated")
+  val rotated = fs.size(home + "/events.v7.1.jsonl").getOrElse(0)
+  assert(rotated >= 30000, s"rotated at $rotated bytes")
+  val current = fs.readText(home + "/events.v7.jsonl").getOrElse("").lines.filter(l -> l.nonEmpty).length
+  assert(current >= 1, "a new log started")
+  val whole = json.parse(m(home, "audit", "--json").out.trim).ok.get("events").asLong.get
+  assert(whole > long(current), s"audit read $whole events, the current log holds $current")

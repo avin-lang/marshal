@@ -148,6 +148,17 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   var stopHow: string = "stop"
   // the pressure level last logged (`pressure` events are written on a change of it)
   var pressureSeen: string = "normal"
+  // when the last `sample` event was written, and how often one is (`$MARSHAL_TEST_SAMPLE_MS` for the
+  // tests); the machine's memory; and the size at which the event log rotates
+  // (`$MARSHAL_TEST_EVENTS_LIMIT`)
+  var machineSampledAt: long = 0
+  val sampleEvery: long = process.env(
+    "MARSHAL_TEST_SAMPLE_MS"
+  ).flatMap(t -> t.toLongOption()).filter(n -> n >= 1).getOrElse(SampleEveryMs)
+  val memTotal: long = Native.machine().memTotal
+  val eventsLimit: long = process.env(
+    "MARSHAL_TEST_EVENTS_LIMIT"
+  ).flatMap(t -> t.toLongOption()).filter(n -> n >= 1).getOrElse(RotateBytes)
   // the program a restart becomes, once its reply is written
   var execAfter: Option[string] = None
   // a `stop --wait` or `restart --wait` waiting for its moment, with the reply it owes
@@ -225,6 +236,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       for j in jobs.values.toVector
         if alive(j.state)
           marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
+          markKill(j, CauseTerminated, 0)
           finish(j, learn.Killed, 0)
       leave()
 
@@ -245,14 +257,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     Find(id) -> reply.send(jobs.get(id).map(j -> Found(view(j))).getOrElse(Failed(s"no job $id")))
     Ls -> reply.send(Listing(listed(), status()))
     Overview -> reply.send(Status(status()))
-    Kill(id) -> jobs.get(id) match
+    Kill(id, by) -> jobs.get(id) match
       None -> reply.send(Failed(s"no job $id"))
       Some(j) ->
         if j.state == "ended" then reply.send(Failed(s"job $id has already ended"))
         else
-          kill(j)
+          kill(j, CauseKill, by)
           reply.send(Killed([view(j)]))
-    KillMany(owner, description, all, includeCritical) ->
+    KillMany(owner, description, all, includeCritical, by) ->
       if !all && owner.isEmpty && description.isEmpty then return reply.send(
         Failed("give --owner, --description or --all")
       )
@@ -261,7 +273,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           all || (owner.nonEmpty && j.owner == owner) || (description.nonEmpty && j.description.contains(description))
         )
       ).sortBy(j -> j.id)
-      for j in chosen do kill(j)
+      for j in chosen do kill(j, CauseKillMany, by)
       reply.send(Killed(chosen.map(view)))
     Hold(id) -> jobs.get(id) match
       Some(j) if j.state == "queued" ->
@@ -312,6 +324,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       if running.isEmpty || force
         for j in running
           marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
+          markKill(j, CauseStopForce, 0)
           finish(j, learn.Killed, 0)
         reply.send(Done("marshal: the daemon has stopped"))
         stopHow = if force then "stop --force" else "stop"
@@ -468,12 +481,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   // ---- starting, stopping, ending ----
 
-  start(j: Job, borrower: bool)
+  start(j: Job, borrower: bool, passed: Vector[Json] = [])
     // a critical job takes the landing lane first; one taken since the pass looked waits for the next
     val takesLanding = slots.isDefined && j.level == "critical" && landingPid == 0
     if takesLanding && !slots.get.takeLanding() then return
     // what the scheduler judged this start against, and why the job waited, before either changes
-    val facts = startFacts(j)
+    val facts = startFacts(j) ++ [("passed_over", Json.Arr(passed))]
     val t = now()
     val n = niceOf(j.level, j.spec.exclusive)
     val argv = j.spec.argv
@@ -583,13 +596,26 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val _ = deadlines.stopNow(target, w, file, grace)
       ())
 
-  // Kills job `j`: a queued, held or waiting one is cancelled at once, a running one stopped.
-  kill(j: Job)
-    if notStarted(j.state) then return finish(j, learn.Killed, 0)
-    if j.state == "running" then stopJob(j, learn.Killed, config.preemptGraceMs)
+  // Notes on job `j` why it is killed (`cause`, one of sampling.avin's), the pid of whoever asked (0
+  // unknown) and the state it is in, for its `killed` event.
+  markKill(j: Job, cause: string, byPid: long)
+    j.stopCause = cause
+    j.stopByPid = byPid
+    j.stopWas = j.state
+
+  // Kills job `j` for `cause` at the request of process `byPid`: a queued, held or waiting one is
+  // cancelled at once (it never ran, so its code is 0), a running one stopped.
+  kill(j: Job, cause: string, byPid: long)
+    if notStarted(j.state)
+      markKill(j, cause, byPid)
+      return finish(j, learn.Killed, 0)
+    if j.state == "running"
+      markKill(j, cause, byPid)
+      stopJob(j, learn.Killed, config.preemptGraceMs)
     elif j.state == "stopping" && j.stopWhy != learn.Killed
       // already on its way out; a kill makes that its outcome unless it is requeued
       j.stopWhy = if j.stopWhy == learn.Preempted || j.stopWhy == learn.Evicted then learn.Killed else j.stopWhy
+      if j.stopWhy == learn.Killed then markKill(j, cause, byPid)
 
   exited(id: long, pid: long, status: Result[ExitStatus, IoError], cpuMs: long)
     val j = jobs.get(id) match
@@ -628,7 +654,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // borrow again.
   requeue(j: Job, why: string)
     accrue(j, now(), j.measured)
-    record(why, j, [("learn_key", Json.str(j.learnKey))] ++ runTotals(j))
+    // a preempted job names the job whose start preempted it
+    val by = if why == learn.Preempted && j.stopBy > 0 then [("by", Json.num(j.stopBy))] else []
+    record(why, j, [("learn_key", Json.str(j.learnKey))] ++ runTotals(j) ++ by)
+    j.stopBy = 0
     j.state = "queued"
     j.noBorrow = true
     j.borrower = false
@@ -637,6 +666,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.pgid = 0
     j.stopWhy = ""
     record("requeued", j)
+
+  // The members of a `killed` event: `cause`, `by_pid` where the request carried one, and `was`, the
+  // state the job was killed in. A running job whose stop began before a restart has no cause noted.
+  killFacts(j: Job, ran: bool) -> Vector[(string, Json)]
+    val cause = if j.stopCause.nonEmpty then j.stopCause else CauseRestart
+    val was = if j.stopWas.nonEmpty then j.stopWas else if ran then "stopping" else j.state
+    [("cause", Json.str(cause)), ("was", Json.str(was))] ++ (
+      if j.stopByPid > 0 then [("by_pid", Json.num(j.stopByPid))] else []
+    )
 
   // Ends job `j` with outcome `how` and `code`, answering whoever waits for it.
   finish(j: Job, how: string, code: long)
@@ -654,13 +692,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val _ = fs.appendText(j.log, marshal.loadLogLine(j.load))
     nominations = nominations.filter(n -> n.id != j.id)
     val name = if outcome == learn.Exited || outcome == learn.Signalled then "finished" else outcome
+    // a kill says who asked for it, and the state the job was in: one that never ran ends with code 0
+    val killed = if outcome != learn.Killed then [] else killFacts(j, ran)
     record(
       name,
       j,
       [
         ("learn_key", Json.str(j.learnKey)),
         ("run_ms", Json.num(if j.startedAt > 0 then j.endedAt - j.startedAt else 0))
-      ] ++ (if ran then runTotals(j) else [])
+      ] ++ (if ran then runTotals(j) else []) ++ killed
     )
     val shown = view(j)
     for b in waiters.remove(j.id).toList
@@ -811,6 +851,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     reading = r
     if r.swapUsed >= 0 then swaps = (swaps ++ [(at, r.swapUsed)]).filter(s -> s.0 >= at - marshal.SwapWindowMs)
     diskFree = disk
+    sampleMachine(at)
     val level = pressureName()
     if level != pressureSeen
       recordRaw(
@@ -896,12 +937,18 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     )
     val victims = MutableMap[long, Vector[long]]()
     val awaited = Buffer[long]()
+    val startedIds = Buffer[long]()
     for a in actions
       a match
-        Start(id, borrower) -> start(jobs(id), borrower)
+        Start(id, _) -> startedIds += id
+        _ -> ()
+    for a in actions
+      a match
+        Start(id, borrower) -> start(jobs(id), borrower, passedOverBy(queued, id, startedIds.toVector))
         Preempt(id, forJob) ->
           victims(forJob) = victims.getOrElse(forJob, []) ++ [id]
           stopJob(jobs(id), learn.Preempted, config.preemptGraceMs)
+          jobs(id).stopBy = forJob
         Nominate(id, memory) ->
           nominations = nominations.filter(n -> n.id != id) ++ [NominationView(id, memory, victims.getOrElse(id, []))]
           dirty = true
@@ -1050,7 +1097,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         j.why = why
         dirty = true
         // one event for a change of reason, none for a change of wording within it
-        if changed then record("waiting", j, [("why_kind", Json.str(kind))])
+        if changed then record(
+          "waiting",
+          j,
+          [("why_kind", Json.str(kind))] ++ startFacts(j).filter(x -> x.0 != "why_before")
+        )
       // a job that cannot fit at all holds back nothing (`sched.couldFit`)
       // nor does one that sits out the reservation (`sched.sitsOut`)
       val standing = sched.eligible(sj) && !sched.sitsOut(sj, reservation)
@@ -1085,7 +1136,36 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   recordRaw(name: string, members: Vector[(string, Json)])
     // a line the log cannot take is lost; the job is not affected
     val line = Json.Obj([("ts", Json.num(now())), ("event", Json.str(name))] ++ members).render
-    val _ = fs.appendText(home + "/" + EventsFileName, line + "\n")
+    val file = home + "/" + EventsFileName
+    val _ = rotateEvents(file, home + "/" + RotatedEventsFileName, eventsLimit)
+    val _ = fs.appendText(file, line + "\n")
+
+  // Writes a `sample` event of the machine if `SampleEveryMs` has passed since the last, after a
+  // measurement at `at`: see `sampleMembers`.
+  sampleMachine(at: long)
+    if at - machineSampledAt < sampleEvery then return
+    machineSampledAt = at
+    val live = jobs.values.filter(j -> alive(j.state)).toVector.sortBy(j -> j.id)
+    val holds = live.map(j -> sched.held(schedRunning(j))).sum
+    recordRaw(
+      "sample",
+      sampleMembers(
+        reading.available,
+        pressureName(),
+        reading.swapUsed,
+        reading.compressed,
+        holds,
+        memTotal,
+        live.map(j -> (j.id, j.measured))
+      )
+    )
+
+  // The jobs the start of job `id` passed over (`passedOver`), each with the kind of the WHY it showed.
+  passedOverBy(queued: Vector[sched.Job], id: long, startedIds: Vector[long]) -> Vector[Json] = queued.find(
+    q -> q.id == id
+  ) match
+    Some(starter) -> passedOver(queued, starter, startedIds, x -> jobs.get(x).map(j -> whyKind(j.why)).getOrElse(""))
+    None -> []
 
   // What the audit judges a start by (`marshal audit`): the budget in force (polite mode applied),
   // what running jobs hold and have not yet touched, the room nominated for waiting jobs, the live

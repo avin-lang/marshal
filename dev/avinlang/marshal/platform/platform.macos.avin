@@ -167,22 +167,28 @@ private val inactiveAt = 2
 private val purgeableAt = 22
 private val speculativeAt = 23
 
-// The bytes a new program can have without anything being swapped out: the free, inactive,
-// purgeable and speculative pages; -1 where the kernel will not say.
-private available() -> long
+// The `integer_t` of `struct vm_statistics64` that counts the pages the compressor holds: after the
+// speculative count come four 64-bit counts (decompressions, compressions, swapins, swapouts).
+private val compressorAt = 32
+
+// The bytes a new program can have without anything being swapped out (the free, inactive, purgeable
+// and speculative pages) and the bytes the compressor holds; each -1 where the kernel will not say.
+private vmBytes() -> (long, long)
   val page = sysctlCount("hw.pagesize").filter(n -> n > 0)
-  if page.isEmpty then return -1
+  if page.isEmpty then return (-1, -1)
   val info = Array.fill(64, 0)
   hostStatistics64(hostPort, hostVmInfo64, info) match
     (0, n) if n > speculativeAt ->
       val pages = unsignedTicks(info(freeAt)) + unsignedTicks(info(inactiveAt)) + unsignedTicks(
         info(purgeableAt)
       ) + unsignedTicks(info(speculativeAt))
-      pages * page.get
-    _ -> -1
+      val compressed = if n > compressorAt then unsignedTicks(info(compressorAt)) * page.get else long(-1)
+      (pages * page.get, compressed)
+    _ -> (-1, -1)
 
 private readMemory() -> Reading =
-  Reading(sysctlInt("kern.memorystatus_vm_pressure_level").getOrElse(-1), available(), swapUsed())
+  val (available, compressed) = vmBytes()
+  Reading(sysctlInt("kern.memorystatus_vm_pressure_level").getOrElse(-1), available, swapUsed(), compressed)
 
 private listProcesses() -> string = Command("ps", "-A", "-o", "pid=,ppid=,pgid=,time=").output().getOrElse("")
 

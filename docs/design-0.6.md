@@ -480,6 +480,38 @@ held(R)   = max(hold(R), measured(R))                       // what I1 charges
   the audit count says how often, and a kind that pays it often is one the spread flag (4.1)
   suggests splitting.
 
+### 3.7 What the event log records for the audit
+
+The audit (`marshal audit`) can explain a wait, a kill or an order problem only from what the log
+says, so the daemon logs the numbers it decided by and who caused each end, not only the outcomes.
+
+- **`sample`**, every 10 seconds (at the first measurement after the interval): `available`,
+  `pressure`, `swap` and `compressed` (bytes; -1 unread), `holds` (what marshal's running jobs hold in
+  the books), `used` (what they are measured using), `outside` (the machine's memory less
+  `available` and less `used`, never negative; -1 where it cannot be told) and `jobs`, `[[id, bytes],
+  …]` for each running job. About 200 bytes and 20 per job: some 2 MB a day. Swap is
+  `vm.swapusage`; compressed memory is `compressor_page_count` of `vm_statistics64`.
+- **`waiting`**, written when the WHY's kind changes, carries the members a `started` event carries
+  for admission (`budget`, `holds`, `untouched`, `nominated`, `available`, `pressure`, `mem_floor`,
+  `disk_ok`) beside `why_kind`.
+- **`preempted`** has `by`, the id of the job the pass preempted it for. **`killed`** has `cause`
+  (`kill`: `marshal kill <id>` or `top`; `kill_many`: `--owner`, `--description`, `--all`; `stop_force`:
+  `stop --force`; `terminated`: the daemon told to end; `restart`: a stop begun before a restart),
+  `was` (the state it was killed in: `queued`, `held`, `waiting`, `running`, `stopping`) and `by_pid`,
+  the pid of the asking `marshal` process for the first two (the requests carry it as `by`). A job
+  that never ran, or that `stop --force` or a TERM ended, has code 0 because there was no process
+  status to report; one killed while running takes its process's status. Killing a `marshal run`
+  client does not kill its job, so there is no such cause.
+- **`started`** has `passed_over`: `[{id, why_kind}]` for each job that was eligible, came ahead of
+  the starter (a higher level, or the same level and an earlier submission) and stayed queued in the
+  same pass, earliest first, at most 50; `why_kind` is that of the WHY the job showed when the pass
+  began, `none` if it had none. The list is present (possibly empty) on every start of this daemon, so
+  an audit can tell "not passed over" from an older log.
+- **Rotation.** When `events.v7.jsonl` reaches 64 MB it is renamed to `events.v7.1.jsonl`, replacing
+  any older one, and a new file starts. Only `marshal audit` reads the rotated file.
+
+The audit falls back to what it said before for any event without these members.
+
 ## 4. Learning
 
 ### 4.1 Key

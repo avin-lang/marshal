@@ -1,0 +1,83 @@
+module dev.avinlang.marshal.daemon
+
+// What the daemon adds to its event log so that `marshal audit` can find the cause of a wait, a kill
+// or an order problem: the machine sample written every `SampleEveryMs`, the jobs a start passed
+// over, the cause of a kill, and the rotation of the log.
+import avin.fs
+import dev.avinlang.json.Json
+import dev.avinlang.marshal.sched
+
+// How often the daemon writes a `sample` event, in milliseconds.
+val SampleEveryMs: long = 10000
+
+// The size at which `events.v7.jsonl` is renamed to `events.v7.1.jsonl` and a new log starts.
+val RotateBytes: long = 64 * 1024 * 1024
+
+// The rotated log's name in marshal's home; a rotation replaces an older one.
+val RotatedEventsFileName: string = "events.v7.1.jsonl"
+
+// How many passed-over jobs one `started` event lists.
+val PassedOverMost: int = 50
+
+// Why a job ended as `killed`, as its `killed` event says (`cause`):
+// - `kill`: `marshal kill <id>` (or `top`'s kill key); `kill_many`: `kill --owner`, `--description`
+//   or `--all`; each with `by_pid`, the pid of the asking process, where the request carried one
+// - `stop_force`: `marshal stop --force` killed every job that ran
+// - `terminated`: the daemon was told to end (a TERM, or the tests' watched process gone)
+// - `restart`: its stop began under an earlier image of the daemon, which a restart replaced
+val CauseKill: string = "kill"
+val CauseKillMany: string = "kill_many"
+val CauseStopForce: string = "stop_force"
+val CauseTerminated: string = "terminated"
+val CauseRestart: string = "restart"
+
+// The members of a `sample` event: the memory available and the pressure level read, the swap in use
+// and the bytes compressed (each -1 unread), the sum of what marshal's running jobs hold in the books
+// (`holds`) and are measured using (`used`), the memory used outside marshal (`outside`: the machine's
+// memory less what is available and less `used`; -1 where it cannot be told) and each running job's
+// measured bytes as `[id, bytes]`.
+sampleMembers(
+    available: long,
+    pressure: string,
+    swap: long,
+    compressed: long,
+    holds: long,
+    memTotal: long,
+    jobs: Vector[(long, long)]
+) -> Vector[(string, Json)]
+  val used = jobs.map(x -> x.1).sum
+  val outside = if available < 0 || memTotal <= 0 then long(
+    -1
+  ) else if memTotal - available - used > 0 then memTotal - available - used else long(0)
+  [
+    ("available", Json.num(available)),
+    ("pressure", Json.str(pressure)),
+    ("swap", Json.num(swap)),
+    ("compressed", Json.num(compressed)),
+    ("holds", Json.num(holds)),
+    ("used", Json.num(used)),
+    ("outside", Json.num(outside)),
+    ("jobs", Json.Arr(jobs.map(x -> Json.Arr([Json.num(x.0), Json.num(x.1)]))))
+  ]
+
+// The jobs a start of `starter` passed over: those of `queued` that are eligible, come ahead of it
+// (a higher level, or the same level and an earlier submission) and are not started by the same pass
+// (`startedIds`), each as `{id, why_kind}` with `kindOf` its why-kind (`none` where it had no WHY yet),
+// earliest submission first and at most `PassedOverMost`.
+passedOver(
+    queued: Vector[sched.Job],
+    starter: sched.Job,
+    startedIds: Vector[long],
+    kindOf: long -> string
+) -> Vector[Json]
+  queued.filter(q -> !q.outside && sched.eligible(q) && sched.ahead(q, starter) && !startedIds.contains(q.id)).sortBy(q -> q.seq).take(
+    PassedOverMost
+  ).map(
+    q -> Json.obj(("id", Json.num(q.id)), ("why_kind", Json.str(if kindOf(q.id).isEmpty then "none" else kindOf(q.id))))
+  )
+
+// Renames the event log `file` to `rotated` (replacing any older one) once it is `limit` bytes or
+// more; whether it did. A log that cannot be renamed goes on growing.
+rotateEvents(file: string, rotated: string, limit: long) -> bool
+  if fs.size(file).getOrElse(0) < limit then return false
+  fs.rename(file, rotated).isOk

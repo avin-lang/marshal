@@ -1,0 +1,346 @@
+module tests
+
+// What the event log gives `marshal audit` to find the cause of a wait, a kill or an order problem,
+// without a daemon: the machine sample's members, the jobs a start passed over, the log's rotation,
+// and what audit makes of a log with samples, kill causes, preemptors and passed-over lists, and of
+// one without them.
+import avin.fs
+import dev.avinlang.json
+import dev.avinlang.json.Json
+import dev.avinlang.marshal.audit
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.sched.{Job, Level, Low, Normal, Urgent}
+
+private val acG: long = 1073741824
+
+// A `sample` event line at `ts`: memory `available`, used `outside` marshal, held and used by jobs.
+private smp(ts: long, available: long, outside: long, holds: long, used: long) -> string =
+  s"{\"ts\":$ts,\"event\":\"sample\",\"available\":$available,\"pressure\":\"normal\",\"swap\":0,\"compressed\":0,\"holds\":$holds,\"used\":$used,\"outside\":$outside,\"jobs\":[]}"
+
+private member(members: Vector[(string, Json)], key: string) -> Json = members.find(x -> x.0 == key).get.1
+
+@test("sample: its members are the machine's memory, marshal's holds and use, and each job's bytes")
+sampleMembersCarryTheMachine()
+  val members = daemon.sampleMembers(8 * acG, "warn", 3 * acG, 2 * acG, 6 * acG, 16 * acG, [(4, acG), (7, 2 * acG)])
+  assertEq(member(members, "available").asLong, Some(8 * acG))
+  assertEq(member(members, "pressure").asString, Some("warn"))
+  assertEq(member(members, "swap").asLong, Some(3 * acG))
+  assertEq(member(members, "compressed").asLong, Some(2 * acG))
+  assertEq(member(members, "holds").asLong, Some(6 * acG))
+  assertEq(member(members, "used").asLong, Some(3 * acG))
+  // 16G machine, 8G available, 3G of it marshal's jobs: 5G is used by something else
+  assertEq(member(members, "outside").asLong, Some(5 * acG))
+  assertEq(member(members, "jobs").render, s"[[4,$acG],[7,${2 * acG}]]")
+
+@test("sample: with no running job the list is empty, and what cannot be read is -1")
+sampleWithoutJobs()
+  val calm = daemon.sampleMembers(8 * acG, "normal", 0, 0, 0, 16 * acG, [])
+  assertEq(member(calm, "jobs").render, "[]")
+  assertEq(member(calm, "used").asLong, Some(0))
+  assertEq(member(calm, "outside").asLong, Some(8 * acG))
+  // memory not read: nothing is told of the outside
+  val blind = daemon.sampleMembers(-1, "normal", -1, -1, 0, 16 * acG, [(1, acG)])
+  assertEq(member(blind, "outside").asLong, Some(-1))
+  assertEq(member(blind, "swap").asLong, Some(-1))
+  // jobs measured using more than what is in use: never a negative outside
+  val over = daemon.sampleMembers(15 * acG, "normal", 0, 0, 0, 16 * acG, [(1, 4 * acG)])
+  assertEq(member(over, "outside").asLong, Some(0))
+  // a machine of unknown size
+  assertEq(member(daemon.sampleMembers(acG, "normal", 0, 0, 0, 0, []), "outside").asLong, Some(-1))
+
+@test("sample: a line with a few jobs is small")
+sampleLineIsSmall()
+  val jobs: Vector[(long, long)] = [(101, 3 * acG), (102, acG), (103, 5 * acG), (104, 2 * acG), (105, acG)]
+  val line = Json.Obj(
+    [("ts", Json.num(1786000000000)), ("event", Json.str("sample"))] ++ daemon.sampleMembers(
+      8 * acG,
+      "normal",
+      acG,
+      acG,
+      20 * acG,
+      64 * acG,
+      jobs
+    )
+  ).render
+  assert(line.byteLength < 400, s"${line.byteLength} bytes: $line")
+
+private pj(id: long, seq: long, level: Level, held: bool = false, outside: bool = false) -> Job =
+  Job(id, seq, level, acG, 0, held = held, outside = outside)
+
+@test("passed over: the eligible jobs ahead of the starter that the pass leaves queued, with their why-kinds")
+passedOverListsTheJobsLeftBehind()
+  val starter = pj(5, 5, Normal)
+  val queued = [
+    pj(6, 6, Normal),
+    pj(4, 4, Normal),
+    pj(2, 2, Urgent),
+    pj(3, 3, Normal, held = true),
+    pj(7, 7, Low),
+    pj(8, 8, Urgent, outside = true),
+    pj(1, 1, Normal),
+    starter
+  ]
+  val kinds = (id: long) -> if id == 2 then "memory" elif id == 4 then "behind higher" else ""
+  val out = daemon.passedOver(queued, starter, [1], kinds)
+  // 2 (higher level) and 4 (earlier); not 1 (started by the same pass), 3 (held), 6 and 7 (after it),
+  // 8 (a take-slot waiter)
+  assertEq(out.map(j -> j("id").asLong.get), [2, 4])
+  assertEq(out.map(j -> j("why_kind").asString.get), ["memory", "behind higher"])
+  // a job with no WHY yet says `none`
+  assertEq(daemon.passedOver([pj(1, 1, Normal), starter], starter, [], id -> "")(0)("why_kind").asString, Some("none"))
+  // nothing passed over: an empty list, never missing
+  assertEq(daemon.passedOver([starter], starter, [], kinds).length, 0)
+
+@test("passed over: a start lists at most PassedOverMost jobs")
+passedOverIsBounded()
+  val starter = pj(1000, 1000, Normal)
+  val many = Buffer[Job]()
+  for i in 1 .. 120 do many += pj(long(i), long(i), Normal)
+  assertEq(daemon.passedOver(many.toVector, starter, [], id -> "memory").length, daemon.PassedOverMost)
+
+@test("rotation: a log at the limit is renamed, replacing an older rotated log; a smaller one is left")
+rotationRenamesAtTheLimit()
+  val dir = fs.createTempDir("marshal-rotate-").ok.get
+  defer fs.removeDirAll(dir)
+  val file = dir + "/events.v7.jsonl"
+  val rotated = dir + "/events.v7.1.jsonl"
+  assertEq(daemon.rotateEvents(file, rotated, 100), false)
+  fs.writeText(file, "0123456789").ok.get
+  assertEq(daemon.rotateEvents(file, rotated, 11), false)
+  assert(fs.exists(file), "a log under the limit stays")
+  fs.writeText(rotated, "older").ok.get
+  assertEq(daemon.rotateEvents(file, rotated, 10), true)
+  assert(!fs.exists(file), "the log is renamed away")
+  assertEq(fs.readText(rotated).ok, Some("0123456789"))
+
+@test("rotation: audit names the rotated log of an event log")
+auditRotatedName()
+  assertEq(audit.rotatedOf("/h/events.v7.jsonl"), "/h/events.v7.1.jsonl")
+  assertEq(audit.rotatedOf("/h/log"), "/h/log.1")
+
+@test("audit: a log that rotated in the middle of the window is read whole, from both files")
+auditReadsBothLogs()
+  val dir = fs.createTempDir("marshal-audit-rot-").ok.get
+  defer fs.removeDirAll(dir)
+  val file = dir + "/events.v7.jsonl"
+  // the older log holds the start of the daemon and a job's submission and start; the newer its end
+  fs.writeText(
+    audit.rotatedOf(file),
+    [
+      s"{\"ts\":1000,\"event\":\"daemon_started\",\"version\":\"x\",\"resumed\":false,\"budget\":${10 * Gb}}",
+      au(1100, "submitted", 1, "queued", "normal", 1),
+      au(1200, "started", 1, "running", "normal", 1, ",\"why_before\":\"\""),
+      smp(1300, 8 * Gb, 1 * Gb, 0, 0)
+    ].mkString("\n") + "\n"
+  ).ok.get
+  fs.writeText(
+    file,
+    [
+      au(2000, "finished", 1, "ended", "normal", 1, ",\"outcome\":\"exit\",\"code\":0"),
+      au(2100, "submitted", 2, "queued", "normal", 1)
+    ].mkString("\n") + "\n"
+  ).ok.get
+  val a = audit.readAudit(file, 0, 0)
+  // the window starts at the daemon's start in the rotated log
+  assertEq(a.since, 1000)
+  assertEq(a.daemonStarts, 1)
+  assertEq(a.waits.length, 1)
+  assertEq(a.ends.length, 1)
+  assertEq(a.samples.length, 1)
+  // a daemon start in the newer log is the one the window starts at
+  fs.appendText(
+    file,
+    "{\"ts\":3000,\"event\":\"daemon_started\",\"version\":\"x\",\"resumed\":true,\"budget\":1}\n"
+  ).ok.get
+  assertEq(audit.readAudit(file, 0, 0).since, 3000)
+  // only the rotated log: still read
+  fs.remove(file).ok.get
+  assertEq(audit.readAudit(file, 0, 0).waits.length, 1)
+
+@test("audit: an empty or absent log, and a log of samples alone, audit as empty and say nothing of causes")
+auditEmptyAndSamplesOnly()
+  val dir = fs.createTempDir("marshal-audit-empty-").ok.get
+  defer fs.removeDirAll(dir)
+  val none = audit.readAudit(dir + "/events.v7.jsonl", 0, 0)
+  assertEq(none.events, 0)
+  assertEq(none.samples.length, 0)
+  assert(!audit.text(none).contains("machine waits"), audit.text(none))
+  assert(!audit.text(none).contains("kills"), audit.text(none))
+  val only = auditOf([smp(1000, 8 * Gb, 0, 0, 0), smp(11000, 8 * Gb, 0, 0, 0)])
+  // samples are not events of jobs: they are neither counted nor skipped
+  assertEq(only.samples.length, 2)
+  assertEq(only.events, 0)
+  assertEq(only.unreadable, 0)
+  assertEq(json.parse(audit.toJson(only).render).ok.get("samples").asLong, Some(2))
+
+// A first start of a job that waited on the live reading, at `ts`.
+private machineWait(ts: long, id: long) -> Vector[string] =
+  [
+    au(ts - 500, "submitted", id, "queued", "normal", 1),
+    au(ts, "started", id, "running", "normal", 1, ",\"why_before\":\"blocked (machine: 2.0G free, needs 3.0G)\"")
+  ]
+
+@test("audit: machine waits are split into memory used outside marshal and marshal's own untouched holds")
+auditSplitsMachineWaits()
+  // outside 6G against 1G untouched (holds 3G, used 2G)
+  val first = [smp(1000, 2 * Gb, 6 * Gb, 3 * Gb, 2 * Gb)] ++ machineWait(1100, 1)
+  // outside 0.5G against 4G untouched
+  val second = [smp(20000, 2 * Gb, Gb / 2, 5 * Gb, Gb)] ++ machineWait(20100, 2)
+  // no sample within a minute
+  val third = machineWait(500000, 3)
+  val a = auditOf(first ++ second ++ third)
+  assertEq(audit.machineWaits(a), (1, 1, 1))
+  val t = audit.text(a)
+  assert(
+    t.contains("machine waits: 3 (memory used outside marshal 1, marshal's own untouched holds 1, no telling 1)"),
+    t
+  )
+  val j = json.parse(audit.toJson(a).render).ok.get
+  assertEq(j("machine_waits")("outside").asLong, Some(1))
+  assertEq(j("machine_waits")("untouched").asLong, Some(1))
+  assertEq(j("machine_waits")("unknown").asLong, Some(1))
+
+@test("audit: the nearest sample decides, and a wait on something else is not a machine wait")
+auditNearestSample()
+  val a = auditOf(
+    [
+      smp(1000, 2 * Gb, 6 * Gb, 3 * Gb, 2 * Gb),
+      smp(11000, 2 * Gb, Gb / 2, 5 * Gb, Gb),
+      // a wait on memory, not the machine
+      au(11500, "submitted", 9, "queued", "normal", 1),
+      au(12000, "started", 9, "running", "normal", 1, ",\"why_before\":\"blocked (memory: 5G held)\"")
+    ] ++ machineWait(10900, 1)
+  )
+  // 10900 is nearer the sample at 11000 (untouched) than the one at 1000
+  assertEq(audit.machineWaits(a), (0, 1, 0))
+
+@test("audit: a log without samples reads as before, a machine wait has no telling")
+auditMachineWaitWithoutSamples()
+  val a = auditOf(machineWait(1100, 1))
+  assertEq(audit.machineWaits(a), (0, 0, 1))
+  assert(audit.text(a).contains("no telling 1"), audit.text(a))
+
+private kld(ts: long, id: long, extra: string, code: long = 0, state: string = "ended") -> string =
+  au(ts, "killed", id, state, "normal", 1, s",\"outcome\":\"killed\",\"code\":$code$extra")
+
+@test("audit: a kill names its cause, who asked, the state it was in and its code, from each cause")
+auditNamesKillCauses()
+  val a = auditOf(
+    [
+      kld(1000, 1, ",\"cause\":\"kill\",\"by_pid\":4242,\"was\":\"queued\""),
+      kld(1001, 2, ",\"cause\":\"kill\",\"by_pid\":4243,\"was\":\"held\""),
+      kld(1002, 3, ",\"cause\":\"kill_many\",\"by_pid\":4244,\"was\":\"running\"", 15),
+      kld(1003, 4, ",\"cause\":\"stop_force\",\"was\":\"running\""),
+      kld(1004, 5, ",\"cause\":\"terminated\",\"was\":\"running\""),
+      kld(1005, 6, ",\"cause\":\"restart\",\"was\":\"stopping\"", 15)
+    ]
+  )
+  assertEq(a.killings.length, 6)
+  assertEq(audit.killCauses(a).toVector.map(c -> c.0), ["kill", "kill_many", "restart", "stop_force", "terminated"])
+  val t = audit.text(a)
+  assert(t.contains("kills"), t)
+  assert(
+    t.contains("6 killed (kill 2, kill_many 1, restart 1, stop_force 1, terminated 1), code 0: 4, never ran: 2"),
+    t
+  )
+  assert(t.contains("job 1 killed by kill (pid 4242, was queued, code 0)"), t)
+  assert(t.contains("job 3 killed by kill_many (pid 4244, was running, code 15)"), t)
+  assert(t.contains("job 4 killed by stop_force (was running, code 0)"), t)
+  assert(t.contains("job 5 killed by terminated (was running, code 0)"), t)
+  assert(t.contains("job 6 killed by restart (was stopping, code 15)"), t)
+  val j = json.parse(audit.toJson(a).render).ok.get
+  assertEq(j("kills")("causes")("kill").asLong, Some(2))
+  assertEq(j("kills")("jobs")(0)("by_pid").asLong, Some(4242))
+  assertEq(j("kills")("jobs")(0)("was").asString, Some("queued"))
+
+@test("audit: a kill from an older log, with no cause, still reads and says so")
+auditKillWithoutCause()
+  val a = auditOf([kld(1000, 1, "")])
+  assertEq(a.killings.length, 1)
+  assertEq(audit.killCauses(a).toVector, [("unknown", 1)])
+  assert(audit.text(a).contains("job 1 killed by unknown cause (code 0)"), audit.text(a))
+  // no kill, no section
+  assert(
+    !audit.text(auditOf([au(1000, "submitted", 1, "queued", "normal", 1)])).contains("\nkills\n"),
+    "no kills section"
+  )
+
+@test("audit: a preemption names the job whose start preempted it; an older one just says preempted")
+auditNamesPreemptor()
+  val a = auditOf(
+    [
+      au(1000, "preempted", 3, "stopping", "low", 1, ",\"by\":7"),
+      au(1001, "preempted", 4, "stopping", "low", 1)
+    ]
+  )
+  assertEq(a.disruptions.toVector.map(d -> d.by), [7, 0])
+  val t = audit.text(a)
+  assert(t.contains("job 3 preempted by job 7"), t)
+  assert(t.contains("job 4 preempted\n") || t.contains("job 4 preempted"), t)
+  assert(!t.contains("job 4 preempted by"), t)
+  val j = json.parse(audit.toJson(a).render).ok.get
+  assertEq(j("disruption")("preemptions")(0)("by").asLong, Some(7))
+
+private orderLog(passed: string) -> Vector[string] =
+  [
+    au(1000, "submitted", 1, "queued", "normal", 1),
+    au(1001, "submitted", 2, "queued", "urgent", 1),
+    au(
+      1002,
+      "started",
+      1,
+      "running",
+      "normal",
+      1,
+      s",\"holds\":0,\"budget\":${10 * Gb},\"available\":${20 * Gb},\"pressure\":\"normal\",\"disk_ok\":true,\"mem_floor\":0$passed"
+    )
+  ]
+
+@test("audit: an order inversion that fitted is explained by the passed-over job's why-kind")
+auditExplainsInversion()
+  val a = auditOf(orderLog(",\"passed_over\":[{\"id\":2,\"why_kind\":\"behind higher\"}]"))
+  assertEq(a.inversions.toVector.map(i -> i.kind), ["behind higher"])
+  val t = audit.text(a)
+  assert(
+    t.contains(
+      "PROBLEM job 1 started while higher job 2 waited and fitted, which the daemon held back as behind higher"
+    ),
+    t
+  )
+  val j = json.parse(audit.toJson(a).render).ok.get
+  assertEq(j("order")("inversions")(0)("why_kind").asString, Some("behind higher"))
+
+@test("audit: a start that lists other jobs but not the waiting one says so; an older start lists none")
+auditInversionUnlistedAndOlder()
+  val unlisted = auditOf(orderLog(",\"passed_over\":[{\"id\":9,\"why_kind\":\"memory\"}]"))
+  assertEq(unlisted.inversions.toVector.map(i -> i.kind), ["unlisted"])
+  assert(
+    audit.text(unlisted).contains("waited and fitted, though the start did not list it as passed over"),
+    audit.text(unlisted)
+  )
+  // a start that passed nothing over lists an empty array: the waiting job is not in it
+  assertEq(auditOf(orderLog(",\"passed_over\":[]")).inversions.toVector.map(i -> i.kind), ["unlisted"])
+  // an older start has no list: the PROBLEM line is what it was
+  val older = auditOf(orderLog(""))
+  assertEq(older.inversions.toVector.map(i -> i.kind), [""])
+  assert(audit.text(older).contains("waited and fitted\n"), audit.text(older))
+
+@test("audit: a same-level jump that is unexplained names the earlier job's why-kind")
+auditExplainsJump()
+  val a = auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 1),
+      au(1001, "submitted", 2, "queued", "normal", 1),
+      au(
+        1002,
+        "started",
+        2,
+        "running",
+        "normal",
+        1,
+        s",\"holds\":0,\"budget\":${10 * Gb},\"available\":-1,\"pressure\":\"normal\",\"disk_ok\":true,\"mem_floor\":0,\"passed_over\":[{\"id\":1,\"why_kind\":\"quiet\"}]"
+      )
+    ]
+  )
+  assertEq(a.jumps.toVector.map(x -> x.kind), ["quiet"])
+  assert(audit.text(a).contains("of its level, unexplained, which the daemon held back as quiet"), audit.text(a))

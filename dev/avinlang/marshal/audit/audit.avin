@@ -40,19 +40,25 @@ private num(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong).
 
 private flag(ev: Json, key: string) -> bool = ev.get(key).flatMap(v -> v.asBool).getOrElse(false)
 
+// A count the event says, -1 where it does not.
+private said(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong).getOrElse(-1)
+
 // A start while a job of a higher level was queued: whether that job `fit` by reservations
 // (`fitted`, `not fitted`, or `unknown` where no budget was given and the start logged none). A job
 // that did not fit says `because`: `memory`, `polite`, `machine` (the live reading), `pressure`,
-// `disk` or `exclusive`; empty where the log of that start could not say.
-data Inversion(starter: long, waiting: long, fit: string, because: string = "")
+// `disk` or `exclusive`; empty where the log of that start could not say. `kind` is the why-kind the
+// start listed for that job among those it passed over (`unlisted` where the start lists jobs and not
+// that one; empty where the start listed none, as an older log's).
+data Inversion(starter: long, waiting: long, fit: string, because: string = "", kind: string = "")
 
 // A start that passed a job of its own level which came first: `reason` is `borrowing`,
-// `dependency` or `held` where the earlier job could not be started, else `unexplained`.
-data Jump(starter: long, earlier: long, reason: string)
+// `dependency` or `held` where the earlier job could not be started, else `unexplained`; `kind` as
+// for an `Inversion`.
+data Jump(starter: long, earlier: long, reason: string, kind: string = "")
 
-// How long a job waited from submit to its first start, and its last WHY before it started: empty
+// How long a job waited from submit to its first start (at `at`), and its last WHY before it started: empty
 // where the log did not say.
-data Wait(id: long, level: string, ms: long, why: string)
+data Wait(id: long, level: string, ms: long, why: string, at: long = 0)
 
 // What a `started` event says the scheduler judged that start against: the budget in force, what
 // running jobs held (`holds`) and had not touched, the room nominated for jobs (id, bytes), the
@@ -71,8 +77,18 @@ data Facts(
 // A stretch of memory pressure: its level, when it began and, where the log shows it, when it ended.
 data Period(level: string, began: long, ended: long)
 
-// A job marshal stopped itself: `preempted`, `evicted` or `oom`.
-data Disruption(id: long, how: string, ts: long)
+// A job marshal stopped itself: `preempted`, `evicted` or `oom`; `by` is the job whose start preempted
+// it (0 where the log does not say).
+data Disruption(id: long, how: string, ts: long, by: long = 0)
+
+// A job that ended as `killed`: its `cause` (the daemon's: `kill`, `kill_many`, `stop_force`,
+// `terminated`, `restart`; empty from an older log), the pid that asked (0 unknown), the state it was
+// `was` in (`queued`, `held`, `waiting`, `running`, `stopping`; empty from an older log) and its code.
+data Killing(id: long, cause: string, byPid: long, was: string, code: long)
+
+// A `sample` event of the machine: when, the memory available, the memory used outside marshal, what
+// marshal's jobs hold in the books and are measured using (-1 where unread).
+data Sample(ts: long, available: long, outside: long, holds: long, used: long)
 
 // A job as the log has it so far.
 class Track(val id: long)
@@ -128,6 +144,9 @@ class Audit(val budget: long, val since: long)
   var grewPreempted = 0
   var grewEvicted = 0
   val ends = Buffer[string]()
+  // the machine samples the log holds, oldest first, and the jobs killed in the window
+  val samples = Buffer[Sample]()
+  val killings = Buffer[Killing]()
 
   add(line: string)
     if line.trim.isEmpty then return
@@ -137,6 +156,9 @@ class Audit(val budget: long, val since: long)
         unreadable += 1
         return
     val name = str(ev, "event")
+    if name == "sample"
+      samples += Sample(num(ev, "ts"), said(ev, "available"), said(ev, "outside"), said(ev, "holds"), said(ev, "used"))
+      return
     val id = num(ev, "id")
     val ofDaemon = name == "daemon_started" || name == "daemon_stopped" || name == "pressure"
     if name.isEmpty || (id == 0 && !ofDaemon)
@@ -179,7 +201,7 @@ class Audit(val budget: long, val since: long)
       return
     if name == "preempted" || name == "evicted"
       j.preempts += if name == "preempted" then 1 else 0
-      if counted then disruptions += Disruption(id, name, ts)
+      if counted then disruptions += Disruption(id, name, ts, num(ev, "by"))
     if name == "stopping" && counted && flag(ev, "grew_after_settling")
       if str(ev, "why") == "preempted" then grewPreempted += 1
       if str(ev, "why") == "evicted" then grewEvicted += 1
@@ -237,10 +259,23 @@ class Audit(val budget: long, val since: long)
         )
         ("fitted", "")
 
+  // The jobs start `ev` says it passed over, with each one's why-kind; None for a start that lists
+  // none (an older log's, or one that passed no job over).
+  private passedOf(ev: Json) -> Option[Vector[(long, string)]] = ev.get("passed_over").flatMap(a -> a.asVector).map(
+    xs -> xs.map(x -> (num(x, "id"), str(x, "why_kind")))
+  )
+
+  // The why-kind `passed` gives job `id`: `unlisted` where it lists jobs and not that one, empty where
+  // it lists none.
+  private passedKind(passed: Option[Vector[(long, string)]], id: long) -> string = passed match
+    Some(xs) -> xs.find(x -> x.0 == id).map(x -> x.1).getOrElse("unlisted")
+    None -> ""
+
   // Job `j` starts (`ev`): what it passed, and how long it waited.
   private started(j: Track, ev: Json, ts: long, counted: bool)
     val (held, n) = running(j)
     val facts = factsOf(ev)
+    val passed = passedOf(ev)
     if counted
       if facts.isDefined then startsExact += 1 else startsBare += 1
     for q in live.values.toVector.sortBy(x -> x.id)
@@ -249,11 +284,11 @@ class Audit(val budget: long, val since: long)
       val earlier = q.level == j.level && q.id < j.id
       if q.state == "queued" && ahead
         val (f, because) = fit(q, held, n, facts)
-        if counted then inversions += Inversion(j.id, q.id, f, because)
+        if counted then inversions += Inversion(j.id, q.id, f, because, passedKind(passed, q.id))
       elif q.state == "queued" && earlier
         val (f, _) = fit(q, held, n, facts)
         val reason = if j.borrower && f != "fitted" then "borrowing" else "unexplained"
-        if counted then jumps += Jump(j.id, q.id, reason)
+        if counted then jumps += Jump(j.id, q.id, reason, passedKind(passed, q.id))
       elif earlier && q.state == "waiting"
         if counted then jumps += Jump(j.id, q.id, "dependency")
       elif earlier && q.state == "held"
@@ -263,13 +298,15 @@ class Audit(val budget: long, val since: long)
       // the WHY the job started with, else the last one an event of it showed
       val why = if ev.get("why_before").isDefined then str(ev, "why_before") else j.lastWhy
       if ev.get("why_before").isEmpty && j.lastWhy.isEmpty then whyMissing += 1
-      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why)
+      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why, ts)
 
   // Job `j` ends: how, its reservation against its peak, and a disruption it was.
   private ended(j: Track, ev: Json, ts: long, counted: bool)
     if !counted || j.external then return
     val outcome = str(ev, "outcome")
     ends += ledger.howWord(outcome, num(ev, "code"))
+    if outcome == "killed"
+      killings += Killing(j.id, str(ev, "cause"), num(ev, "by_pid"), str(ev, "was"), num(ev, "code"))
     if outcome == "oom" || outcome == "evicted" then disruptions += Disruption(j.id, outcome, ts)
     val peak = num(ev, "peak")
     val runMs = num(ev, "run_ms")
@@ -358,16 +395,26 @@ lastDaemonStart(file: string) -> long
     val _ = f.close()
   at
 
-// The audit of the event log `file` (an absent log audits as empty), of what happened since `since`
-// or, where that is 0, since the daemon last started.
+// The rotated log of event log `file`: `events.v7.jsonl` becomes `events.v7.1.jsonl` when it passes its
+// size (`daemon.rotateEvents`).
+rotatedOf(file: string) -> string = if file.endsWith(".jsonl") then file.slice(
+  0,
+  file.byteLength - 6
+) + ".1.jsonl" else file + ".1"
+
+// The audit of the event log `file` and the rotated log before it, where there is one (an absent log
+// audits as empty), of what happened since `since` or, where that is 0, since the daemon last started.
 readAudit(file: string, budget: long, since: long) -> Audit
-  val a = Audit(budget, if since > 0 then since else lastDaemonStart(file))
-  for f in fs.open(file).ok.toList
-    loop
-      f.readLine() match
-        Ok(Some(line)) -> a.add(line)
-        _ -> break
-    val _ = f.close()
+  val files = [rotatedOf(file), file]
+  val last = files.map(f -> lastDaemonStart(f)).sorted.last
+  val a = Audit(budget, if since > 0 then since else last)
+  for name in files
+    for f in fs.open(name).ok.toList
+      loop
+        f.readLine() match
+          Ok(Some(line)) -> a.add(line)
+          _ -> break
+      val _ = f.close()
   a
 
 // Hundredths as `1.25`.
@@ -405,6 +452,57 @@ private p90Text(a: Audit, level: string) -> string =
 private ratioP50(a: Audit) -> string =
   val r = a.allRatios()
   if r.isEmpty then "-" else hundredths(pct(r, 50))
+
+// How near (ms) a machine sample must be to a wait to say what the machine was doing then.
+private val SampleReachMs: long = 60000
+
+// The sample nearest in time to `at` within `SampleReachMs`; None for none (`at` 0: not logged).
+nearestSample(a: Audit, at: long) -> Option[Sample]
+  if at <= 0 || a.samples.isEmpty then return None
+  val near = a.samples.toVector.sortBy(s -> if s.ts > at then s.ts - at else at - s.ts).head
+  if (if near.ts > at then near.ts - at else at - near.ts) <= SampleReachMs then Some(near) else None
+
+// What held a job back that waited on `machine` (the live reading), by the sample nearest its start:
+// `outside` where memory used outside marshal was more than marshal's own untouched holds (what its
+// jobs hold in the books and had not yet used), `untouched` where it was less, `unknown` where there
+// is no sample, or it could not tell outside from inside.
+machineCause(a: Audit, w: Wait) -> string = nearestSample(a, w.at) match
+  Some(s) if s.outside >= 0 && s.holds >= 0 && s.used >= 0 ->
+    if s.outside > (if s.holds > s.used then s.holds - s.used else 0) then "outside" else "untouched"
+  _ -> "unknown"
+
+// The first starts that waited on `machine`, by what `machineCause` says, as (outside, untouched, unknown).
+machineWaits(a: Audit) -> (int, int, int)
+  val causes = a.waits.toVector.filter(w -> daemon.whyKind(w.why) == "machine").map(w -> machineCause(a, w))
+  (
+    causes.filter(c -> c == "outside").length,
+    causes.filter(c -> c == "untouched").length,
+    causes.filter(c -> c == "unknown").length
+  )
+
+// What a start's list of passed-over jobs says of a waiting job it passed, by its `kind` (see
+// `Inversion`), as words to follow a PROBLEM line; empty for an older log's start.
+private passedText(kind: string) -> string = kind match
+  "" -> ""
+  "unlisted" -> ", though the start did not list it as passed over"
+  k -> s", which the daemon held back as $k"
+
+// The kill causes, most first: `kill 3, kill_many 1`; a kill the log gives no cause for is `unknown`.
+killCauses(a: Audit) -> Vector[(string, int)]
+  val causes = a.killings.toVector.map(k -> if k.cause.isEmpty then "unknown" else k.cause)
+  causes.distinct.map(c -> (c, causes.filter(x -> x == c).length)).sortWith(
+    (x, y) -> if x.1 != y.1 then y.1 - x.1 elif x.0 < y.0 then -1 elif x.0 > y.0 then 1 else 0
+  )
+
+// One kill as a line: `job 12 killed by kill (pid 345, was queued, code 0)`.
+private killLine(k: Killing) -> string
+  val cause = if k.cause.isEmpty then "unknown cause" else k.cause
+  val facts = [
+    (if k.byPid > 0 then s"pid ${k.byPid}" else ""),
+    (if k.was.isEmpty then "" else s"was ${k.was}"),
+    s"code ${k.code}"
+  ]
+  s"job ${k.id} killed by $cause (" + facts.filter(f -> f.nonEmpty).mkString(", ") + ")"
 
 // What the window's events do not say, which the audit would use: only what is really absent, so a
 // log from the current daemon has nothing here.
@@ -454,9 +552,9 @@ text(a: Audit) -> string
   val js = a.jumps.toVector
   out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, unexplained ${countJumps(js, "unexplained")})"
   for i in a.inversions.filter(i -> i.fit == "fitted")
-    out += s"  PROBLEM job ${i.starter} started while higher job ${i.waiting} waited and fitted"
+    out += s"  PROBLEM job ${i.starter} started while higher job ${i.waiting} waited and fitted${passedText(i.kind)}"
   for x in a.jumps.filter(x -> x.reason == "unexplained")
-    out += s"  PROBLEM job ${x.starter} started ahead of earlier job ${x.earlier} of its level, unexplained"
+    out += s"  PROBLEM job ${x.starter} started ahead of earlier job ${x.earlier} of its level, unexplained${passedText(x.kind)}"
   out += ""
   out += "waiting (submit to first start)"
   for level in Levels
@@ -466,6 +564,9 @@ text(a: Audit) -> string
   if a.waits.isEmpty then out += "  no job started"
   val kinds = waitKinds(a)
   if kinds.nonEmpty then out += "  waited on: " + kinds.map(k -> s"${k.0} ${k.1}").mkString(", ")
+  val (outside, untouched, unknown) = machineWaits(a)
+  if outside + untouched + unknown > 0
+    out += s"  machine waits: ${outside + untouched + unknown} (memory used outside marshal $outside, marshal's own untouched holds $untouched, no telling $unknown)"
   for w in a.waits.sortBy(x -> 0 - x.ms).take(3)
     out += s"  longest: job ${w.id} (${w.level}) ${dur(w.ms)}, why: " + (if w.why.isEmpty then "none" else w.why)
   out += ""
@@ -494,7 +595,15 @@ text(a: Audit) -> string
   val twice = a.twicePreempted()
   if twice.nonEmpty then out += s"  PROBLEM preempted more than once (I7): job ${shown(twice)}"
   for d in a.disruptions.take(10)
-    out += s"  job ${d.id} ${d.how}"
+    out += s"  job ${d.id} ${d.how}" + (if d.by > 0 then s" by job ${d.by}" else "")
+  if a.killings.nonEmpty
+    out += ""
+    out += "kills"
+    val never = a.killings.filter(k -> k.was == "queued" || k.was == "held" || k.was == "waiting").length
+    out += s"  ${a.killings.length} killed (" + killCauses(a).map(
+      c -> s"${c.0} ${c.1}"
+    ).mkString(", ") + s"), code 0: ${a.killings.filter(k -> k.code == 0).length}, never ran: $never"
+    for k in a.killings.take(10) do out += s"  ${killLine(k)}"
   out += ""
   out += "throughput"
   val hours = (if span < 60000 then 60000 else span)
@@ -545,7 +654,12 @@ toJson(a: Audit) -> Json = Json.obj(
         "inversions",
         Json.Arr(
           a.inversions.toVector.map(
-            i -> Json.obj(("starter", Json.num(i.starter)), ("waiting", Json.num(i.waiting)), ("fit", Json.str(i.fit)))
+            i -> Json.obj(
+              ("starter", Json.num(i.starter)),
+              ("waiting", Json.num(i.waiting)),
+              ("fit", Json.str(i.fit)),
+              ("why_kind", Json.str(i.kind))
+            )
           )
         )
       ),
@@ -556,7 +670,8 @@ toJson(a: Audit) -> Json = Json.obj(
             x -> Json.obj(
               ("starter", Json.num(x.starter)),
               ("earlier", Json.num(x.earlier)),
-              ("reason", Json.str(x.reason))
+              ("reason", Json.str(x.reason)),
+              ("why_kind", Json.str(x.kind))
             )
           )
         )
@@ -570,6 +685,14 @@ toJson(a: Audit) -> Json = Json.obj(
     )
   ),
   ("waited_on", Json.obj(waitKinds(a).map(k -> (k.0, Json.num(k.1)))*)),
+  (
+    "machine_waits",
+    Json.obj(
+      ("outside", Json.num(machineWaits(a).0)),
+      ("untouched", Json.num(machineWaits(a).1)),
+      ("unknown", Json.num(machineWaits(a).2))
+    )
+  ),
   (
     "longest_waits",
     Json.Arr(
@@ -600,9 +723,38 @@ toJson(a: Audit) -> Json = Json.obj(
       ("oom", Json.num(a.disruptions.filter(d -> d.how == "oom").length)),
       ("settled_grew_preempted", Json.num(a.grewPreempted)),
       ("settled_grew_evicted", Json.num(a.grewEvicted)),
-      ("preempted_twice", Json.Arr(a.twicePreempted().map(i -> Json.num(i))))
+      ("preempted_twice", Json.Arr(a.twicePreempted().map(i -> Json.num(i)))),
+      (
+        "preemptions",
+        Json.Arr(
+          a.disruptions.filter(d -> d.how == "preempted").toVector.map(
+            d -> Json.obj(("id", Json.num(d.id)), ("by", Json.num(d.by)))
+          )
+        )
+      )
     )
   ),
+  (
+    "kills",
+    Json.obj(
+      ("causes", Json.obj(killCauses(a).map(c -> (c.0, Json.num(c.1)))*)),
+      (
+        "jobs",
+        Json.Arr(
+          a.killings.toVector.map(
+            k -> Json.obj(
+              ("id", Json.num(k.id)),
+              ("cause", Json.str(k.cause)),
+              ("by_pid", Json.num(k.byPid)),
+              ("was", Json.str(k.was)),
+              ("code", Json.num(k.code))
+            )
+          )
+        )
+      )
+    )
+  ),
+  ("samples", Json.num(a.samples.length)),
   ("ended", Json.num(a.ends.length)),
   ("outcomes", Json.obj(a.ends.toVector.distinct.sorted.map(w -> (w, Json.num(a.ends.filter(e -> e == w).length)))*)),
   (
