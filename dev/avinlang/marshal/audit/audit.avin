@@ -86,6 +86,10 @@ data Disruption(id: long, how: string, ts: long, by: long = 0)
 // `was` in (`queued`, `held`, `waiting`, `running`, `stopping`; empty from an older log) and its code.
 data Killing(id: long, cause: string, byPid: long, was: string, code: long)
 
+// A job marshal evicted to protect the machine in danger (kill cause `protect`, on its `stopping`
+// event): when, the run time it lost (how long that run had run) and when that run began.
+data Protection(id: long, ts: long, lostMs: long, began: long)
+
 // A `sample` event of the machine: when, the memory available, the memory used outside marshal, what
 // marshal's jobs hold in the books and are measured using (-1 where unread).
 data Sample(ts: long, available: long, outside: long, holds: long, used: long)
@@ -147,6 +151,8 @@ class Audit(val budget: long, val since: long)
   // the machine samples the log holds, oldest first, and the jobs killed in the window
   val samples = Buffer[Sample]()
   val killings = Buffer[Killing]()
+  // the protection kills in the window: what betting below the peak (design 3.6a) cost
+  val protections = Buffer[Protection]()
 
   add(line: string)
     if line.trim.isEmpty then return
@@ -202,6 +208,11 @@ class Audit(val budget: long, val since: long)
     if name == "preempted" || name == "evicted"
       j.preempts += if name == "preempted" then 1 else 0
       if counted then disruptions += Disruption(id, name, ts, num(ev, "by"))
+    if name == "stopping" && counted && str(ev, "cause") == daemon.CauseProtect
+      val began = num(ev, "startedAt")
+      // a daemon restarted while the job was stopping stops it again: the same run, counted once
+      if !protections.exists(p -> p.id == id && p.began == began)
+        protections += Protection(id, ts, if began > 0 && ts > began then ts - began else 0, began)
     if name == "stopping" && counted && flag(ev, "grew_after_settling")
       if str(ev, "why") == "preempted" then grewPreempted += 1
       if str(ev, "why") == "evicted" then grewEvicted += 1
@@ -315,7 +326,8 @@ class Audit(val budget: long, val since: long)
     val measuredHold = ev.get("hold_seconds").isDefined && runMs > 0
     val held = if measuredHold then num(ev, "hold_seconds") * Mi * 1000 / runMs else j.resv
     val ratio = held * 100 / peak
-    if str(ev, "resvFrom") == "learned" then ratiosLearned += ratio else ratiosUnlearned += ratio
+    val from = str(ev, "resvFrom")
+    if from == "learned" || from == "booked" then ratiosLearned += ratio else ratiosUnlearned += ratio
     reservedMiBs += if measuredHold then num(ev, "hold_seconds") else j.resv / Mi * runMs / 1000
     if ev.get("mem_seconds").isDefined
       endsMeasured += 1
@@ -494,6 +506,13 @@ killCauses(a: Audit) -> Vector[(string, int)]
     (x, y) -> if x.1 != y.1 then y.1 - x.1 elif x.0 < y.0 then -1 elif x.0 > y.0 then 1 else 0
   )
 
+// The protection kills as a line: `protect: 3 evicted in danger (jobs 12, 14, 15), 1m lost`, the
+// run time lost being what their runs had run when they were evicted.
+protectText(a: Audit) -> string
+  val ps = a.protections.toVector
+  val lost = ps.map(p -> p.lostMs).sum
+  s"protect: ${ps.length} evicted in danger (jobs ${shown(ps.map(p -> p.id).distinct)}), ${dur(lost)} lost"
+
 // One kill as a line: `job 12 killed by kill (pid 345, was queued, code 0)`.
 private killLine(k: Killing) -> string
   val cause = if k.cause.isEmpty then "unknown cause" else k.cause
@@ -596,14 +615,17 @@ text(a: Audit) -> string
   if twice.nonEmpty then out += s"  PROBLEM preempted more than once (I7): job ${shown(twice)}"
   for d in a.disruptions.take(10)
     out += s"  job ${d.id} ${d.how}" + (if d.by > 0 then s" by job ${d.by}" else "")
-  if a.killings.nonEmpty
+  if a.killings.nonEmpty || a.protections.nonEmpty
     out += ""
     out += "kills"
+  if a.killings.nonEmpty
     val never = a.killings.filter(k -> k.was == "queued" || k.was == "held" || k.was == "waiting").length
     out += s"  ${a.killings.length} killed (" + killCauses(a).map(
       c -> s"${c.0} ${c.1}"
     ).mkString(", ") + s"), code 0: ${a.killings.filter(k -> k.code == 0).length}, never ran: $never"
     for k in a.killings.take(10) do out += s"  ${killLine(k)}"
+  if a.protections.nonEmpty
+    out += s"  ${protectText(a)}"
   out += ""
   out += "throughput"
   val hours = (if span < 60000 then 60000 else span)
@@ -738,6 +760,14 @@ toJson(a: Audit) -> Json = Json.obj(
     "kills",
     Json.obj(
       ("causes", Json.obj(killCauses(a).map(c -> (c.0, Json.num(c.1)))*)),
+      (
+        "protect",
+        Json.obj(
+          ("count", Json.num(a.protections.length)),
+          ("jobs", Json.Arr(a.protections.toVector.map(p -> p.id).distinct.map(i -> Json.num(i)))),
+          ("lost_ms", Json.num(a.protections.toVector.map(p -> p.lostMs).sum))
+        )
+      ),
       (
         "jobs",
         Json.Arr(

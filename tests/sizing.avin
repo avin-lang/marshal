@@ -3,8 +3,8 @@ module tests
 // In-run sizing (design 3.6), without a daemon: a job reserving `default_mem` with nothing learned
 // holds the default until its peak settles, then twice its peak (at least 1G), following the peak
 // upward; learned, given and external reservations are held as they were; what that frees starts
-// queued jobs in the same pass, polite mode's share included; a settled job that grows is evicted
-// first; and which of the daemon's jobs probe their size.
+// queued jobs in the same pass, polite mode's share included; a settled job that grows is counted
+// as such; and which of the daemon's jobs probe their size.
 import dev.avinlang.json
 import dev.avinlang.marshal.daemon
 import dev.avinlang.marshal.learn
@@ -129,19 +129,6 @@ szPoliteHolds()
   val settled = ids.map(id -> szRun(szJob(id, 8 * szG), 200 * szM, 200 * szM, Settled(200 * szM)))
   assertEq(sched.decide([third, szJob(4, 8 * szG)], settled, [], szCalm, cfg, 100), [Start(3, false)])
 
-@test("sizing: a settled job that grows past what it held when it settled is evicted first under pressure")
-szSettledSpikeEvictedFirst()
-  // it settled at 300M (1G held) and has grown to 3G; its hold followed it to 6G, so the books still
-  // fit, but it is over what it settled at, ahead of a borrower and of an older job
-  val spiker = Running(szJob(1, 8 * szG), 50, 3 * szG, false, false, false, 3 * szG, Settled(300 * szM))
-  val borrower = Running(szJob(2, 4 * szG), 60, 1 * szG, true)
-  val old = Running(szJob(3, 4 * szG), 10, 1 * szG, false)
-  val crit = Reading(PressureCritical, 20 * szG)
-  assertEq(sched.decide([], [old, borrower, spiker], [], crit, Config(32 * szG), 100), [Evict(1)])
-  // one still within what it settled at is not over: the borrower goes first
-  val calmJob = Running(szJob(1, 8 * szG), 50, 900 * szM, false, false, false, 900 * szM, Settled(300 * szM))
-  assertEq(sched.decide([], [old, borrower, calmJob], [], crit, Config(32 * szG), 100), [Evict(2)])
-
 // --- learned jobs settle too (design 3.5) ---
 
 // A daemon job of `spec` whose reservation of `resv` came from `from`.
@@ -229,24 +216,6 @@ szGivenNeverSettles()
   // nor one requeued after an eviction with a raised reservation
   assertEq(daemon.sizingOf(dmJobOf(Spec(["true"], "/tmp"), "evicted", 8 * szG)), Fixed)
 
-@test("sizing: under pressure a settled learned job over its capped hold is evicted first, the largest excess first")
-szLearnedOverEvictedFirst()
-  val crit = Reading(PressureCritical, 20 * szG)
-  val borrower = Running(szJob(2, 4 * szG), 60, 1 * szG, true)
-  val old = Running(szJob(3, 4 * szG), 10, 1 * szG, false)
-  // settled at 2G with a learned 3G: its hold and its basis are capped at 3G; at 3.5G it is over
-  val over = Running(szJob(1, 3 * szG), 50, 3584 * szM, false, false, false, 3584 * szM, Settled(2 * szG, 3 * szG))
-  assertEq(sched.basis(over), 3 * szG)
-  assertEq(sched.decide([], [old, borrower, over], [], crit, Config(32 * szG), 100), [Evict(1)])
-  // at 2.5G it is within its cap, so the borrower goes first
-  val within = Running(szJob(1, 3 * szG), 50, 2560 * szM, false, false, false, 2560 * szM, Settled(2 * szG, 3 * szG))
-  assertEq(sched.decide([], [old, borrower, within], [], crit, Config(32 * szG), 100), [Evict(2)])
-  // two over: the one further over its capped basis goes first, though its basis without the cap
-  // (twice 2G) would put it under
-  val capped = Running(szJob(4, 3 * szG), 70, 3800 * szM, false, false, false, 3800 * szM, Settled(2 * szG, 3 * szG))
-  val uncapped = Running(szJob(5, 8 * szG), 80, 2600 * szM, false, false, false, 2600 * szM, Settled(1 * szG, 0))
-  assertEq(sched.decide([], [uncapped, capped], [], crit, Config(32 * szG), 100), [Evict(4)])
-
 @test("sizing: an evicted job is requeued with its peak and a quarter where that is more, and never settles again")
 szAfterEviction()
   val spec = Spec(["true"], "/tmp")
@@ -261,8 +230,14 @@ szAfterEviction()
   val big = dmJobOf(spec, "learned", 6 * szG)
   big.peak = 8 * szG
   assertEq(daemon.afterEviction(big, budget), (10 * szG, "evicted"))
-  // a defaulted one takes its measured figure even below the default, at least 1G
+  // a defaulted one evicted before it settled keeps the default, unless its peak's figure is more
   val probe = dmJobOf(spec, "default", 8 * szG)
+  probe.peak = 100 * szM
+  assertEq(daemon.afterEviction(probe, budget), (8 * szG, "evicted"))
+  probe.peak = 8 * szG
+  assertEq(daemon.afterEviction(probe, budget), (10 * szG, "evicted"))
+  // once settled it takes its measured figure even below the default, at least 1G
+  probe.settledPeak = 100 * szM
   probe.peak = 2 * szG
   assertEq(daemon.afterEviction(probe, budget), (2560 * szM, "evicted"))
   probe.peak = 100 * szM

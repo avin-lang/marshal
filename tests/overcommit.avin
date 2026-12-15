@@ -1,0 +1,214 @@
+module tests
+
+// Booking below the peak and eviction in danger (design 3.5, 3.6a), without a daemon: what a job of a
+// well-known kind is booked at and holds, which jobs are booked at all, what an evicted job waits for
+// and says, how long an eviction's grace is, what audit counts of evictions, and that a saved state
+// and a learned file from before the booking still read.
+import dev.avinlang.json
+import dev.avinlang.marshal.audit
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.protocol.Spec
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Start, Booked, Fixed, Settling}
+import dev.avinlang.marshal.sched.{Normal, PressureNormal}
+
+private val ocG: long = 1073741824
+private val ocM: long = 1048576
+private val ocS: learn.Settings = learn.Settings(8 * ocG, 64 * ocG)
+
+// `key` learned from counted runs with these peaks and averages, in MiB, oldest first.
+private ocRuns(key: string, peaks: Vector[long], avgs: Vector[long]) -> learn.Learned
+  var out: learn.Learned = Map()
+  for i in 0 ..< peaks.length
+    val avg = if i < avgs.length then avgs(i) * ocM else long(0)
+    out = learn.recorded(out, key, learn.Ending(learn.Exited, 0, 60000, peaks(i) * ocM, 150, 0, avg), ocS)
+  out
+
+// `n` copies of `x`.
+private ocTimes(x: long, n: int) -> Vector[long]
+  val out = Buffer[long]()
+  for _ in 0 ..< n do out += x
+  out.toVector
+
+// A daemon job of `spec` reserving `resv` from `from`, booked at `book`.
+private ocJob(spec: Spec, from: string, resv: long, book: long) -> daemon.Job
+  val j = daemon.Job(1, spec, "/dev/null", 0, "normal", "o", "d", "o/k", resv, from, 0, "default")
+  j.book = book
+  j
+
+@test("overcommit: a counted run teaches its average use beside its peak; an uncounted one teaches none")
+ocLearnsAverages()
+  val l = ocRuns("o/k", [2000, 3000], [800, 900])
+  assertEq(l("o/k").avgs, [800 * ocM, 900 * ocM])
+  assertEq(l("o/k").peaks, [2000 * ocM, 3000 * ocM])
+  // a run with no measured average adds none; a killed run adds none either
+  val none = learn.recorded(l, "o/k", learn.Ending(learn.Exited, 0, 60000, 2 * ocG, 150), ocS)
+  assertEq(none("o/k").avgs.length, 2)
+  val killed = learn.recorded(l, "o/k", learn.Ending(learn.Killed, 0, 60000, 9 * ocG, 150, 0, ocG), ocS)
+  assertEq(killed("o/k").avgs.length, 2)
+
+@test("overcommit: a well-known kind is booked halfway from its p90 average to its p90 peak, rounded up")
+ocBookingBetweenAvgAndPeak()
+  // fettle/test-like: peaks about 2.1G, averages 0.8G
+  val l = ocRuns("o/k", [2100, 2100, 2100, 2100, 2100], [800, 800, 800, 800, 800])
+  val book = learn.booking(l, "o/k", ocS)
+  // 800M + (2100M - 800M) / 2 = 1450M, rounded up to the 256M step: 1536M
+  assertEq(book, 1536 * ocM)
+  assert(book > 800 * ocM && book < learn.reservation(l, "o/k", ocS).bytes, s"booked $book")
+  assertEq(learn.bookOf(800 * ocM, 2100 * ocM), 1450 * ocM)
+  // an average above the peak counts as the peak
+  assertEq(learn.bookOf(3 * ocG, 2 * ocG), 2 * ocG)
+  // the p90s, not the highest: one big run in ten moves it a tenth of its excess
+  val spiky = ocRuns("o/k", [2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 4000], ocTimes(500, 10))
+  assertEq(learn.booking(spiky, "o/k", ocS), 1536 * ocM)
+
+@test("overcommit: no booking under 5 runs, for a spread kind, without averages, or for another key")
+ocBookingOnlyWellKnown()
+  assertEq(learn.booking(ocRuns("o/k", [2000, 2000, 2000, 2000], ocTimes(800, 4)), "o/k", ocS), 0)
+  assertEq(learn.booking(ocRuns("o/k", [1000, 1000, 1000, 1000, 8000], ocTimes(500, 5)), "o/k", ocS), 0)
+  assertEq(learn.booking(ocRuns("o/k", ocTimes(2000, 5), []), "o/k", ocS), 0)
+  assertEq(learn.booking(ocRuns("o/k", ocTimes(2000, 5), ocTimes(800, 5)), "o/other", ocS), 0)
+  // averages from older runs than the file had count from the first one learned
+  assert(learn.booking(ocRuns("o/k", ocTimes(2000, 5), [800]), "o/k", ocS) > 0, "one average")
+
+@test("overcommit: a booked job is admitted at its booking and holds it, or 1.1x what it uses now")
+ocBookedHold()
+  val j = Job(1, 1, Normal, 1536 * ocM, 0)
+  val r = Running(j, 0, 500 * ocM, false, false, false, 500 * ocM, Booked(1536 * ocM))
+  assertEq(sched.holding(r), 1536 * ocM)
+  // its use rises past its booking: the hold follows at 1.1x, and never sits below what it uses
+  val up = Running(j, 0, 2 * ocG, false, false, false, 2 * ocG, Booked(1536 * ocM))
+  assertEq(sched.holding(up), 2 * ocG * 11 / 10)
+  assert(sched.held(up) >= up.measured, "held covers its use")
+  // and back down with it, not below the booking
+  val down = Running(j, 0, 600 * ocM, false, false, false, 2 * ocG, Booked(1536 * ocM))
+  assertEq(sched.holding(down), 1536 * ocM)
+  // the live check keeps only what it booked and has not touched: with 10G free a 6G job fits beside
+  // it (1G untouched, 2G floor), where beside the same job holding its learned 3G it would not
+  val cfg = Config(32 * ocG)
+  val reading = Reading(PressureNormal, 10 * ocG)
+  val next = Job(2, 2, Normal, 6 * ocG, 0)
+  assertEq(sched.decide([next], [r], [], reading, cfg, 10), [Start(2, false)])
+  val learned = Running(Job(1, 1, Normal, 3 * ocG, 0), 0, 500 * ocM, false, false, false, 500 * ocM, Fixed)
+  assertEq(sched.decide([next], [learned], [], reading, cfg, 10), [])
+
+@test("overcommit: the daemon books only an unbound job of its own learned kind; others keep their sizing")
+ocDaemonBooks()
+  val spec = Spec(["true"], "/tmp")
+  val j = ocJob(spec, "learned", 3 * ocG, 1536 * ocM)
+  assert(daemon.booked(j), "booked")
+  assertEq(daemon.admittedAt(j), 1536 * ocM)
+  assertEq(daemon.sizingOf(j), Booked(1536 * ocM))
+  assertEq(daemon.schedJob(j, false).resv, 1536 * ocM)
+  assertEq(daemon.viewOf(j).resv, 1536 * ocM)
+  assertEq(daemon.viewOf(j).resvFrom, "booked")
+  // --mem, --external, --exclusive, a parent's or default reservation, an eviction: not booked
+  for (s, from) in [
+    (Spec(["true"], "/tmp", mem = 4 * ocG), "given"),
+    (Spec(["true"], "/tmp", external = true), "external"),
+    (Spec(["true"], "/tmp", exclusive = true), "learned"),
+    (spec, "parent"),
+    (spec, "default"),
+    (spec, "evicted")
+  ]
+    val other = ocJob(s, from, 3 * ocG, 1536 * ocM)
+    assert(!daemon.booked(other), s"booked from $from")
+    assertEq(daemon.admittedAt(other), 3 * ocG)
+  assertEq(daemon.sizingOf(ocJob(spec, "learned", 3 * ocG, 0)), Settling)
+  assertEq(daemon.sizingOf(ocJob(spec, "evicted", 3 * ocG, 1536 * ocM)), Fixed)
+
+@test("overcommit: an evicted job waits for its whole reservation, and its WHY says why")
+ocEvictedWaitsForPeak()
+  // its eviction left it reserving its learned 3G (at least its peak and a quarter), not its booking
+  val j = ocJob(Spec(["true"], "/tmp"), "evicted", 3 * ocG, 1536 * ocM)
+  val sj = daemon.schedJob(j, false)
+  assertEq(sj.resv, 3 * ocG)
+  val cfg = Config(32 * ocG)
+  // 4.5G free: its booking and the 2G floor would fit, its reservation does not
+  assertEq(sched.decide([sj], [], [], Reading(PressureNormal, 9 * ocG / 2), cfg, 10), [])
+  assertEq(sched.decide([sj], [], [], Reading(PressureNormal, 5 * ocG), cfg, 10), [Start(1, false)])
+  assertEq(
+    daemon.evictedWhy(12000, 3 * ocG, "blocked (machine: 2.5G free)"),
+    "evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)"
+  )
+  assertEq(daemon.whyKind(daemon.evictedWhy(12000, 3 * ocG, "pressure (warn)")), "preempted")
+  // a WHY that is no wait for memory stands; and a job never evicted says nothing of it
+  assertEq(daemon.evictedWhy(12000, 3 * ocG, "after #4"), "after #4")
+  assertEq(daemon.evictedWhy(0, 3 * ocG, "blocked (machine: 2.5G free)"), "blocked (machine: 2.5G free)")
+
+@test("overcommit: a run's average is over the time measured, and none where a restart lost over half of it")
+ocAverageUse()
+  // 1G for a minute, all of it measured
+  assertEq(daemon.averageUse(1024 * 60000, 60000, 60000), ocG)
+  // the daemon restarted 20s into the run: 1G over the 40s it saw, not over the whole minute
+  assertEq(daemon.averageUse(1024 * 40000, 40000, 60000), ocG)
+  assertEq(daemon.averageUse(1024 * 20000, 20000, 60000), 0)
+  assertEq(daemon.averageUse(0, 0, 60000), 0)
+
+@test("overcommit: an eviction's grace is the preempt grace, at most 5s")
+ocEvictGrace()
+  assertEq(daemon.evictGrace(15000), 5000)
+  assertEq(daemon.evictGrace(1000), 1000)
+
+// A `stopping` event line of job `id` at `ts`, started at `startedAt`, with `extra` members.
+private ocStop(ts: long, id: long, startedAt: long, extra: string) -> string =
+  s"{\"ts\":$ts,\"event\":\"stopping\",\"id\":$id,\"state\":\"stopping\",\"level\":\"normal\",\"resv\":1,\"startedAt\":$startedAt$extra}"
+
+@test("overcommit: audit counts evictions in danger, the jobs, and the run time they lost")
+ocAuditProtectKills()
+  val a = audit.Audit(0, 0)
+  a.add(ocStop(20000, 4, 8000, ",\"why\":\"evicted\",\"cause\":\"protect\""))
+  a.add(ocStop(21000, 5, 1000, ",\"why\":\"evicted\",\"cause\":\"protect\""))
+  // a daemon restarted meanwhile stops job 5 again: the same run, counted once
+  a.add(ocStop(21500, 5, 1000, ",\"why\":\"evicted\",\"cause\":\"protect\""))
+  // a preemption is no protection kill
+  a.add(ocStop(22000, 6, 1000, ",\"why\":\"preempted\""))
+  assertEq(a.protections.length, 2)
+  val t = audit.text(a)
+  assert(t.contains("kills"), t)
+  assert(t.contains("protect: 2 evicted in danger (jobs 4, 5), 32s lost"), t)
+  val j = json.parse(audit.toJson(a).render).ok.get
+  assertEq(j("kills")("protect")("count").asLong, Some(2))
+  assertEq(j("kills")("protect")("lost_ms").asLong, Some(32000))
+  assertEq(j("kills")("protect")("jobs")(1).asLong, Some(5))
+  // none: no section
+  assert(!audit.text(audit.Audit(0, 0)).contains("protect:"), "none")
+
+@test("overcommit: audit counts a booked job's ratio among the learned ones")
+ocAuditBookedIsLearned()
+  val a = audit.Audit(0, 0)
+  a.add(
+    s"{\"ts\":9000,\"event\":\"finished\",\"id\":4,\"state\":\"ended\",\"outcome\":\"exit\",\"resv\":$ocG,\"resvFrom\":\"booked\",\"peak\":$ocG,\"startedAt\":1000,\"run_ms\":8000}"
+  )
+  assertEq(a.ratiosLearned.length, 1)
+  assertEq(a.ratiosUnlearned.length, 0)
+
+@test("overcommit: an evicted job is requeued three times; the fourth eviction ends it")
+ocEvictedRequeues()
+  assert(daemon.evictedRequeues(0) && daemon.evictedRequeues(2), "requeued")
+  assert(!daemon.evictedRequeues(3), "ended")
+
+@test("overcommit: a saved job without the booking fields reads, unbooked")
+ocOldStateReads()
+  val j = ocJob(Spec(["true"], "/tmp"), "learned", 3 * ocG, 0)
+  val text = json.encode(j)
+  assert(text.contains("\"book\":0") && text.contains("\"evictedRanMs\":0"), text)
+  val old = text.replace(",\"book\":0", "").replace(",\"evictedRanMs\":0", "")
+  assert(!old.contains("book") && !old.contains("evictedRanMs"), old)
+  val back = json.decode[daemon.Job](old).ok.get
+  assertEq(back.book, 0)
+  assertEq(back.evictedRanMs, 0)
+  assert(!daemon.booked(back), "unbooked")
+
+@test("overcommit: a learned file without averages reads, and writes them back")
+ocOldLearnedReads()
+  val text = "{\"version\":7,\"keys\":{\"o/k\":{\"peaks\":[1024],\"cores\":[1.5],\"durations\":[60000],\"runs\":1,\"overrun_ms\":0}}}"
+  val l = learn.decodeLearned(text).learned.ok.get
+  assertEq(l("o/k").avgs, Vector.empty[long]())
+  assertEq(l("o/k").peaks, [1024])
+  val again = learn.decodeLearned(learn.encodeLearned(ocRuns("o/k", [2000], [700]))).learned.ok.get
+  assertEq(again("o/k").avgs, [700 * ocM])
+  // averages that are not sizes refuse the file, as peaks do
+  val bad = text.replace("\"runs\":1", "\"runs\":1,\"avgs\":[\"x\"]")
+  assert(learn.decodeLearned(bad).learned.isErr, "bad averages")

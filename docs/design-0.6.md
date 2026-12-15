@@ -92,9 +92,18 @@ clock, and the e2e ones against a real daemon.
 - **I14 A hold tracks real use, and falls only once.** A running job without `--mem`,
   `--external` or `--exclusive` holds its reservation (learned or default) until it settles, falls
   once to `max(peak × 2, 1G)` (at most its learned reservation), and from then on only rises with
-  its peak. A `--mem` is held as given all the run. A settled job that grows past what it held when
-  it settled is evicted ahead of borrowers and of jobs within their holds, and is requeued holding
-  its reservation all its next run; each such preemption or eviction is counted by `marshal audit`.
+  its peak. A `--mem` is held as given all the run. A job of a well-known kind with learned averages
+  is booked below its peak instead (3.6a) and never holds less than 1.1 × what it uses now. A settled
+  job that grows past what it held when it settled and is then preempted or evicted is counted by
+  `marshal audit`; an evicted job is requeued holding its reservation all its next run.
+- **I15 Eviction protects the machine, youngest first, and is minimal.** Only in danger (critical
+  pressure, free memory below `kill_floor`, or warn pressure below `mem_floor`), never before the
+  quiet instant after the last round, and only marshal's own jobs that are not stopping and are
+  measured using something (never take-slot's runs). What the jobs already stopping use counts as
+  freed, so no second round starts while they cover the shortfall below `mem_floor`. The victims
+  cover what is left of it, or every candidate goes; a critical job goes only once every other
+  candidate goes; within the level group taken last no victim could be spared, and no older job goes
+  while the younger ones would cover what that group must (3.5).
 
 ## 2. Precedents
 
@@ -105,7 +114,8 @@ clock, and the e2e ones against a real daemon.
 | Backfill | Slurm backfill | **Every job has an enforced time limit** and is killed at it, so "it will end before the big job can start" is a promise the scheduler keeps | marshal has no enforced short limit, so it does no time-based backfill. Borrowing is space-based and preemptible, which is safe without any duration |
 | Reservation from history | Borg Autopilot, Kubernetes VPA | Per-job history, a high percentile of peaks plus a margin, an OOM raises the limit at once | Per exact command + directory, max of a short window times a margin, a measured overrun raises it at once (section 4) |
 | Two-layer memory admission | Kubernetes: requests vs allocatable at scheduling, kubelet eviction on `memory.available` | Accounting alone misses what runs outside the scheduler; a live threshold catches it | Reservation accounting plus a live check of free memory and pressure (3.3) |
-| Eviction under pressure | kubelet eviction ranking, systemd-oomd (PSI), earlyoom (MemAvailable) | Rank by usage over request, then priority; act on pressure before the kernel OOM killer picks blindly; one action then a pause | Eviction order 3.5; one eviction per `evict_interval` |
+| Eviction under pressure | kubelet eviction ranking, systemd-oomd (PSI), earlyoom (MemAvailable) | Rank by usage over request, then priority; act on pressure before the kernel OOM killer picks blindly; one action then a pause | Youngest first until the shortfall is covered, critical last (3.5); then a pause of `evict_interval`. Decided against kubelet's usage-over-request rank: with jobs booked below their peak (3.6a) every job may be "over", and the youngest loses the least work |
+| Overcommit | Borg (reclamation: reserve below the limit by observed usage), Kubernetes requests below limits | Admit on typical use, not on the worst case, and rely on eviction for the rare peak | A well-known kind is booked halfway from its typical average to its typical peak (3.6a); eviction in danger is the backstop |
 | Containment | systemd scopes, cgroup v2 `memory.max`, `memory.oom.group`, `cgroup.kill` | The kernel accounts and kills the whole tree; nothing escapes by double-forking | Linux: a cgroup per job. macOS: process groups plus tree tracking, stated as weaker (5.2) |
 | Hard time limits vs estimates | Slurm `--time`, LSF `-W` (limit) vs `-We` (estimate), Kubernetes `activeDeadlineSeconds` | The limit kills; the estimate only informs | The deadline kills (section 5); the learned duration only feeds the ETA |
 | Dependencies | Slurm `--dependency=afterok/afterany` | Plain predicates on other jobs' ends | `--after`, `--after-ok`, `--after-any` kept as they are |
@@ -138,12 +148,13 @@ clock, and the e2e ones against a real daemon.
 
 ```
 Job      { id, seq, level, resv, exclusive, held, after, eligibleSince,
-           noBorrow: bool,            // set when preempted or evicted once
+           noBorrow: bool,            // set when preempted or evicted
            stops,                     // times preempted or evicted, for MaxStops (3.2)
            cores,                     // learned peak cores, -1 unknown (3.2a)
            state: queued | waiting | running | stopping | ended }
 Running  { job, startedAt, measured, borrower: bool,
            cores }                    // measured now, else job.cores (3.2a)
+Running  sizing: Fixed | Settling | Settled(peak, cap, wellKnown) | Booked(book)   // 3.6, 3.6a
 Reading  { pressure: normal | warn | critical | unknown, available, swapGrowth }
 Config   { budget (polite applied), memFloor, killFloor, evictInterval, cpuLimit }
 ```
@@ -166,8 +177,8 @@ The daemon runs `decide` on every event (submit, end, release, amend, measuremen
 ```
 decide(jobs, running, nominated, reading, cfg) -> actions:
   unnominate every job not eligible and queued     // I3a, even under pressure
-  if reading.pressure == critical or reading.available < cfg.killFloor:
-      return evictOne()                              // 3.5; nothing starts this pass
+  if danger(reading, cfg):                           // critical, < killFloor, or warn < memFloor
+      return protectionVictims() if now >= evictAfter // 3.5, I15; nothing starts this pass
   if reading.pressure == warn: return []             // I2
   blockedAhead = false                               // some eligible job ahead does not fit
   preemptorWaits = false                             // some job passed over could preempt (I7)
@@ -319,7 +330,7 @@ alone on macOS, and the record says so.
 - **Two critical jobs.** First come, first served. The second may borrow room the first cannot use
   yet. If the first then needs that room, the second is preempted and starts again as soon as it
   fits beside the first, with `noBorrow` set.
-- **Low jobs.** Low jobs borrow like any level. They are first among victims and first in eviction,
+- **Low jobs.** Low jobs borrow like any level. They are first among preemption victims,
   run at nice 19 (Linux: `cpu.weight` 1), and never age into normal. A low job may wait forever on a
   busy machine. That is its meaning, as with Slurm's scavenger QOS.
 - **Reservations (owner, 2026-12-12).** `marshal reserve --owner o --for t` declares a window for
@@ -393,20 +404,36 @@ way for a pod over its request. What happens next depends on the platform:
   marshal's own subtree has `memory.max = budget`. A runaway job is OOM-killed whole by the kernel;
   its `memory.events` `oom_kill` count makes the outcome `oom`. Inside marshal's subtree the kernel
   picks its victim, which `oom_score_adj` steers: low 1000, normal 500, urgent 200, critical 0.
-- **Every platform, by marshal.** When pressure is `critical` or available memory falls below
-  `killFloor`, `evictOne` kills one job, ranked as follows. First, jobs whose measured memory is
-  over their reservation (for a settled job, over what it held when it settled: `basis`, 3.6):
-  lowest level first, then largest excess. Then borrowers: lowest level,
-  then newest. Then the rest: lowest level, then newest. After an eviction nothing more is evicted
-  for `evict_interval` (10s), so the kernel can reclaim. systemd-oomd waits the same way after
-  acting.
+- **Every platform, by marshal: eviction in danger (owner, 2026-12-14).** The machine is in
+  danger when pressure is `critical`, available memory is below `kill_floor`, or pressure is `warn`
+  with available memory below `mem_floor`. Each pass in danger (marshal samples every second or
+  two) works out the shortfall, `max(mem_floor − available, 1 byte)`, less what the jobs already
+  stopping are measured using (they are on their way out; while they cover it, nothing more goes).
+  `protectionVictims` then takes marshal's own jobs that are not stopping and are measured using
+  something, **youngest first** (the latest start: the least work lost), the shortest run of them
+  whose measured use covers the rest, then spares again, in reverse, each whose survival still
+  leaves it covered. Critical jobs are taken (the same way) only where every other candidate together
+  cannot cover it, and then every other candidate goes; where even all of marshal's jobs cannot
+  cover it, all go. take-slot's runs are never taken. Level does not order the others: a young urgent
+  job goes before an old low one, since the old one has more work to lose. After a round nothing
+  more is evicted for `evict_interval` (10s), so the kernel can reclaim and the reading catch up.
+  systemd-oomd waits the same way after acting. The rule replaced 0.6's over-reservation-first
+  ranking (`evictOne`), which could not hold once jobs are booked below their peaks (3.6a): every
+  booked job is "over" in its busy moments. An eviction's grace (SIGTERM to SIGKILL) is
+  `preempt_grace`, at most 5s: in danger the machine cannot wait 15s, and a young victim has little
+  to save. Its `stopping` event says `cause: protect` (3.7).
 - **macOS** has only the second layer. Jetsam may kill a process outside marshal before marshal's
   next 2s sample, and nothing stops a job between samples.
 
-An evicted or `oom` job is requeued once, in its place, with `noBorrow` and its reservation raised
-to `peak × 1.25` where that is more. A job that sized itself in its run (3.6) is `Fixed` from then
-on (`resvFrom` `evicted`), so it holds that reservation all its next run and is not evicted again
-for the same growth. A second eviction or OOM ends it for good (outcome `evicted` or `oom`).
+An evicted job is requeued in its place, with `noBorrow` and its reservation raised to
+`peak × 1.25` where that is more, up to `MaxStops` (3) evictions; the next ends it for good (outcome
+`evicted`). It was evicted to protect the machine, not for a fault of its own, so one eviction is
+not the end of it. A job that sized itself in its run (3.6, 3.6a) is `Fixed` from then on (`resvFrom`
+`evicted`): its next run is admitted at its whole reservation, not at a booking, so it does not
+restart straight back into the squeeze but waits until its whole reservation (its learned figure,
+at least its peak and a quarter) passes the live check. While it waits for memory its WHY says so:
+`evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)`.
+An `oom` job is requeued once the same way; a second OOM ends it (outcome `oom`).
 
 ### 3.6 In-run sizing: what a running job holds
 
@@ -462,23 +489,67 @@ held(R)   = max(hold(R), measured(R))                       // what I1 charges
   stays `learned` or `parent` while a learned one does (it holds what it learned), and is `settled`
   once either has. `status`'s `held`
   is `Σ held(R)` and its `reserved` `Σ hold(R)`. The settle point is an event, `settled`.
-- **Safety net.** The one 3.5 already has. A settled job that outgrows memory brings pressure, and
-  `evictOne` handles it. For eviction, a settled job is "over its reservation" when it measures more
-  than it held at its settle point (`basis`), so the job that grew goes first though its hold has
-  followed it. A defaulted job is requeued with `peak × 1.25` (at least 1G, even below the default:
-  its size was measured); a learned one with the larger of that and its learned reservation. Both
+- **Safety net.** The one 3.5 already has. A settled job that outgrows memory brings danger, and
+  eviction (youngest first) handles it. A settled job "grew after settling" when it measures more
+  than it held at its settle point (`basis`). A defaulted job that had settled is requeued with `peak × 1.25` (at least 1G, even below the default:
+  its size was measured); one evicted before it settled, and a learned one, with the larger of that and
+  its reservation, since evictions take the young, whose peak so far says little. All
   are `Fixed` from then on. Each preemption or eviction of a settled job that had grown past its
   `basis` is marked on its `stopping` event (`grew_after_settling`), and `marshal audit` counts
   them under disruption (`settled then grew: preempted N, evicted M`; JSON
   `settled_grew_preempted`, `settled_grew_evicted`): the cost of settling, visible.
 - **Trade-off.** A job that is small for a long time and spikes late can cause an eviction while its
   key is unlearned: it is admitted beside others on its small figure, and the spike lands on a full
-  machine. The eviction kills only that job (it is over what it settled at), its requeue reserves
-  the spike, and its run teaches its key, so it happens at most once per key. Holding 8G for every
+  machine. Eviction takes the youngest jobs that cover the shortfall, the spiker among them only
+  where it is young enough or needed; once requeued it reserves the spike, and its run teaches its
+  key. Holding 8G for every
   unlearned job for its whole run cost an idle machine every day. For a learned job the same late
   spike can recur on every big run of a broad kind (the cap bounds what it holds, not what it uses);
   the audit count says how often, and a kind that pays it often is one the spread flag (4.1)
   suggests splitting.
+
+### 3.6a Booking below the peak: well-known kinds (owner, 2026-12-14)
+
+Over 48h of real load jobs held 684 GiB-hours of memory and used 175 (measured). A `fettle/test` run
+held about 4.2G all its 8 minutes against a 2.1G peak and a 0.8G average; 516 starts waited on the
+live check, which keeps every running job's held-but-untouched memory, while one 18s pressure
+period and no eviction came in the same 48h. So a job of a well-known kind is admitted, and held,
+below its peak, and eviction in danger (3.5) is the backstop. There is no dry run.
+
+```
+learned per key: avgs   each counted run's average use: its measured memory over the time it was
+                        measured (none where a daemon restart lost over half the run)   (4.2)
+book(key) = avg + (peak − avg) / 2,   avg = p90 of the last 10 averages,
+                                      peak = p90 of the last 10 peaks (an avg above it counts as it)
+            rounded up to 256M, at most the key's reservation
+sizing(R) = Booked(book)   a well-known kind (its own record: >= 5 counted runs, peaks not
+                           spread-flagged) with at least one average learned, no --mem,
+                           --external or --exclusive, reserving from its own record
+admitted at: book          (the queued job's resv the core sees; accounting and live check)
+hold(R)   = max(book, measured(R) × 1.1)   // never below what it uses now; follows it up and down
+```
+
+- **Who is booked.** Only a job reserving from its own key's record (`resvFrom` `learned`) whose key
+  is well known (`learn.wellKnown`, the same test as the 1.1× settled hold of 3.6) and has averages.
+  Unlearned, defaulted, parent's, `--mem`, `--external`, `--exclusive`, spread-flagged and evicted
+  jobs keep the sizing of 3.6 exactly. A well-known kind without averages yet (its record predates
+  them) settles at 1.1× its peak (3.6) until a counted run teaches one.
+- **No settling.** A booked job does not settle: its kind's runs already say what it uses. The
+  booking supersedes the 1.1× settled hold for the kinds that have it.
+- **Accounting.** `fits` and `held` take `hold(R)`, so the live check's untouched memory for a
+  booked job is `hold − measured`, at least a tenth of its use and at most `book`. I1, I3, I4, I6
+  and the nominations are unchanged: they read `held` and the queued job's `resv`, which for a
+  booked job is its booking. A nomination is the booking of the job it is for.
+- **Statistic.** The p90 over the last 10 runs, as the reservation already uses (4.2), for both
+  figures: one heavy run in ten moves each a tenth of its excess, and a kind whose runs vary keeps
+  more of its peak. Halfway between them is the owner's rule: the job usually uses well under the
+  booking, and its busy minutes take the rest from the floor and from other jobs' untouched holds.
+- **Shown.** `resvFrom` is `booked` for a booked job, queued or running; RESV is its booking or its
+  hold. `marshal audit` counts what the bet costs: the evictions in danger (kill cause `protect`),
+  their jobs and the run time they lost (3.7).
+- **Saved state.** `Job.book` (0 none) and `Job.evictedRanMs` default when absent, so a state file
+  from before reads strictly; the learned file keeps version 7 and reads a key without `avgs` as
+  none learned.
 
 ### 3.7 What the event log records for the audit
 
@@ -502,6 +573,11 @@ says, so the daemon logs the numbers it decided by and who caused each end, not 
   that never ran, or that `stop --force` or a TERM ended, has code 0 because there was no process
   status to report; one killed while running takes its process's status. Killing a `marshal run`
   client does not kill its job, so there is no such cause.
+- **`stopping`** of a job evicted in danger (3.5) has `why: evicted` and `cause: protect`. The
+  audit's kills section counts these protection kills, their jobs and the run time they lost (the
+  stop's time less the run's `startedAt`): `protect: 3 evicted in danger (jobs 12, 14, 15), 1m lost`
+  (JSON `kills.protect`: `count`, `jobs`, `lost_ms`). A requeued victim's `evicted` event carries
+  its run's `mem_seconds` and `hold_seconds` as before.
 - **`started`** has `passed_over`: `[{id, why_kind}]` for each job that was eligible, came ahead of
   the starter (a higher level, or the same level and an earlier submission) and stayed queued in the
   same pass, earliest first, at most 50; `why_kind` is that of the WHY the job showed when the pass
@@ -591,6 +667,7 @@ For a job without a kind:
 | --- | --- | --- |
 | peak memory | each run's measured peak (5.1) | the reservation: admission |
 | peak cores (p90 of 2s samples) | CPU time deltas | display (`top`, `ls`), and what the soft CPU check counts a job using until its first measurement (3.2a) |
+| average memory | counted runs' measured memory over their run time | with the peaks, the booking of a well-known kind (3.6a) |
 | duration | successful runs' wall time | ETA display and the learned deadline only |
 
 At most 20 entries are kept per key. A run counts if it ended by exiting, at any exit status, after
@@ -615,9 +692,8 @@ run then set a broad kind's reservation for ten runs: avin/filtered-test learned
 for runs whose median peak was 2.6G (p90 below reserves 6.5G; settling, 3.6, does the rest). Two
 things changed what an under-reservation costs. A learned job now settles in its run (3.6), so its
 reservation is what it holds for its first 30s and the most it holds after, not what it holds all
-run; and a job over its hold is charged what it measures (3.5) and evicted first under pressure,
-then requeued with its peak, so an under-reservation costs at most one eviction per run, which the
-audit counts. So the reservation is a high
+run; and a job over its hold is charged what it measures (3.5), and what
+it brings in the worst case is an eviction in danger (3.5), which the audit counts. So the reservation is a high
 percentile, as Autopilot's is, with the same 1.25 margin:
 
 - p90 by linear interpolation over the last 10 (the same window as before, so a real change in a
@@ -808,7 +884,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `hold`/`release` with filters, `groups` | drop | they existed to clear the way for urgent work; levels do that |
 | `priority <id> <n>` / `--up` / `--down` | drop | first come, first served within a level; numbers were a third ordering |
 | `priority --urgent` / `--low` | change to `amend <id> --level <l>` | one way to change a level; `top`'s u/w/n keys call it, and `c` is added for critical |
-| `amend` | keep, narrower | queued: `--level`, `--mem`, `--deadline`, `--label`, `--after`; running: `--deadline`, `--label`, `--level` (it changes the job's victim and eviction rank) |
+| `amend` | keep, narrower | queued: `--level`, `--mem`, `--deadline`, `--label`, `--after`; running: `--deadline`, `--label`, `--level` (it changes the job's preemption rank, and critical is evicted last) |
 | `pause` / `resume` with no id | keep | holds or releases the whole queue, for maintenance |
 | `pause <id>` / `resume <id>` | drop | SIGSTOP frees no memory; preemption is the honest form |
 | `polite` | keep | now scales only the memory budget; `polite_schedule` kept |

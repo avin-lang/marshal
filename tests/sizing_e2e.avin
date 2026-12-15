@@ -5,6 +5,7 @@ module tests
 // measured using, so a polite share that held two of them runs four; and a settled job that later
 // grows is the one evicted under pressure, requeued with its peak and a quarter, and nothing else.
 import avin.fs
+import dev.avinlang.marshal.learn
 
 // A 56G budget, the 8G default, and a short settle window.
 private val SizingConfig: string =
@@ -61,7 +62,7 @@ sizingLearnedSettles()
   assert(eventsOf(home, second).contains("settled"), eventsOf(home, second).mkString(","))
   assertEq(m(home, "kill", second.toString()).code, 0)
 
-@test("e2e sizing: a settled job that then grows is evicted under pressure, requeued at its peak and a quarter, alone")
+@test("e2e sizing: a settled job that then grows is evicted in danger, requeued at its peak and a quarter, alone")
 sizingSpikeEvicted()
   val home = newHome(
     "{\"memory\": \"10G\", \"settle_window\": \"4s\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\", \"evict_interval\": \"60s\"}"
@@ -75,7 +76,7 @@ sizingSpikeEvicted()
   assert(reaches(home, spiker, "running"), m(home, "ls").out)
   assert(within(30000, () -> view(home, spiker).resvFrom == "settled"), m(home, "ls").out)
   assertEq(view(home, spiker).resv, G)
-  // a job started after it: the newest, so only being over what it settled at puts the spiker first
+  // a job started after it: the youngest, spared since alone it could not cover the shortfall
   val other = submitted(home, "--mem", "1G", "--", "sleep", "300")
   assert(reaches(home, other, "running"), m(home, "ls").out)
   fs.writeText(home + "/grow", "").ok.get
@@ -83,7 +84,8 @@ sizingSpikeEvicted()
   // its hold followed the peak
   assert(view(home, spiker).resv >= 2 * long(1100) * 1024 * 1024, m(home, "ls").out)
   val grownPeak = view(home, spiker).peak
-  setPressure(home, 4, 0, 256 * 1024 * 1024)
+  // 1.5G free: 512M under the floor, which the spiker's 1.2G covers, so the younger job is spared
+  setPressure(home, 4, 0, 1536 * 1024 * 1024)
   assert(within(20000, () -> view(home, spiker).evictions == 1), m(home, "ls").out)
   setPressure(home, 1, 0, 40 * G)
   val v = view(home, spiker)
@@ -106,3 +108,32 @@ sizingSpikeEvicted()
   assert(reaches(home, spiker, "running"), m(home, "ls").out)
   assertEq(view(home, spiker).resvFrom, "evicted")
   for id in [spiker, other] do assertEq(m(home, "kill", id.toString()).code, 0)
+
+@test(
+  "e2e sizing: jobs of a well-known kind run at their booking where their reservations would not fit, and teach averages"
+)
+sizingBookedBelowPeak()
+  val home = newHome("{\"memory\": \"3G\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\"}")
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 40 * G)
+  // five runs learned, peaks of 2G and averages of 512M: 2.5G reserved, 1.25G booked
+  val peaks = "[2147483648,2147483648,2147483648,2147483648,2147483648]"
+  val avgs = "[536870912,536870912,536870912,536870912,536870912]"
+  fs.writeText(
+    home + "/memory.v7.json",
+    s"{\"version\":7,\"keys\":{\"lv/known\":{\"peaks\":$peaks,\"cores\":[],\"durations\":[],\"runs\":5,\"overrun_ms\":0,\"avgs\":$avgs}}}"
+  ).ok.get
+  val kind = ["--owner", "lv", "--kind", "known", "--", "perl", "-e"]
+  val short = submitted(home, (kind ++ ["$x = 'x' x (100 * 1024 * 1024); sleep 12"])*)
+  val long2 = submitted(home, (kind ++ ["$x = 'x' x (100 * 1024 * 1024); sleep 300"])*)
+  assert(reaches(home, short, "running") && reaches(home, long2, "running"), m(home, "ls").out)
+  for id in [short, long2]
+    assertEq(view(home, id).resvFrom, "booked")
+    assertEq(view(home, id).resv, 1280 * 1024 * 1024)
+  // the counted run adds its own measured average, under its peak
+  assertEq(m(home, "wait", short.toString()).code, 0)
+  val l = learn.loadLearned(home + "/memory.v7.json").learned.ok.get
+  assertEq(l("lv/known").avgs.length, 6)
+  assert(l("lv/known").avgs(5) > long(50) * 1024 * 1024, s"averaged ${l("lv/known").avgs(5)}")
+  assert(l("lv/known").avgs(5) <= l("lv/known").peaks(5), "an average is at most the peak")
+  assertEq(m(home, "kill", long2.toString()).code, 0)

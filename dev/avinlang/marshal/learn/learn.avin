@@ -27,7 +27,9 @@ module dev.avinlang.marshal.learn
 //   counts a job of the key using until it is first measured (`coresOf`);
 // - durations: each counted run's wall time where it exited 0;
 // - runs: how many counted runs it has had;
-// - overrunMs: the deadline the latest timeout hit since the last success, 0 for none.
+// - overrunMs: the deadline the latest timeout hit since the last success, 0 for none;
+// - avgs: each counted run's average use (its measured memory over its run time), where measured,
+//   which with the peaks books a job of a well-known kind (`booking`).
 //
 // A run counts when it ended by exiting, at any status, after at least `CountedMs`.
 //
@@ -67,7 +69,8 @@ data KeyRecord(
     cores: Vector[long] = [],
     durations: Vector[long] = [],
     runs: long = 0,
-    overrunMs: long = 0
+    overrunMs: long = 0,
+    avgs: Vector[long] = []
 )
 
 val NoRecord: KeyRecord = KeyRecord()
@@ -176,8 +179,8 @@ val LowerBoundEndings: Set[string] = {"killed", "preempted", "evicted", "timeout
 
 // One run's end, as learning reads it: how it ended (`Exited` and the rest), its exit status, how
 // long it ran, its measured peak in bytes (0 unmeasured), its peak cores in hundredths (-1
-// unmeasured) and the deadline it had (0 for none).
-data Ending(how: string, code: long, ranMs: long, peak: long, cores: long = -1, deadlineMs: long = 0)
+// unmeasured), the deadline it had (0 for none) and its average use in bytes (0 unmeasured).
+data Ending(how: string, code: long, ranMs: long, peak: long, cores: long = -1, deadlineMs: long = 0, avg: long = 0)
 
 // Whether `end` counts: it exited, at any status, after at least `CountedMs`.
 counts(end: Ending) -> bool = end.how == Exited && end.ranMs >= CountedMs
@@ -200,7 +203,8 @@ private taught(learned: Learned, key: string, end: Ending, s: Settings) -> KeyRe
       if end.cores >= 0 then kept(r.cores :+ end.cores) else r.cores,
       if ok then kept(r.durations :+ end.ranMs) else r.durations,
       r.runs + 1,
-      if ok then 0 else r.overrunMs
+      if ok then 0 else r.overrunMs,
+      if end.avg > 0 then kept(r.avgs :+ end.avg) else r.avgs
     )
   if !LowerBoundEndings.contains(end.how) then return r
   val above = end.peak > 0 && end.peak > reservation(learned, key, s).bytes
@@ -210,7 +214,8 @@ private taught(learned: Learned, key: string, end: Ending, s: Settings) -> KeyRe
     r.cores,
     r.durations,
     r.runs,
-    if end.how == TimedOut && hit > r.overrunMs then hit else r.overrunMs
+    if end.how == TimedOut && hit > r.overrunMs then hit else r.overrunMs,
+    r.avgs
   )
 
 private kept(xs: Vector[long]) -> Vector[long] = xs.takeRight(Kept)
@@ -319,6 +324,27 @@ wellKnown(learned: Learned, key: string) -> bool
 // The counted runs a kind needs to be well known.
 val KnownRuns: long = 5
 
+// What a job of `key` is booked at (design 3.6a), 0 for none: for a well-known kind (`wellKnown`) whose
+// own record holds at least one run's average use, halfway from its typical average to its typical
+// peak (`bookOf`), each the 90th percentile (`p90`) of the last `Window`, rounded up to
+// `ReservationStep` and never more than its reservation. Below the peak on purpose: a run averages
+// well under its peak, and the hold follows a run's use upward, with eviction in danger the backstop.
+booking(learned: Learned, key: string, s: Settings) -> long
+  if !wellKnown(learned, key) then return 0
+  val r = learned.get(key).getOrElse(NoRecord)
+  val avgs = recent(r.avgs)
+  val peaks = recent(r.peaks)
+  if avgs.isEmpty || peaks.isEmpty then return 0
+  val book = sized(bookOf(p90(avgs), p90(peaks)), s)
+  val most = reservation(learned, key, s).bytes
+  if book > most then most else book
+
+// Halfway from a typical average use `avg` to a typical peak `peak`: `avg + (peak - avg) / 2`; an
+// average above the peak counts as the peak.
+bookOf(avg: long, peak: long) -> long
+  val a = if avg > peak then peak else avg
+  a + (peak - a) / 2
+
 // How many times its lowest recent peak a kind's highest must be, and how far above it, to be flagged
 // as spreading: under 2G apart, the high end costs too little room to be worth splitting for.
 val SpreadRatio: long = 4
@@ -378,7 +404,8 @@ val LearnedVersion: long = 7
 val LearnedFileName: string = "memory.v7.json"
 
 //   {"version": 7, "keys": {"<key>": {"peaks": [bytes...], "cores": [1.25...],
-//    "durations": [ms...], "runs": N, "overrun_ms": N}, ...}}
+//    "durations": [ms...], "runs": N, "overrun_ms": N, "avgs": [bytes...]}, ...}}
+// `avgs` may be absent (a file written before it was learned): it reads as none.
 encodeLearned(learned: Learned) -> string
   val keys = learned.keys.toVector.sorted.map(
     k ->
@@ -390,7 +417,8 @@ encodeLearned(learned: Learned) -> string
           ("cores", Json.Arr(kept(r.cores).map(c -> coresJson(c)))),
           ("durations", Json.Arr(kept(r.durations).map(d -> Json.num(d)))),
           ("runs", Json.num(r.runs)),
-          ("overrun_ms", Json.num(r.overrunMs))
+          ("overrun_ms", Json.num(r.overrunMs)),
+          ("avgs", Json.Arr(kept(r.avgs).map(a -> Json.num(a))))
         )
       )
   )
@@ -421,7 +449,10 @@ private layoutOf(j: Json) -> Result[Learned, string]
     val over = v.get("overrun_ms").flatMap(n -> n.asLong).filter(n -> n >= 0).okOr(
       s"the overrun of `$k` is not milliseconds"
     )?
-    out += (k, KeyRecord(peaks, cores, took, runs, over))
+    val avgs = if v.get("avgs").isEmpty then Vector.empty[long]() else longsOf(v, "avgs", n -> n > 0).okOr(
+      s"the averages of `$k` are not sizes"
+    )?
+    out += (k, KeyRecord(peaks, cores, took, runs, over, avgs))
   Ok(out.toVector.toMap)
 
 private longsOf(v: Json, name: string, good: (long) -> bool) -> Option[Vector[long]]

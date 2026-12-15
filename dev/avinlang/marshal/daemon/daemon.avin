@@ -463,6 +463,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val j = Job(id, spec, log, t, spec.level, owner, description, key, resv.bytes, resv.from, dl.ms, dl.from)
     j.state = if spec.after.isEmpty then "queued" else "waiting"
     j.eligibleSince = t
+    // a job of a well-known kind is booked below its reservation (design 3.6a; `booked` asks the rest)
+    j.book = if resv.from == learn.FromOwn then learn.booking(learned, key, settings()) else 0
     jobs(id) = j
     record("submitted", j)
     val warning = memWarning(spec, id)
@@ -518,6 +520,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.peak = 0
     j.settledPeak = 0
     j.wellKnown = !j.learnKey.isEmpty && j.resvFrom == learn.FromOwn && learn.wellKnown(learned, j.learnKey)
+    j.evictedRanMs = 0
     j.peaks = []
     j.cores = -1
     j.known = []
@@ -525,6 +528,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.why = ""
     j.memMiBMs = 0
     j.holdMiBMs = 0
+    j.accruedMs = 0
     j.sampledAt = t
     j.meter = marshal.startMeter(t)
     j.quiet = marshal.quietStart(fs.size(j.log).getOrElse(0), t)
@@ -568,7 +572,13 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val grew = sched.grewAfterSettling(schedRunning(j))
     j.state = "stopping"
     j.stopWhy = why
-    record("stopping", j, [("why", Json.str(why))] ++ (if grew then [("grew_after_settling", Json.Bool(true))] else []))
+    // an eviction is marshal protecting the machine, a kill cause of its own (sampling.avin)
+    val cause = if why == learn.Evicted then [("cause", Json.str(CauseProtect))] else []
+    record(
+      "stopping",
+      j,
+      [("why", Json.str(why))] ++ cause ++ (if grew then [("grew_after_settling", Json.Bool(true))] else [])
+    )
     val home = self.home
     val id = j.id
     val pgid = j.pgid
@@ -631,11 +641,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     if how == learn.Preempted
       j.preemptions += 1
       requeue(j, "preempted")
-    elif how == learn.Evicted && j.evictions == 0
+    elif how == learn.Evicted && evictedRequeues(j.evictions)
+      // evicted to protect the machine, not for a fault of its own: requeued up to `MaxStops` times,
+      // admitted at its whole reservation from then on (`afterEviction`)
       j.evictions += 1
       val (resv, from) = afterEviction(j, config.budget)
       j.resv = resv
       j.resvFrom = from
+      j.book = 0
+      j.evictedRanMs = if ranMs > 0 then ranMs else 1
       requeue(j, "evicted")
     else
       if how == learn.Evicted then j.evictions += 1
@@ -644,7 +658,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // What job `j`'s run teaches its key: nothing for an external job, or one lost or cancelled.
   teach(j: Job, how: string, code: long, ranMs: long)
     if j.learnKey.isEmpty || how == "lost" then return
-    val end = learn.Ending(how, code, ranMs, j.peak, j.meter.peak, j.deadlineMs)
+    accrue(j, now(), j.measured)
+    val avg = averageUse(j.memMiBMs, j.accruedMs, ranMs)
+    val end = learn.Ending(how, code, ranMs, j.peak, j.meter.peak, j.deadlineMs, avg)
     learned = learn.recorded(learned, j.learnKey, end, settings())
     learn.saveLearned(home + "/" + learn.LearnedFileName, learned) match
       Ok(_) -> ()
@@ -957,7 +973,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           dirty = true
         Evict(id) ->
           evictAfter = t + config.evictIntervalMs
-          stopJob(jobs(id), learn.Evicted, config.preemptGraceMs)
+          stopJob(jobs(id), learn.Evicted, evictGrace(config.preemptGraceMs))
         AwaitQuiet(id) -> awaited += id
     tendGates(t, awaited.toVector)
     shareSlots()
@@ -1090,7 +1106,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val t = now()
       val why = if said == "starting" && atGate(j)
         marshal.gateWhy(j.gate, t, j.spec.quietLoad, config.quietSettleMs, quietWaitOf(j.spec))
-      else said
+      else evictedWhy(j.evictedRanMs, admittedAt(j), said)
       if why != j.why
         val kind = whyKind(why)
         val changed = kind != whyKind(j.why)
@@ -1193,6 +1209,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   accrue(j: Job, at: long, bytes: long)
     if !alive(j.state) || j.sampledAt <= 0 || at <= j.sampledAt then return
     val dt = at - j.sampledAt
+    j.accruedMs += dt
     j.memMiBMs += bytes * dt / MiB
     j.holdMiBMs += sched.holding(schedRunning(j)) * dt / MiB
     j.sampledAt = at
@@ -1272,7 +1289,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         if why == learn.TimedOut || why == learn.QuietOut then stopForTime(j, why) else stopJob(
           j,
           why,
-          config.preemptGraceMs
+          if why == learn.Evicted then evictGrace(config.preemptGraceMs) else config.preemptGraceMs
         )
     dirty = true
 

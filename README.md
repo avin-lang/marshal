@@ -93,8 +93,8 @@ is described by three names, each with one purpose:
   Until it is split, its reservation follows the high end and each run settles below it (see
   below), so a mixed kind wastes room only until a run settles, and is never unsafe.
 
-**What is learned.** For each key, the last 20 runs' peak memory, peak cores (shown, and counted by the CPU check until a run is measured) and
-successful durations. A run counts when it exited (at any status) after at least 10s. A run that was
+**What is learned.** For each key, the last 20 runs' peak memory, average memory, peak cores (shown, and counted by the CPU check
+until a run is measured) and successful durations. A run counts when it exited (at any status) after at least 10s. A run that was
 killed, preempted, evicted or timed out counts only as a lower bound, when its peak is above the
 reservation. The reservation, from the last 10 peaks:
 
@@ -118,9 +118,17 @@ the last three 2s samples. From then on it holds twice its peak so far (1.1 time
 kind: at least 5 counted runs, peaks not spread widely), at least 1G, following the peak upward and
 never falling; a learned job never holds more than its learned reservation, and is charged what it
 measures if it goes past that. So a broad kind's small runs free their room within
-a minute. A `--mem` is your word and is held as given all the run. A settled job that grows past what
-it settled at is the first evicted under memory pressure, and runs again holding its whole
-reservation; `marshal audit` counts these (`settled then grew`).
+a minute. A `--mem` is your word and is held as given all the run. `marshal audit` counts settled
+jobs that grew past what they settled at and were then stopped (`settled then grew`).
+
+**A well-known kind is booked below its peak.** Most runs use far less on average than at their peak,
+so once a well-known kind has also learned its runs' average memory (from its next counted run), its
+jobs are admitted at, and hold, `average + (peak − average) / 2`: each figure the p90 of the last 10
+runs, the result rounded up to 256M and never above the reservation. A kind averaging 0.8G with a
+2.1G peak books 1.5G. While the job runs it holds at least 1.1 times what it uses now, so the hold
+follows its use up, and back down to the booking. More jobs run at once this way, and now and then
+their peaks coincide; **eviction** (below) is what protects the machine then. Jobs with `--mem`,
+`--external` or `--exclusive`, and kinds with few runs or widely spread peaks, are never booked.
 
 ## Install
 
@@ -213,11 +221,18 @@ Outside a reservation a job is preempted at most once; under one, at most three 
 it waits for the window to end. Nothing decides on a guessed duration: the order and the memory are
 all.
 
-**Eviction.** When the machine's memory pressure turns critical, or free memory falls below
-`kill_floor`, marshal evicts one job: first one over its reservation (lowest level, largest excess),
-then borrowers, then the rest (lowest level, newest). It is requeued once in its place with its
-reservation raised to its peak × 1.25; a second eviction ends it (`evicted`). After an eviction
-nothing more is evicted for `evict_interval`. While pressure is `warn` nothing starts.
+**Eviction.** The machine is in danger when its memory pressure is critical, when free memory falls
+below `kill_floor`, or when pressure is `warn` with free memory below `mem_floor`. marshal then evicts
+its **youngest** jobs first (the least work lost), as many as it takes for their measured memory to
+bring free memory back to `mem_floor`, and spares any that turn out not to be needed. A critical job
+goes only when all the others together are not enough, and take-slot's runs never do. Each gets
+SIGTERM, then SIGKILL after `preempt_grace` (at most 5s here). While evicted jobs are still stopping,
+their memory counts as freed, and no new round begins within `evict_interval`.
+
+An evicted job goes back in the queue in its place and waits until its whole reservation fits (not its
+booking; raised to its peak × 1.25 where that is more), and holds it all its next run. Its WHY says
+so. A fourth eviction ends it (`evicted`). `marshal audit` counts these evictions and the run time they
+lost. While pressure is `warn` nothing starts.
 
 **The CPU check.** Nothing reserves CPU, but a normal or low job does not start while marshal's
 running jobs are measured using `cpu_limit` cores (by default the machine's logical cores): too many
@@ -268,6 +283,7 @@ why it has not started:
 | `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would start as a borrower that job #12 could preempt again, so it waits until #12 no longer does |
 | `preempted 3 times; reserved for sysl` | it has been stopped as often as a borrower may be, and waits for another owner's reservation to end |
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
+| `evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)` | it was evicted to protect the machine, and waits until its whole reservation fits; what blocks it now follows the colon |
 | `disk low` | free disk is under `disk_min` |
 | `exclusive #7 running`, `exclusive: 3 running` | an exclusive job runs, or this exclusive job waits for the machine to empty |
 | `waiting for quiet (load 18.2 > 6, 3m of 10m)` | a `--quiet-load` job waits for the load to settle (Benchmarks) |
@@ -369,7 +385,9 @@ What lets it name a cause, not only an outcome:
   stop began under an earlier daemon image), with `by_pid` for the asking process and `was`, the state it
   was killed in. A kill of a job that never ran (`queued`, `held`, `waiting`) and one by `stop_force` or
   `terminated` end with code 0, which is what `code 0` kills in a log are; audit's `kills` section counts
-  them apart. A preempted job's event names the job it was preempted for (`by`).
+  them apart. A job evicted to protect the machine says `cause` `protect` on its `stopping` event, and
+  the section counts those with the run time they lost (`protect: 3 evicted in danger (jobs 12, 14, 15),
+  1m lost`). A preempted job's event names the job it was preempted for (`by`).
 - **Order.** A `started` event lists the jobs it passed over (`passed_over`: id and why-kind of each
   eligible job of a higher level or an earlier submission left queued), so a "fitted" inversion says
   what the daemon thought held that job back.
@@ -389,7 +407,7 @@ marshal: job 4991 amended:
 
 | Option | Not started | Running |
 | --- | --- | --- |
-| `--level <l>` | yes, in its place by arrival | yes: it changes whom it is preempted and evicted before |
+| `--level <l>` | yes, in its place by arrival | yes: it changes whom it is preempted before; critical is evicted last |
 | `--deadline <t>`, `--deadline +<t>` | yes | yes, if still ahead of it |
 | `--description <text>` | yes | yes |
 | `--mem <size>` | yes | refused: it was admitted on it |
@@ -458,10 +476,10 @@ marshal 0.5 left.
 | `default_mem` | `"8G"` | the reservation of a key with nothing learned |
 | `default_deadline` | `"2h"` | the deadline of a key with nothing learned |
 | `kill_grace` | `"30s"` | SIGTERM to SIGKILL at a deadline or quiet timeout |
-| `preempt_grace` | `"15s"` | SIGTERM to SIGKILL for a preempted, evicted or killed job |
-| `mem_floor` | `"2G"` | the free memory kept beside a starting job |
-| `kill_floor` | `"1G"` | free memory below which one job is evicted |
-| `evict_interval` | `"10s"` | the pause after an eviction before another |
+| `preempt_grace` | `"15s"` | SIGTERM to SIGKILL for a preempted, evicted (at most 5s) or killed job |
+| `mem_floor` | `"2G"` | the free memory kept beside a starting job, and that evictions restore |
+| `kill_floor` | `"1G"` | free memory below which jobs are evicted, youngest first |
+| `evict_interval` | `"10s"` | the pause after a round of evictions before another |
 | `disk_min` | `"20G"` | the least free disk new jobs start beside; `"0"` for no guard |
 | `quiet_settle` | `"30s"` | how long the load must stay under a `--quiet-load` job's threshold before it starts |
 | `cpu_limit` | the logical cores | the CPU check: normal and low jobs wait while marshal's running jobs use this many cores (`18`, `17.5`); `"off"` for no check |

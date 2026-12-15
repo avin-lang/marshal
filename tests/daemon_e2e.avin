@@ -93,9 +93,42 @@ evictsUnderPressure()
   val v = view(home, id)
   assertEq(v.state, "queued")
   assert(v.noBorrow, "an evicted job never borrows again")
-  assert(v.why.startsWith("pressure"), v.why)
+  assert(v.why.startsWith("evicted under memory pressure after ") && v.why.endsWith(": pressure (critical)"), v.why)
   setPressure(home, 1, 0, 8 * G)
   assert(reaches(home, id, "running"), "it runs again once the pressure is gone")
+
+@test("daemon: in danger the youngest job is evicted first, alone where it covers the shortfall; audit counts it")
+evictsYoungestFirst()
+  val home = newHome(
+    "{\"memory\": \"10G\", \"preempt_grace\": \"1s\", \"evict_interval\": \"60s\", \"kill_grace\": \"1s\"}"
+  )
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 8 * G)
+  val alloc = ["--mem", "1G", "--", "perl", "-e", "$x = 'x' x (300 * 1024 * 1024); sleep 300"]
+  val ids = Buffer[long]()
+  // started one after another, so the last is the youngest
+  for _ in 0 ..< 3
+    val id = submitted(home, alloc*)
+    assert(reaches(home, id, "running"), m(home, "ls").out)
+    assert(within(20000, () -> view(home, id).peak > long(200 * 1024 * 1024)), "its use is measured")
+    ids += id
+  // critical, 1.8G free under the 2G floor: about 200M short, which the youngest's 300M covers
+  setPressure(home, 4, 0, 1843 * 1024 * 1024)
+  val youngest = ids(2)
+  assert(within(20000, () -> view(home, youngest).evictions == 1), m(home, "ls").out)
+  setPressure(home, 1, 0, 8 * G)
+  for id in [ids(0), ids(1)]
+    assertEq(view(home, id).evictions, 0)
+    assertEq(view(home, id).state, "running")
+  val stop = events(home).filter(
+    e -> e.get("id").flatMap(x -> x.asLong) == Some(youngest) && e("event").asString == Some("stopping")
+  )
+  assertEq(stop.length, 1)
+  assertEq(stop(0)("cause").asString, Some("protect"))
+  val audited = m(home, "audit").out
+  assert(audited.contains(s"protect: 1 evicted in danger (jobs $youngest)"), audited)
+  assert(reaches(home, youngest, "running"), "it runs again once the danger is gone")
+  for id in ids do assertEq(m(home, "kill", id.toString()).code, 0)
 
 @test("daemon: another owner's job starts as a borrower during a reservation and the reserving owner's job preempts it")
 reservationPreemptsOtherOwners()
