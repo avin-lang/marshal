@@ -573,7 +573,8 @@ The audit (`marshal audit`) can explain a wait, a kill or an order problem only 
 says, so the daemon logs the numbers it decided by and who caused each end, not only the outcomes.
 
 - **`sample`**, every 10 seconds (at the first measurement after the interval): `available`,
-  `pressure`, `swap` and `compressed` (bytes; -1 unread), `holds` (what marshal's running jobs hold in
+  `pressure`, `swap`, `compressed` and `file_cache` (the part of `available` that is file cache the
+  kernel would drop, 6.2) (bytes; -1 unread), `holds` (what marshal's running jobs hold in
   the books), `used` (what they are measured using), `outside` (the machine's memory less
   `available` and less `used`, never negative; -1 where it cannot be told) and `jobs`, `[[id, bytes],
   …]` for each running job. About 200 bytes and 20 per job: some 2 MB a day. Swap is
@@ -768,7 +769,7 @@ supplies the functions in `platform.macos.avin` and `platform.linux.avin` (avin 
 
 ```
 machine() -> Machine(cpus, memTotal)
-memoryNow() -> Reading(pressure, available, swapUsed)
+memoryNow() -> Reading(pressure, available, swapUsed, compressed, fileCache)
 spawn(spec: Spawn{argv, dir, env, log, nice, cpuWeight, memMax, oomScoreAdj}) -> Result[Handle, IoError]
 usage(h) -> Usage(memNow, memPeak, cpuNanos, pids)      // the whole tree
 signal(h, sig)                                         // every process of the job
@@ -795,7 +796,17 @@ run on a fake platform on every OS. Today's OS-specific code moves behind it: `m
 - **CPU**: `proc_pid_rusage` user and system time; machine ticks from `host_statistics`.
 - **Pressure**: `kern.memorystatus_vm_pressure_level` (1 normal, 2 warn, 4 critical) and swap growth
   over 60s from `vm.swapusage`. Available memory is free + inactive + purgeable + speculative pages
-  from `host_statistics64`.
+  from `host_statistics64`, plus the file cache the kernel would drop that those do not already
+  count: `max(0, external − filecache_min − inactive − speculative)` pages, where `external` is
+  `vm.page_pageable_external_count` (every file-backed page on the active, inactive and speculative
+  queues) and `filecache_min` is `vm.vm_page_filecache_min`, the file cache the kernel keeps by
+  compressing anonymous pages instead. Only `external − filecache_min` is the kernel's to drop; of
+  that, the speculative pages (all file-backed) and up to all the inactive ones are counted already,
+  and the kernel does not say how the inactive queue divides, so the least the uncounted part can be
+  is what is added. Nothing is counted twice, and no file cache counts while either sysctl is
+  unread. This is deliberately not `memory_pressure`'s "free percentage" (`kern.memorystatus_level`,
+  free + active + inactive + speculative over the machine), which counts every anonymous page as
+  if compressing it cost nothing. The `sample` event's `file_cache` is the part added (3.7).
 - **Containment and kill**: each job leads its own process group. Signals go to every recorded group
   and every tree member. *Guaranteed:* all processes that stay in the tree or its groups.
   *Approximate:* a daemonising process that calls `setsid` and is reparented can escape.

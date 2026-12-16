@@ -50,11 +50,67 @@ memoryAsVmStat()
   assert(r.swapUsed >= 0, s"swap ${r.swapUsed}")
   val total = Native.machine().memTotal
   assert(0 < r.available <= total, s"available ${r.available} of $total")
+  assert(r.fileCache >= 0, s"file cache ${r.fileCache}")
+  assert(r.fileCache <= r.available, s"file cache ${r.fileCache} of ${r.available}")
   // two readings a moment apart: the machine's free pages move, by far less than a gigabyte
-  val seen = vmStatAvailable()
+  val seen = vmStatAvailable() + r.fileCache
   val gap = if seen > r.available then seen - r.available else r.available - seen
-  assert(gap < long(1024) * 1024 * 1024, s"available ${r.available}, vm_stat $seen")
+  assert(gap < long(1024) * 1024 * 1024, s"available ${r.available}, vm_stat and file cache $seen")
   assertEq(marshal.readMemory().level, r.pressure)
+
+// A gigabyte in pages of 16K.
+private val fcG: long = 65536
+
+@test("file cache: only what lies above the kernel's floor and beyond the inactive and speculative pages counts")
+fileCacheAboveFloorAndCounted()
+  // 30G of file cache, a 15G floor, 5G inactive, 1G speculative: 9G the kernel would drop uncounted
+  assertEq(platform.fileCachePages(30 * fcG, 15 * fcG, 5 * fcG, fcG), 9 * fcG)
+  // one page beyond: one page
+  assertEq(platform.fileCachePages(21 * fcG + 1, 15 * fcG, 5 * fcG, fcG), 1)
+  // exactly at the sum: nothing
+  assertEq(platform.fileCachePages(21 * fcG, 15 * fcG, 5 * fcG, fcG), 0)
+
+@test("file cache: none at all, or none above the kernel's floor, counts nothing")
+fileCacheNoneOrBelowFloor()
+  assertEq(platform.fileCachePages(0, 15 * fcG, 0, 0), 0)
+  assertEq(platform.fileCachePages(0, 0, 0, 0), 0)
+  // below the floor the kernel compresses anonymous pages and keeps its file cache
+  assertEq(platform.fileCachePages(14 * fcG, 15 * fcG, 0, 0), 0)
+  assertEq(platform.fileCachePages(15 * fcG, 15 * fcG, 0, 0), 0)
+  // a floor of 0: every file-backed page not already counted
+  assertEq(platform.fileCachePages(10 * fcG, 0, 3 * fcG, fcG), 6 * fcG)
+
+@test("file cache: what the inactive and speculative pages may already hold is never counted twice")
+fileCacheOverlapsCounted()
+  // the reading of 2026-12-16: 821,930 file-backed pages, a floor of 962,715, 1,024,086 inactive and
+  // 10,923 speculative: nothing above the floor, nothing to add
+  assertEq(platform.fileCachePages(821930, 962715, 1024086, 10923), 0)
+  // above the floor, but all of it may sit on the inactive queue, already counted
+  assertEq(platform.fileCachePages(20 * fcG, 10 * fcG, 10 * fcG, 0), 0)
+  assertEq(platform.fileCachePages(20 * fcG, 10 * fcG, 8 * fcG, 2 * fcG), 0)
+  // speculative pages are file-backed: they are subtracted as well as the inactive ones
+  assertEq(platform.fileCachePages(20 * fcG, 10 * fcG, 4 * fcG, 2 * fcG), 4 * fcG)
+
+@test("file cache: a count the kernel would not give counts no file cache")
+fileCacheUnread()
+  assertEq(platform.fileCachePages(-1, 15 * fcG, 0, 0), 0)
+  assertEq(platform.fileCachePages(30 * fcG, -1, 0, 0), 0)
+  assertEq(platform.fileCachePages(30 * fcG, 0, -1, 0), 0)
+  assertEq(platform.fileCachePages(30 * fcG, 0, 0, -1), 0)
+
+@test("file cache: the live reading's file cache is what the kernel's counts give")
+fileCacheAsSysctl()
+  val page = sysctlText("hw.pagesize").toLongOption().getOrElse(0)
+  assert(page > 0, "page size")
+  val external = sysctlText("vm.page_pageable_external_count").toLongOption().getOrElse(-1)
+  val floor = sysctlText("vm.vm_page_filecache_min").toLongOption().getOrElse(-1)
+  assert(external >= 0, "vm.page_pageable_external_count")
+  assert(floor >= 0, "vm.vm_page_filecache_min")
+  val r = Native.memoryNow()
+  assertEq(r.fileCache % page, 0)
+  // with no inactive or speculative page subtracted, the most the reading could count
+  val most = platform.fileCachePages(external, floor, 0, 0) * page
+  assert(r.fileCache <= most + long(1024) * 1024 * 1024, s"file cache ${r.fileCache}, at most $most")
 
 @test("macOS holds a job together by its process groups")
 macosContainment()

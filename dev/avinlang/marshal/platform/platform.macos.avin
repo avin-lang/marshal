@@ -171,24 +171,55 @@ private val speculativeAt = 23
 // speculative count come four 64-bit counts (decompressions, compressions, swapins, swapouts).
 private val compressorAt = 32
 
+// The file-backed pages the kernel would drop for a new program that `free + inactive + purgeable +
+// speculative` does not already count. `external` is every file-backed page on the pageable queues
+// (`vm.page_pageable_external_count`): the active, inactive and speculative queues together, so
+// speculative pages are all among them and inactive ones may be. While `external` is above
+// `floor` (`vm.vm_page_filecache_min`) the kernel takes file-backed pages first; at or below it, it
+// compresses anonymous pages instead and keeps the file cache, so only `external - floor` pages are
+// the kernel's to drop. At most `inactive + speculative` of those are counted already, and how the
+// inactive queue divides between file-backed and anonymous pages is not told, so the count is the
+// least it can be: `external - floor - inactive - speculative`, never below 0. A count not read
+// (below 0) counts no file cache.
+fileCachePages(external: long, floor: long, inactive: long, speculative: long) -> long
+  if external < 0 || floor < 0 || inactive < 0 || speculative < 0 then return 0
+  val extra = external - floor - inactive - speculative
+  if extra > 0 then extra else 0
+
+// The `integer_t` of `struct vm_statistics64`'s count of pages, at `at`, as the unsigned count it is.
+private vmCount(info: Array[int], at: int) -> long = unsignedTicks(info(at))
+
 // The bytes a new program can have without anything being swapped out (the free, inactive, purgeable
-// and speculative pages) and the bytes the compressor holds; each -1 where the kernel will not say.
-private vmBytes() -> (long, long)
+// and speculative pages, and the file cache `fileCachePages` adds), the bytes the compressor holds and
+// the bytes of file cache in the first; each -1 where the kernel will not say.
+private vmBytes() -> (long, long, long)
   val page = sysctlCount("hw.pagesize").filter(n -> n > 0)
-  if page.isEmpty then return (-1, -1)
+  if page.isEmpty then return (-1, -1, -1)
   val info = Array.fill(64, 0)
   hostStatistics64(hostPort, hostVmInfo64, info) match
     (0, n) if n > speculativeAt ->
-      val pages = unsignedTicks(info(freeAt)) + unsignedTicks(info(inactiveAt)) + unsignedTicks(
-        info(purgeableAt)
-      ) + unsignedTicks(info(speculativeAt))
-      val compressed = if n > compressorAt then unsignedTicks(info(compressorAt)) * page.get else long(-1)
-      (pages * page.get, compressed)
-    _ -> (-1, -1)
+      val inactive = vmCount(info, inactiveAt)
+      val speculative = vmCount(info, speculativeAt)
+      val counted = vmCount(info, freeAt) + inactive + vmCount(info, purgeableAt) + speculative
+      val file = fileCachePages(
+        sysctlCount("vm.page_pageable_external_count").getOrElse(-1),
+        sysctlCount("vm.vm_page_filecache_min").getOrElse(-1),
+        inactive,
+        speculative
+      )
+      val compressed = if n > compressorAt then vmCount(info, compressorAt) * page.get else long(-1)
+      ((counted + file) * page.get, compressed, file * page.get)
+    _ -> (-1, -1, -1)
 
 private readMemory() -> Reading =
-  val (available, compressed) = vmBytes()
-  Reading(sysctlInt("kern.memorystatus_vm_pressure_level").getOrElse(-1), available, swapUsed(), compressed)
+  val (available, compressed, fileCache) = vmBytes()
+  Reading(
+    sysctlInt("kern.memorystatus_vm_pressure_level").getOrElse(-1),
+    available,
+    swapUsed(),
+    compressed,
+    fileCache
+  )
 
 private listProcesses() -> string = Command("ps", "-A", "-o", "pid=,ppid=,pgid=,time=").output().getOrElse("")
 
