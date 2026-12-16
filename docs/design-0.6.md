@@ -616,7 +616,7 @@ scripts make every command new, and a coarse category averages unlike work toget
 Helping submitters converge (the names only help if they are reused):
 
 - Submitting a kind marshal has not seen for that owner prints, on stderr, `new kind "ip3-group"
-  for owner sysl (reserving 8G until learned); known: compiler-gate 21G ~6m, train 17G ~25m, …`.
+  for owner sysl (reserving 8G until learned); known: compiler-gate 21G ~6m, train 17G ~25m, …`, and a second line: same work? reuse its kind; a different size? use kind/sub.
 - `marshal kinds [--owner o]` lists each learned kind with its reservation, typical duration, run
   count and spread.
 - A kind whose recent peaks spread widely (over at least 5 of the last 10 runs, the highest at
@@ -628,7 +628,8 @@ Helping submitters converge (the names only help if they are reused):
   avin/filtered-test's last ten peaks ran from 0.7G to 6.9G (10×) with a median of 2.6G, so
   max/median was 2.7. Against the lowest it fires on such a kind; the 2G gap keeps it quiet for a
   small kind (turbine/test, 0.2G to 1.6G), whose high end costs too little room to split for.
-- `marshal --help` opens with "How marshal learns": `--owner` is the project; `--kind` names the
+- `marshal --help` opens with "How to submit a job so marshal learns it": one kind, one size, and a
+  kind flagged `varies … split it?` is split into subcategories; `--owner` is the project; `--kind` names the
   type of work, the same kind for the same work every time; start a new kind only when the size
   really differs (`gate-full` versus `gate-one-file`); `--label` describes this run for people,
   and anything instance-specific (a ticket, a branch, a file list) goes there, never in the kind.

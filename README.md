@@ -61,6 +61,9 @@ is described by three names, each with one purpose:
 | `--kind` | the type of work, **the same kind for the same work every time**. With the owner it is what marshal learns from | `compiler-gate`, `stage2-build`, `train` |
 | `--description` | describes this one run for people. It may differ every run and is never learned from | `ip3 helpers, 4 files` |
 
+- **One kind, one size.** `marshal --help` opens with this advice. A kind that mixes sizes reserves
+  for its largest run every time; `marshal kinds` flags it (`varies 1.1G–71G: split it`), and the
+  answer is a subcategory per size.
 - **Start a new kind only when the size really differs.** A kind may have one subcategory level,
   `gate/full` and `gate/one-file`; a second `/` is refused. A new subcategory starts from the
   highest recent peak of its family (the parent's own runs and every subcategory's); after its first
@@ -75,6 +78,7 @@ is described by three names, each with one purpose:
 
   ```
   marshal: new kind "ip3-group" for owner sysl (reserving 8G until learned); known: compiler-gate 25G ~6m, gate 14G ~1m
+    same work? reuse its kind; a different size? use kind/sub (marshal --help)
   ```
 
 - `marshal kinds [--owner o]` lists each learned kind with its reservation, typical duration, run
