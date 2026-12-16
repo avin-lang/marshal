@@ -234,13 +234,14 @@ scCaseExclusive()
   "sched core case: when accounting allows and the live check refuses, the job waits and preemption counts measured memory"
 )
 scCasePressureVsReservations()
-  // accounting: 8G + 10G within 32G; live: 9G available less 2G untouched is 7G, under 10G + 2G floor
+  // accounting: 8G + 10G within 32G; live: 11G available less 2G untouched is 9G, under 10G + 2G floor
   val j = scJob(1, Urgent, 10, since = 10)
   val b = scRun(scJob(2, Normal, 8), 20, measuredG = 6, borrower = true)
   val nb = scRun(scJob(2, Normal, 8), 0, measuredG = 6)
-  assertEq(scDecide([j], [nb], reading = scCalm(9)), [])
-  // with the borrower gone 9G + its 6G measured is available: it is preempted for the live check
-  assertEq(scDecide([j], [b], reading = scCalm(9)), [Preempt(2, 1), Nominate(1, 10 * scG)])
+  assertEq(scDecide([j], [nb], reading = scCalm(11)), [])
+  // with the borrower gone 11G + a quarter of its 6G measured is available: it is preempted for the
+  // live check
+  assertEq(scDecide([j], [b], reading = scCalm(11)), [Preempt(2, 1), Nominate(1, 10 * scG)])
 
 // ---- owner reservations (3.4) ----
 
@@ -414,12 +415,12 @@ scOutside(id: long, resvG: long, measuredG: long) -> Running =
 
 @test("sched core: the 0.6.3 incident, a head preempting for room the machine then lacks, no longer stalls the queue")
 scIncident063()
-  // a 20G head waits since 10; three 4G borrowers started at 20 use what they reserved; 10G is
-  // available, so with all three gone it fits (10 + 12 - 2 = 20)
+  // a 20G head waits since 10; three 4G borrowers started at 20 use what they reserved; 19G is
+  // available, so with all three gone it fits (19 + a quarter of 12 - 2 = 20)
   val head = scJob(1, Normal, 20, since = 10)
   val b = (Vector[long](2, 3, 4)).map(id -> scRun(scJob(id, Normal, 4, since = 15), 20, measuredG = 4, borrower = true))
   assertEq(
-    scDecide([head], b, reading = scCalm(10)),
+    scDecide([head], b, reading = scCalm(19)),
     [Preempt(4, 1), Preempt(3, 1), Preempt(2, 1), Nominate(1, 20 * scG)]
   )
   // they end, and the memory outside marshal has grown: 18G available, at most 16G could be freed
@@ -456,13 +457,14 @@ scStaleNomination()
 
 @test("sched core: a nomination goes while its victims still stop once their going would no longer make room")
 scStaleWhileStopping()
-  // its victim stops, but the outside has grown: 12G available + the victim's 8G is under 22G
+  // its victim stops, but the outside has grown: 18G available + a quarter of the victim's 8G is
+  // under 22G, though with every job gone it could still fit (18 + 4 - 2 = 20)
   val head = scJob(1, Normal, 20, since = 10)
   val n = scRun(scJob(9, Normal, 8), 0, measuredG = 8)
   val v = scRun(scJob(2, Normal, 8), 20, measuredG = 8, borrower = true, stopping = true)
-  assertEq(scDecide([head], [n, v], [Nomination(1, 20 * scG)], reading = scCalm(12)), [Unnominate(1)])
+  assertEq(scDecide([head], [n, v], [Nomination(1, 20 * scG)], reading = scCalm(18)), [Unnominate(1)])
   // with enough available it stands while the victim stops
-  assertEq(scDecide([head], [n, v], [Nomination(1, 20 * scG)], reading = scCalm(16)), [])
+  assertEq(scDecide([head], [n, v], [Nomination(1, 20 * scG)], reading = scCalm(20)), [])
 
 @test("sched core: holding a nominated job drops its nomination, under pressure too, and the jobs after it start")
 scHoldDropsNomination()
@@ -530,14 +532,14 @@ scHeadFittableAgain()
   val head = scJob(1, Normal, 20, since = 10)
   val n = scRun(scJob(9, Normal, 16), 0, measuredG = 16)
   val later = scJob(3, Normal, 2, since = 20)
-  // 4G available: at most 18G could be freed, so the job after it starts normally
+  // 4G available: at most 6G could be freed, so the job after it starts normally
   assertEq(scDecide([head, later], [n], reading = scCalm(4)), [Start(3, false)])
-  // 10G available: with the 16G job gone it would fit, so it blocks: the job after it only borrows
-  assertEq(scDecide([head, later], [n], reading = scCalm(10)), [Start(3, true)])
-  assertEq(scDecide([head, scJob(4, Normal, 2, since = 20, noBorrow = true)], [n], reading = scCalm(10)), [])
+  // 18G available: with the 16G job gone it would fit, so it blocks: the job after it only borrows
+  assertEq(scDecide([head, later], [n], reading = scCalm(18)), [Start(3, true)])
+  assertEq(scDecide([head, scJob(4, Normal, 2, since = 20, noBorrow = true)], [n], reading = scCalm(18)), [])
   // and a borrower started after it is preempted the moment its going makes room
   val b = scRun(scJob(5, Normal, 12, since = 15), 20, measuredG = 12, borrower = true)
-  assertEq(scDecide([head], [b], reading = scCalm(12)), [Preempt(5, 1), Nominate(1, 20 * scG)])
+  assertEq(scDecide([head], [b], reading = scCalm(19)), [Preempt(5, 1), Nominate(1, 20 * scG)])
 
 @test(
   "sched core: what take-slot's runs hold is not marshal's to free, and an exclusive job asks only for its own size"
@@ -547,10 +549,11 @@ scRoomWithoutOutside()
   val ts = scOutside(8, 20, 20)
   assertEq(sched.roomWithout([ts], scCalm(64), scCfg), 12 * scG)
   assertEq(scDecide([scJob(1, Normal, 16), scJob(2, Normal, 4)], [ts]), [Start(2, false)])
-  // what marshal's own jobs measure is returned to the room; take-slot's untouched memory is not
-  val mine = scRun(scJob(3, Normal, 6), 0, measuredG = 5)
+  // a quarter of what marshal's own jobs measure is returned to the room; take-slot's untouched
+  // memory is not (10 + 2 - 5 - 2)
+  val mine = scRun(scJob(3, Normal, 8), 0, measuredG = 8)
   val idle = scOutside(9, 6, 1)
-  assertEq(sched.roomWithout([mine, idle], scCalm(10), scCfg), 8 * scG)
+  assertEq(sched.roomWithout([mine, idle], scCalm(10), scCfg), 5 * scG)
   // an exclusive job beside a take-slot run could fit: it waits for the run, holding the queue
   val ex = scJob(4, Normal, 4, exclusive = true)
   assert(sched.couldFit(ex, [scOutside(8, 2, 2)], scCalm(64), scCfg))
@@ -580,10 +583,103 @@ scWhyCannotFit()
   // a job that could fit is told what it waits for, as before
   assert(!daemon.whyOf(j, "queued", None, false, scCalm(64), [], [], None, scCfg, None, None).startsWith("cannot"))
 
+// ---- what a kill returns ----
+
+@test(
+  "sched core: preemption counts a quarter of what its victims are measured using, and their memory counts as returning until a reading shows it"
+)
+scReturningAfterPreemption()
+  // the head needs 10G beside the 2G floor with 7G available; the borrowers hold 24G of the budget
+  val head = scJob(1, Urgent, 10, since = 10)
+  val b2 = scRun(scJob(2, Normal, 4, since = 15), 20, measuredG = 16, borrower = true)
+  val b3 = scRun(scJob(3, Normal, 4, since = 16), 30, measuredG = 8, borrower = true)
+  val later = scJob(6, Normal, 2, since = 40)
+  // b3 alone would return 2G (9G < 12G): both go, a quarter of their 24G making 13G
+  assertEq(
+    scDecide([head, later], [b2, b3], reading = scCalm(7)),
+    [Preempt(3, 1), Preempt(2, 1), Nominate(1, 10 * scG)]
+  )
+  val noms = [Nomination(1, 10 * scG)]
+  val back2 = scJob(2, Normal, 4, since = 60, noBorrow = true)
+  val back3 = scJob(3, Normal, 4, since = 61, noBorrow = true)
+  // b2 has ended and b3 still stops; the reading predates b2's end: its room stands, nothing starts
+  val stopping3 = scRun(scJob(3, Normal, 4, since = 16), 30, measuredG = 8, borrower = true, stopping = true)
+  assertEq(scDecide([head, back2, later], [stopping3], noms, Reading(PressureNormal, 7 * scG, returning = 16 * scG)), [])
+  // both have ended and the reading still predates it: what they return is counted, and the head starts
+  assertEq(
+    scDecide([head, back2, back3, later], [], noms, Reading(PressureNormal, 7 * scG, returning = 24 * scG)),
+    [Start(1, false)]
+  )
+  // a reading taken since shows what really came back: the quarter, and the head starts
+  assertEq(scDecide([head, back2, back3, later], [], noms, scCalm(13)), [Start(1, false)])
+
+@test("sched core: once a reading shows less came back than the quarter, the room goes and the jobs after the head start")
+scReturnedLessThanCounted()
+  val head = scJob(1, Urgent, 10, since = 10)
+  val back2 = scJob(2, Normal, 4, since = 60, noBorrow = true)
+  val back3 = scJob(3, Normal, 4, since = 61, noBorrow = true)
+  val later = scJob(6, Normal, 2, since = 40)
+  // 3G came back of the 24G its victims were measured using: it cannot fit, so it holds nothing back
+  assertEq(
+    scDecide([head, back2, back3, later], [], [Nomination(1, 10 * scG)], scCalm(10)),
+    [Unnominate(1), Start(2, false), Start(3, false)]
+  )
+  // the memory counted as returning is only ever what the reading cannot show yet: with none, the
+  // stale room is gone in the same pass
+  assert(!sched.couldFit(head, [], scCalm(10), scCfg))
+  assert(sched.couldFit(head, [], Reading(PressureNormal, 10 * scG, returning = 8 * scG), scCfg))
+
+@test("sched core: a job that fits only if a kill returned all its victims are measured using preempts nothing")
+scBoundaryPreemptsNothing()
+  val b = scRun(scJob(2, Normal, 4, since = 5), 20, measuredG = 8, borrower = true)
+  val later = scJob(3, Normal, 1, since = 30)
+  // 7G available + all of b's 8G less the floor is 13G: exactly its size, but a quarter makes 7G
+  val head = scJob(1, Urgent, 13, since = 10)
+  assertEq(sched.roomWithout([b], scCalm(7), scCfg), 7 * scG)
+  assert(!sched.couldFit(head, [b], scCalm(7), scCfg))
+  assertEq(scDecide([head, later], [b], reading = scCalm(7)), [Start(3, false)])
+  // one that fits with the quarter preempts as before
+  val small = scJob(1, Urgent, 7, since = 10)
+  assertEq(scDecide([small, later], [b], reading = scCalm(7)), [Preempt(2, 1), Nominate(1, 7 * scG)])
+
+@test("sched core: the 0.6.11 incident, six borrowers preempted for an urgent job the machine then had no room for")
+scIncident0611()
+  // the machine as read at the preemption, the daemon's budget and floor, and the urgent job's 37G
+  val cfg = Config(60129542144)
+  val head = Job(22454, 22454, Urgent, 39728447488, 0)
+  val measured: Vector[(long, long, long)] = [
+    (22639, 1677516236, 1525014760),
+    (22636, 3758096384, 1747471264),
+    (22635, 3758096384, 2162710480),
+    (22633, 3758096384, 1005422656),
+    (22628, 4294967296, 15296262168),
+    (22617, 3652359472, 317938288)
+  ]
+  val victims = measured.map(v -> Running(Job(v.0, v.0, Normal, v.1, 100), 200, v.2, true))
+  val other = Running(Job(22592, 22592, Normal, scG, 0), 50, 413944160, false)
+  val reading = Reading(PressureNormal, 23265427456)
+  // all of what they were measured using would have made room; what a kill returns does not
+  assert(!sched.couldFit(head, victims ++ [other], reading, cfg))
+  assertEq(sched.decide([head], victims ++ [other], [], reading, cfg, 1000), [])
+  // the samples around it: available rose 8.1G (23595483136 to 32343293952) as jobs measured using
+  // 20.5G ended,
+  // more than the quarter counted, and the job would not have fit had it waited for every job
+  val rose: long = 32343293952 - 23595483136
+  assert(sched.returned(victims.map(r -> r.measured).sum) <= rose)
+  assert(!sched.couldFit(head, [], Reading(PressureNormal, 32343293952), cfg))
+
+@test("daemon: a job's memory counts as returning until a reading taken after its end, and no longer")
+scReturningKept()
+  val ended: Vector[(long, long)] = [(100, 4 * scG), (200, 8 * scG)]
+  assertEq(daemon.stillReturning(ended, 100), ended)
+  assertEq(daemon.stillReturning(ended, 150), [(long(200), 8 * scG)])
+  assertEq(daemon.stillReturning(ended, 201), [])
+
 // ---- randomized event sequences ----
 
 // The fit rule written out again for the checks: `j` beside `running` less the ids in `gone`, and
-// the nominations of other jobs.
+// the nominations of other jobs, a quarter of what the jobs gone and still returning were measured
+// using counted back to what is available.
 private scFits(j: Job, running: Vector[Running], gone: Vector[long], noms: Vector[Nomination], reading: Reading) -> bool
   var heldSum: long = 0
   var untouched: long = 0
@@ -604,7 +700,7 @@ private scFits(j: Job, running: Vector[Running], gone: Vector[long], noms: Vecto
   val charge = if j.exclusive then scCfg.budget else j.resv
   val calm = reading.pressure == PressureNormal || reading.pressure == PressureUnknown
   heldSum + nominated + charge <= scCfg.budget && calm && reading.diskOk
-    && reading.available + freed - untouched - nominated >= j.resv + scCfg.memFloor
+    && reading.available + (freed + reading.returning) / 4 - untouched - nominated >= j.resv + scCfg.memFloor
     && !exclusiveLeft && (!j.exclusive || !anyLeft)
 
 // Whether `a` comes before `b` in a pass: by the order, and under `reservation` the reserving owner's
@@ -708,7 +804,10 @@ private scCheckPass(
       ).map(x -> Running(x, 0, 0, false))
       val stopping = atJ.filter(r -> r.stopping).map(r -> r.job.id)
       val borrowers = atJ.filter(r -> !r.stopping && sched.preemptibleUnder(r, j, reservation)).map(r -> r.job.id)
-      val nomsAtJ = noms.filter(n -> !started.contains(n.id))
+      // the rooms nominated as the pass reaches it: a job started after it in the pass still had its own
+      val nomsAtJ = noms.filter(
+        n -> !started.contains(n.id) || !eligible.exists(x -> x.id == n.id && scAheadOf(x, j, reservation))
+      )
       if scFits(j, atJ, stopping ++ borrowers, nomsAtJ, reading) && !scFits(j, atJ, stopping, nomsAtJ, reading)
         assertEq(preemptFor, j.id)
 
