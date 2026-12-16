@@ -6,6 +6,7 @@ import avin.fs
 import dev.avinlang.json
 import dev.avinlang.marshal.audit
 import dev.avinlang.marshal.audit.Audit
+import dev.avinlang.marshal.sched
 
 val Gb: long = 1024 * 1024 * 1024
 
@@ -161,7 +162,7 @@ auditLostNotResumed()
   assertEq(a.lost, 1)
   assertEq(a.jumps.length, 0)
 
-@test("audit: a job preempted twice is flagged, and counts as a disruption each time")
+@test("audit: a job preempted twice counts as a disruption each time, and is within I7's bound")
 auditDoublePreemption()
   val a = auditOf(
     [
@@ -180,13 +181,35 @@ auditDoublePreemption()
       au(1009, "oom", 2, "ended", "normal", 1, ",\"outcome\":\"oom\",\"code\":9")
     ]
   )
-  assertEq(a.twicePreempted(), [1])
+  // twice is within I7's bound of three stops: counted, not flagged
+  assertEq(a.overPreempted(), [])
   assertEq(a.disruptions.length, 4)
-  assert(audit.verdict(a).contains("disruptions 4 (1 preempted twice)"), audit.verdict(a))
+  assert(audit.verdict(a).endsWith("disruptions 4"), audit.verdict(a))
   assert(audit.text(a).contains("preempted 2, evicted 1, oom 1"), audit.text(a))
-  assert(audit.text(a).contains("PROBLEM preempted more than once (I7): job 1"), audit.text(a))
+  assert(!audit.text(a).contains("PROBLEM preempted"), audit.text(a))
   // none of these had settled and grown
   assert(audit.text(a).contains("settled then grew: preempted 0, evicted 0"), audit.text(a))
+
+// `n` preemptions of job `id`, each requeued, from time `at`.
+private preemptedTimes(id: long, n: int, at: long) -> Vector[string]
+  val out = Buffer[string]()
+  out += au(at, "submitted", id, "queued", "normal", 1)
+  for i in 1 .. n
+    val t = at + long(i * 2)
+    out += au(t, "started", id, "running", "normal", 1)
+    out += au(t + 1, "preempted", id, "stopping", "normal", 1)
+    out += au(t + 1, "requeued", id, "queued", "normal", 1)
+  out.toVector
+
+@test("audit: a job preempted more than MaxStops times is flagged; exactly MaxStops is not")
+auditOverPreemption()
+  val a = auditOf(preemptedTimes(1, sched.MaxStops, 1000) ++ preemptedTimes(2, sched.MaxStops + 1, 2000))
+  assertEq(a.overPreempted(), [2])
+  assertEq(a.disruptions.length, 2 * sched.MaxStops + 1)
+  assert(audit.verdict(a).contains("(1 preempted more than 3 times)"), audit.verdict(a))
+  assert(audit.text(a).contains("PROBLEM preempted more than 3 times (I7): job 2"), audit.text(a))
+  val j = json.parse(audit.toJson(a).render).ok.get
+  assertEq(j("disruption")("preempted_over_limit").asVector.get.map(v -> v.asLong.get), [2.toLong])
 
 @test("audit: preemptions and evictions of jobs that settled and then grew are counted apart, text and JSON")
 auditSettledGrew()

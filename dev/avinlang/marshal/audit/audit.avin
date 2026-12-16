@@ -20,6 +20,7 @@ import dev.avinlang.json.Json
 import dev.avinlang.marshal
 import dev.avinlang.marshal.daemon
 import dev.avinlang.marshal.ledger
+import dev.avinlang.marshal.sched
 
 private val Levels: Vector[string] = ["critical", "urgent", "normal", "low"]
 
@@ -390,13 +391,13 @@ class Audit(val budget: long, val since: long)
   orderProblems() -> int =
     inversions.filter(i -> i.fit == "fitted").length + jumps.filter(x -> x.reason == "unexplained").length
 
-  // Jobs preempted more than once (I7).
-  twicePreempted() -> Vector[long]
+  // Jobs preempted more than `sched.MaxStops` times, the bound I7 sets.
+  overPreempted() -> Vector[long]
     val counts = MutableMap[long, int]()
     for d in disruptions
       if d.how == "preempted"
         counts(d.id) = counts.get(d.id).getOrElse(0) + 1
-    counts.toVector.filter(p -> p.1 > 1).map(p -> p.0).sorted
+    counts.toVector.filter(p -> p.1 > sched.MaxStops).map(p -> p.0).sorted
 
   waitsOf(level: string) -> Vector[long] = waits.filter(w -> w.level == level).map(w -> w.ms).toVector
 
@@ -619,8 +620,8 @@ text(a: Audit) -> string
       a
     ) else "pressure periods unknown (the daemon's start is not logged)"
   )
-  val twice = a.twicePreempted()
-  if twice.nonEmpty then out += s"  PROBLEM preempted more than once (I7): job ${shown(twice)}"
+  val over = a.overPreempted()
+  if over.nonEmpty then out += s"  PROBLEM preempted more than ${sched.MaxStops} times (I7): job ${shown(over)}"
   for d in a.disruptions.take(10)
     out += s"  job ${d.id} ${d.how}" + (if d.by > 0 then s" by job ${d.by}" else "")
   if a.killings.nonEmpty || a.protections.nonEmpty
@@ -656,9 +657,9 @@ verdict(a: Audit) -> string
   val problems = a.orderProblems()
   val order = if problems == 0 then "order ok" else s"order $problems problems"
   val disruptions = a.disruptions.length
-  val twice = a.twicePreempted().length
+  val over = a.overPreempted().length
   s"$order; wait p90 ${Levels.map(l -> p90Text(a, l)).mkString(" ")}; sizing ratio p50 ${ratioP50(a)}; disruptions $disruptions" + (
-    if twice > 0 then s" ($twice preempted twice)" else ""
+    if over > 0 then s" ($over preempted more than ${sched.MaxStops} times)" else ""
   )
 
 private optNum(v: Option[long]) -> Json = v.map(n -> Json.num(n)).getOrElse(Json.Null)
@@ -753,7 +754,7 @@ toJson(a: Audit) -> Json = Json.obj(
       ("oom", Json.num(a.disruptions.filter(d -> d.how == "oom").length)),
       ("settled_grew_preempted", Json.num(a.grewPreempted)),
       ("settled_grew_evicted", Json.num(a.grewEvicted)),
-      ("preempted_twice", Json.Arr(a.twicePreempted().map(i -> Json.num(i)))),
+      ("preempted_over_limit", Json.Arr(a.overPreempted().map(i -> Json.num(i)))),
       (
         "preemptions",
         Json.Arr(
