@@ -145,18 +145,23 @@ scI6MinimalPreemption()
   val grown = scRun(scJob(7, Normal, 4), 50, measuredG = 12, borrower = true)
   assertEq(scDecide([gate], [old, grown, newer]), [Preempt(7, 1), Nominate(1, 12 * scG)])
 
-@test("sched core I7: outside a reservation a job preempted once never borrows again, so is never preempted twice")
-scI7AtMostOnce()
+@test("sched core I7: a job preempted before borrows only where the job that could preempt it fits beside it")
+scI7BorrowsBeside()
   val r = [scRun(scJob(9, Normal, 16), 0)]
   val head = scJob(1, Urgent, 20)
+  // 32G could be freed: 12G is left beside the 20G head, so a 4G job preempted before borrows there
   val again = scJob(2, Normal, 4, noBorrow = true)
-  assertEq(scDecide([head, again], r), [])
-  // a fresh job of the same size borrows
-  assertEq(scDecide([head, scJob(3, Normal, 4)], r), [Start(3, true)])
+  assertEq(scDecide([head, again], r), [Start(2, true)])
+  // once the 16G job ends the head starts beside it: it never needed its room
+  val borrowing = scRun(again, 100, borrower = true)
+  assert(sched.preemptible(borrowing, head))
+  assertEq(scDecide([head], [borrowing], now = 110), [Start(1, false)])
+  // a 14G one would take room the head needs: it is held, where a fresh one of that size borrows
+  assertEq(scDecide([head, scJob(3, Normal, 14, noBorrow = true)], r), [])
+  assertEq(scDecide([head, scJob(4, Normal, 14)], r), [Start(4, true)])
   // with nothing blocked ahead it starts, as a non-borrower nobody can preempt
   assertEq(scDecide([again], r), [Start(2, false)])
-  val running = scRun(again, 100)
-  assert(!sched.preemptible(running, head))
+  assert(!sched.preemptible(scRun(again, 100), head))
 
 // ---- the cases of section 3.4 ----
 
@@ -743,14 +748,24 @@ private scCheckPass(
           for x in eligible
             if scAheadOf(x, j, reservation) && sched.couldFit(x, running, reading, scCfg)
               assert(started.contains(x.id), s"step $step: job $id started before job ${x.id}")
-        // I7: a job stopped before borrows only while no job that could preempt it waits, and only
-        // while it has been stopped fewer than `MaxStops` times
+        // I7: a job stopped before borrows only while it has been stopped fewer than `MaxStops`
+        // times, and only where it, every job that could preempt it still waiting, and every job
+        // borrowing again already together fit in the room marshal could free
         if borrower && j.noBorrow
           assert(j.stops < sched.MaxStops, s"step $step: job $id borrowed again after ${j.stops} stops")
+          var need = if j.exclusive then scCfg.budget else j.resv
+          var waits = false
           for x in eligible
             val could = !sched.sitsOut(x, reservation) && sched.couldFit(x, running, reading, scCfg)
-            if x.id != id && scAheadOf(x, j, reservation) && could
-              assert(started.contains(x.id), s"step $step: job $id borrowed again while job ${x.id} waits")
+            if x.id != id && scAheadOf(x, j, reservation) && could && !started.contains(x.id)
+              waits = true
+              need = need + (if x.exclusive then scCfg.budget else x.resv)
+          for r in cur
+            if r.borrower && r.job.noBorrow && !r.stopping then need = need + sched.held(r)
+          assert(
+            !waits || need <= sched.roomWithout(running, reading, scCfg),
+            s"step $step: job $id borrowed again in room a waiting job needs"
+          )
         started += id
         cur = cur ++ [Running(j, 0, 0, borrower)]
         curNoms = curNoms.filter(n -> n.id != id)
@@ -761,6 +776,7 @@ private scCheckPass(
         assert(preemptFor == 0 || preemptFor == forJob, s"step $step: two jobs preempted for in one pass")
         preemptFor = forJob
         victims += id
+        cur = cur.map(r -> if r.job.id == id then sched.stopped(r) else r)
       Nominate(id, memory) ->
         val j = jobs.find(x -> x.id == id).get
         assert(sched.couldFit(j, running, reading, scCfg), s"step $step: job $id nominated though it cannot fit")
@@ -854,8 +870,8 @@ scCheckEvictions(
 @test("sched core property: random submits, ends, readings and growth keep I1, I3, I4, I6, I7 and I15")
 scProperty()
   val run = scPropertyRun(20261212, None)
-  // outside a reservation a job stopped once never borrows again, so none is preempted twice
-  assertEq(run.reborrows, 0)
+  // outside a reservation a job stopped before borrows again beside the jobs that could preempt it
+  assert(run.reborrows > 0, "no start as a borrower again")
 
 @test("sched core property: the same under a reservation, with owners, and stopped jobs borrowing again")
 scPropertyReserved()
@@ -949,9 +965,8 @@ private scPropertyRun(seed: long, reservation: Option[sched.Reservation]) -> ScR
           starts = starts + 1
           if borrower && j.noBorrow then reborrows = reborrows + 1
         Preempt(id, _) ->
-          // I7: never twice outside a reservation; under one, never more than `MaxStops` times
+          // I7: never more than `MaxStops` times
           val times = preempted.count(x -> x == id)
-          if reservation.isEmpty then assert(times == 0, s"step $step: job $id preempted twice")
           assert(times < sched.MaxStops, s"step $step: job $id preempted ${times + 1} times")
           preempted += id
           lastPreempted = lastPreempted ++ [id]

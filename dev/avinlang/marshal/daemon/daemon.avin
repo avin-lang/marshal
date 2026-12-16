@@ -1089,6 +1089,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector ++ schedWaiters()
     var blocker: Option[long] = None
     var blockerOwner = ""
+    // what the jobs passed over that could fit with marshal's work gone are charged (`sched.roomBeside`)
+    var aheadNeed: long = 0
     val reservation = res.map(v -> sched.Reservation(v.owner, v.since))
     for sj in sched.passOrder(waiting, reservation)
       // a take-slot waiter has no WHY of its own, but holds back the jobs after it
@@ -1111,7 +1113,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         res.map(v -> v.owner),
         cfg.budget < config.budget,
         blockerOwner,
-        stopsPhrase(j.preemptions, j.evictions)
+        stopsPhrase(j.preemptions, j.evictions),
+        sched.roomBeside(running, r, cfg, aheadNeed)
       )
       // a job that would start but waits at its quiet gate says how its wait stands
       val t = now()
@@ -1132,9 +1135,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       // a job that cannot fit at all holds back nothing (`sched.couldFit`)
       // nor does one that sits out the reservation (`sched.sitsOut`)
       val standing = sched.eligible(sj) && !sched.sitsOut(sj, reservation)
-      if standing && blocker.isEmpty && sched.couldFit(sj, running, r, cfg)
-        blocker = Some(sj.id)
-        blockerOwner = sj.owner
+      if standing && sched.couldFit(sj, running, r, cfg)
+        aheadNeed = aheadNeed + sched.charge(sj, cfg)
+        if blocker.isEmpty
+          blocker = Some(sj.id)
+          blockerOwner = sj.owner
 
   // A `stop --wait` once nothing runs, and a `restart --wait` once no critical or exclusive job runs.
   checkMoments()

@@ -1,10 +1,12 @@
 module tests
 
-// A job marshal stopped before (preempted or evicted, `noBorrow`) borrows again only while no job
-// that could preempt it waits, and never once stopped `sched.MaxStops` times (design 3.2, I7): the
-// core's rule under a reservation and outside one, its neighbours, and the WHY that names the job it
-// waits on. The live incident: a reservation for `rel0201` whose jobs had preempted 17 borrowers
-// held every one of them for the whole window, with the owner's jobs all running and 39G free.
+// A job marshal stopped before (preempted or evicted, `noBorrow`) borrows again only where every job
+// that could preempt it fits beside it (`sched.roomBeside`), and never once stopped `sched.MaxStops`
+// times (design 3.2, I7): the core's rule under a reservation and outside one, its neighbours, and the
+// WHY that names the job it waits on. The live incidents: a reservation for `rel0201` whose jobs had
+// preempted 17 borrowers held every one of them for the whole window, with the owner's jobs all
+// running and 39G free; and a 26G urgent job waiting held back every 2.8-8G job preempted before,
+// though each would have fit in the room left beside it.
 import dev.avinlang.marshal.daemon
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.sched.{Job, Running, Config, Start, Preempt, Nominate}
@@ -44,17 +46,20 @@ rbIncident()
   // the owner's jobs done, they borrow again too: the window does not hold them for its length
   assertEq(rbDecide([back2, back3], [b1]), [Start(2, true), Start(3, true)])
 
-@test("reborrow: a job stopped before is held while a job of the reserving owner waits blocked")
+@test("reborrow: a job stopped before is held while a job of the reserving owner waits blocked and needs its room")
 rbHeldWhileOwnerWaits()
-  // a job of another owner from before the window holds 16G: the owner's 20G job waits, preempting nothing
+  // a job of another owner from before the window holds 16G: the owner's 20G job waits, preempting
+  // nothing; 12G of the 32G is left beside it, too little for a 14G job
   val before = scRun(rbJob(9, Normal, 16, "x"), 10)
   val owner = rbJob(5, Normal, 20, "rel", since = 80)
-  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  val back = rbJob(2, Normal, 14, "dev", since = 90, stops = 1)
   assertEq(rbDecide([owner, back], [before]), [])
   // a fresh job of the same size borrows: only a job stopped before is held
-  assertEq(rbDecide([owner, rbJob(3, Normal, 4, "dev", since = 90)], [before]), [Start(3, true)])
+  assertEq(rbDecide([owner, rbJob(3, Normal, 14, "dev", since = 90)], [before]), [Start(3, true)])
   // a critical job stopped before is held the same: the owner's job of any level could preempt it
-  assertEq(rbDecide([owner, rbJob(4, Critical, 4, "dev", since = 90, stops = 1)], [before]), [])
+  assertEq(rbDecide([owner, rbJob(4, Critical, 14, "dev", since = 90, stops = 1)], [before]), [])
+  // one that fits beside the owner's job borrows: the owner's job never needs its room
+  assertEq(rbDecide([owner, rbJob(6, Normal, 4, "dev", since = 90, stops = 1)], [before]), [Start(6, true)])
 
 @test("reborrow: a held or unready job of the owner holds nothing back")
 rbOwnerNotEligible()
@@ -83,19 +88,19 @@ rbHeldBehindBlockedAhead()
   val before = scRun(rbJob(9, Normal, 16, "x"), 10)
   // no job of the owner waits, but an urgent job of another owner ahead of it does not fit
   val head = rbJob(4, Urgent, 20, "web", since = 70)
-  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  val back = rbJob(2, Normal, 14, "dev", since = 90, stops = 1)
   assertEq(rbDecide([head, back], [before]), [])
   // a blocked job behind it in the order does not hold it: that job could not preempt it
   val after = rbJob(6, Low, 20, "web", since = 70)
   assertEq(rbDecide([after, back], [before]), [Start(2, true)])
 
 @test(
-  "reborrow: outside a reservation a job stopped before still waits behind a blocked head, and starts as a non-borrower"
+  "reborrow: outside a reservation a job stopped before waits behind a blocked head that needs its room, and starts as a non-borrower"
 )
 rbOutsideReservation()
   val before = scRun(rbJob(9, Normal, 16, "x"), 10)
   val head = rbJob(4, Urgent, 20, "web", since = 70)
-  val back = rbJob(2, Normal, 4, "dev", since = 90, stops = 1)
+  val back = rbJob(2, Normal, 14, "dev", since = 90, stops = 1)
   assertEq(rbDecide([head, back], [before], None), [])
   // with nothing blocked ahead it starts, as a non-borrower nobody can preempt
   assertEq(rbDecide([back], [before], None), [Start(2, false)])
@@ -109,13 +114,108 @@ rbOwnerCpuHeld()
   val cfg = Config(32 * scG, cpuLimit = 1800)
   // a 2G job of another owner, from before the window, is counted using all 18 cores
   val busy = Running(rbJob(9, Normal, 2, "x"), 10, 0, false, cores = 1800)
-  val owner = rbJob(5, Normal, 4, "rel", since = 80)
-  val back = rbJob(2, Urgent, 4, "dev", since = 90, stops = 1)
-  // urgent jobs ignore the CPU check, but once cores free up the owner's job may preempt it
+  val owner = rbJob(5, Normal, 26, "rel", since = 80)
+  val back = rbJob(2, Urgent, 8, "dev", since = 90, stops = 1)
+  // urgent jobs ignore the CPU check, but once cores free up the owner's job may preempt it: 6G of
+  // the 32G is left beside it
   assertEq(rbDecide([owner, back], [busy], cfg = cfg), [])
   assertEq(rbDecide([back], [busy], cfg = cfg), [Start(2, true)])
+  // one that fits beside the owner's job borrows
+  assertEq(rbDecide([owner, rbJob(3, Urgent, 4, "dev", since = 90, stops = 1)], [busy], cfg = cfg), [Start(3, true)])
   // one that could not fit at all holds nothing back here either
   assertEq(rbDecide([rbJob(5, Normal, 40, "rel", since = 80), back], [busy], cfg = cfg), [Start(2, true)])
+
+@test("reborrow: the live incident, a big urgent job waiting no longer holds back the small jobs that fit beside it")
+rbBesideBigWaiter()
+  // a 10G job from before holds the 26G urgent job back; 6G of the 32G is left beside it
+  val before = scRun(rbJob(9, Normal, 10, ""), 10)
+  val head = rbJob(1, Urgent, 26, "", since = 70)
+  val a = rbJob(2, Normal, 3, "", since = 90, stops = 1)
+  val b = rbJob(3, Normal, 3, "", since = 91, stops = 2)
+  val c = rbJob(4, Low, 3, "", since = 92, stops = 1)
+  // the two that fit there borrow; the third would take room the head needs
+  assertEq(rbDecide([head, a, b, c], [before], None), [Start(2, true), Start(3, true)])
+  // in a later pass the jobs already borrowing again still count
+  val ra = scRun(a, 100, borrower = true)
+  val rb = scRun(b, 100, borrower = true)
+  assertEq(rbDecide([head, c], [before, ra, rb], None, now = 110), [])
+  // the job from before ends: the head starts beside them, preempting nothing
+  assertEq(rbDecide([head, c], [ra, rb], None, now = 120), [Start(1, false)])
+
+@test("reborrow: a job stopped before that does not fit beside the waiting job stays held, and is told why")
+rbNotBesideWaiter()
+  val before = scRun(rbJob(9, Normal, 10, ""), 10)
+  val head = rbJob(1, Urgent, 26, "", since = 70)
+  // 8G fits beside the 10G job, but not in the 6G left beside the head
+  val big = rbJob(2, Normal, 8, "", since = 90, stops = 1)
+  assertEq(rbDecide([head, big], [before], None), [])
+  assertEq(rbDecide([head, rbJob(3, Normal, 8, "", since = 90)], [before], None), [Start(3, true)])
+  val beside = sched.roomBeside([before], scCalm(), scCfg, 26 * scG)
+  assertEq(beside, 6 * scG)
+  assertEq(
+    daemon.whyOf(big, "queued", None, false, scCalm(), [before], [], None, scCfg, Some(1), None, beside = beside),
+    "preempted once; waits while #1 waits"
+  )
+  // one that fits there is not told to wait for the head
+  val small = rbJob(4, Normal, 4, "", since = 90, stops = 1)
+  assertEq(
+    daemon.whyOf(small, "queued", None, false, scCalm(), [before], [], None, scCfg, Some(1), None, beside = beside),
+    "behind #1"
+  )
+
+@test("reborrow: two waiting jobs of different levels are both left their room")
+rbTwoWaiters()
+  // a 24G job from before; a critical 16G and an urgent 10G job wait, neither fitting beside it
+  val before = scRun(rbJob(9, Normal, 24, ""), 10)
+  val crit = rbJob(1, Critical, 16, "", since = 70)
+  val urgent = rbJob(2, Urgent, 10, "", since = 70)
+  val seven = rbJob(3, Normal, 7, "", since = 90, stops = 1)
+  // 32 - 16 - 10 = 6G is left beside both: 7G is held, 4G borrows
+  assertEq(rbDecide([crit, urgent, seven], [before], None), [])
+  assertEq(rbDecide([crit, urgent, rbJob(4, Normal, 4, "", since = 90, stops = 1)], [before], None), [Start(4, true)])
+  // with only the critical job waiting, 16G is left and the 7G job borrows
+  assertEq(rbDecide([crit, seven], [before], None), [Start(3, true)])
+  // a waiting job behind it in the order leaves it its room: it could not preempt it
+  val low = rbJob(5, Low, 10, "", since = 70)
+  assertEq(rbDecide([crit, seven, low], [before], None), [Start(3, true)])
+
+@test("reborrow: the bound still binds where the job would fit beside the waiting job")
+rbBoundBeside()
+  val before = scRun(rbJob(9, Normal, 10, ""), 10)
+  val head = rbJob(1, Urgent, 26, "", since = 70)
+  // outside a reservation, stopped three times, it waits behind the head though 3G fits beside it
+  assertEq(rbDecide([head, rbJob(2, Normal, 3, "", since = 90, stops = 3)], [before], None), [])
+  assertEq(rbDecide([head, rbJob(2, Normal, 3, "", since = 90, stops = 2)], [before], None), [Start(2, true)])
+  // under a reservation another owner's job stopped three times sits it out beside a waiting owner's job
+  val owner = rbJob(5, Urgent, 26, "rel", since = 80)
+  val beforeX = scRun(rbJob(9, Normal, 10, "x"), 10)
+  assertEq(rbDecide([owner, rbJob(2, Normal, 3, "dev", since = 90, stops = 3)], [beforeX]), [])
+  assertEq(rbDecide([owner, rbJob(2, Normal, 3, "dev", since = 90, stops = 2)], [beforeX]), [Start(2, true)])
+
+@test("reborrow: a waiting job that could not fit with marshal's work gone is left no room")
+rbCannotFitLeftNoRoom()
+  val before = scRun(rbJob(9, Normal, 10, ""), 10)
+  // the 40G critical job could never fit: only the 26G urgent job's room is kept beside it
+  val never = rbJob(1, Critical, 40, "", since = 60)
+  val head = rbJob(2, Urgent, 26, "", since = 70)
+  val small = rbJob(3, Normal, 6, "", since = 90, stops = 1)
+  assertEq(rbDecide([never, head, small], [before], None), [Start(3, true)])
+  // alone, it holds back nothing at all
+  assertEq(rbDecide([never, rbJob(4, Normal, 20, "", since = 90, stops = 1)], [before], None), [Start(4, false)])
+
+@test("reborrow: the machine's free memory still gates a job let in beside the waiting job")
+rbMachineGate()
+  // a 64G budget; the 10G job from before is measured using 32G, 3G is available: with it gone 9G
+  // could be freed (3 + a quarter of 32 - the 2G floor), 5G beside the 4G urgent job waiting
+  val cfg = Config(64 * scG)
+  val before = scRun(rbJob(9, Normal, 10, ""), 10, measuredG = 32)
+  val head = rbJob(1, Urgent, 4, "", since = 70)
+  val small = rbJob(2, Normal, 2, "", since = 90, stops = 1)
+  assertEq(sched.roomBeside([before], scCalm(3), cfg, 4 * scG), 5 * scG)
+  // it may borrow there, but 3G available is under its 2G and the floor: it waits
+  assertEq(sched.decide([head, small], [before], [], scCalm(3), cfg, 100, 0, None), [])
+  // with 4G available it starts
+  assertEq(sched.decide([head, small], [before], [], scCalm(4), cfg, 100, 0, None), [Start(2, true)])
 
 @test("reborrow: a job borrowing again is preempted again by a job of the owner that arrives after it started")
 rbPreemptedAgain()

@@ -71,12 +71,15 @@ clock, and the e2e ones against a real daemon.
   could still not fit, and its room went to the jobs behind it. The same quarter counts in `room₀`
   (I3) and for jobs that ended since the last reading (I3a), so a J at the boundary of what
   marshal could free does not preempt, and a J that preempts fits once its victims are gone.
-- **I7 Preemption is bounded and never repeated for a job already waiting.** A job stopped before
-  (preempted or evicted) starts as a borrower again only while no job that could preempt it waits:
-  no eligible job earlier in the pass that could fit with marshal's work gone. So it is preempted
-  again only for a job that arrived, or became able to fit, after it started. Outside a reservation
-  that is the same as never borrowing again: no job is preempted twice. Under one, a job is
-  preempted at most `MaxStops` (3) times; after that it sits out the window (3.2).
+- **I7 Preemption is bounded, and a job stopped before borrows only where the jobs waiting ahead
+  of it do not need its room.** A job stopped before (preempted or evicted) starts as a borrower
+  again only where it fits beside every job that could preempt it: every eligible job earlier in
+  the pass that could fit with marshal's work gone is charged against the room marshal could free
+  (`roomWithout`), with the jobs already borrowing again, and it starts only in what is left
+  (`roomBeside`). So no job waiting when it starts needs its room once the rest of marshal's work is
+  gone, and when it starts it is in no waiting job's minimal victim set. A job is preempted at most
+  `MaxStops` (3) times; after that it no longer borrows, and under another owner's reservation it
+  sits out the window (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
   Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (5.2).
 - **I9 Deadlines.** A job still running at its deadline gets SIGTERM within one tick and SIGKILL
@@ -194,19 +197,24 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
   if reading.pressure == warn: return []             // I2
   blockedAhead = false                               // some eligible job ahead does not fit
   preemptorWaits = false                             // some job passed over could preempt (I7)
+  aheadNeed = 0                                      // what the jobs passed over that could fit are charged (I7)
   for J in eligible jobs, by pass order:             // the reserving owner's first (3.4)
       borrowing = blockedAhead or (reservation and J.owner != its owner)
-      if J.noBorrow and borrowing and (preemptorWaits or J.stops >= MaxStops):
+      if J.noBorrow and borrowing and (J.stops >= MaxStops
+              or (preemptorWaits and charge(J) > roomBeside(aheadNeed))):
+          if couldFit(J) and not sitsOut(J): aheadNeed += charge(J)
           continue                                   // anti-churn: see below
       if cpuHeld(J):                                 // 3.2a: every normal and low job alike
           keep J's nomination if it has one and fits(J, with the stopping jobs gone)
-          if couldFit(J): preemptorWaits = true      // once cores free up it may preempt
+          if couldFit(J): preemptorWaits = true; aheadNeed += charge(J)   // once cores free up it may preempt
           continue                                   // preempts nothing, nominates nothing
       if fits(J, room(excluding J's own nomination)):
           if J.quietGate: awaitQuiet(J); break       // 3.4: it and everything behind it wait
           start(J, borrower = borrowing)             // counted at J.cores until measured
           continue
-      if blockedAhead: continue                      // only the first blocked job preempts
+      if blockedAhead:                               // only the first blocked job preempts
+          if couldFit(J): aheadNeed += charge(J)
+          continue
       if not couldFit(J):                            // I3: more than marshal could free
           unnominate(J); continue                    // it blocks nothing
       V = minimalVictims(J)
@@ -215,6 +223,7 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
       else: unnominate(J)                            // stale: its victims are gone (I3a)
       blockedAhead = true                            // later jobs may still borrow what is left
       preemptorWaits = true
+      aheadNeed += charge(J)
   unnominate every nomination not kept               // I3a: one at most stands
   return actions
 
@@ -248,12 +257,26 @@ queued with `reserved for rel0201` while the owner's jobs all ran and 39G stood 
 asks who could actually preempt the job if it started now. That is a waiting job ahead of it
 (`preemptible`: every job waiting now became eligible before the start) or, under a reservation, a
 waiting job of the reserving owner (`preemptibleUnder`). Each comes earlier in the pass order, and
-one that could not fit even with marshal's work gone preempts nothing (I3). So a `noBorrow` job may
-borrow while no eligible job passed over earlier in the pass could fit with marshal's work gone:
-none blocked (`blockedAhead`) and none held by the CPU check (`preemptorWaits`, `sched.reborrows`).
-Outside a reservation `borrowing` is `blockedAhead`, so nothing changes there. A job that starts this
-way can be preempted again only by a job that arrived or became able to fit after it started. That is
-accepted: the alternative idles the room for hours.
+one that could not fit even with marshal's work gone preempts nothing (I3).
+
+As first fixed, a `noBorrow` job borrowed only while no such job waited at all. Live, a 26G urgent
+job waiting then held back every 2.8–8G job preempted before (`preempted 3 times; waits while
+#22836 (sysl) waits`), though the room left once the 26G job was placed would have held them. So
+the rule now asks whether a waiting job would actually need its room (`sched.reborrows`,
+`sched.roomBeside`). Every eligible job passed over earlier in the pass that could fit with
+marshal's work gone (blocked, held by the CPU check, or itself held back by this rule; not one that
+sits out a reservation) is charged, in pass order, against `room₀` (`roomWithout`, with the same
+quarter-of-measured return), and so is what the running borrowers that started again this way
+hold. A `noBorrow` job borrows only where its `charge` fits in what is left; with no such job
+waiting it borrows as before. The live check (`fits`) still applies to it as to any job. So every
+waiting job that could preempt it fits beside it, and beside every job already borrowing again,
+once the rest of marshal's work is gone. When it starts it is in no waiting job's minimal victim
+set: a waiting job with victims was nominated, and it fit beside that room; one without had none
+with every borrower gone, and its going only gives back the room it took. The risk accepted: as
+marshal's other work ends one job at a time, a waiting job whose room is not yet whole may still
+find that stopping a job borrowing again completes it sooner than waiting would (`victimOrder`
+takes the newest first), and a job arriving or becoming able to fit after it started may preempt it.
+`MaxStops` bounds both: the alternative idles the room for hours.
 
 **The bound: `MaxStops` = 3.** Each preemption throws away the victim's run. Under a release
 reservation the owner submits job after job, so a long borrower could otherwise be killed each time
@@ -263,7 +286,8 @@ as if not there. It preempts nothing and holds nothing back, since it could not 
 room. Three keeps the waste to at most three runs. The job still gets two retries of room the owner
 leaves idle. The owner dislikes killing work that has taken time, and once a job has been killed
 three times, waiting for the window to end is cheaper than a fourth kill. Outside a reservation the
-bound never binds, because `borrowing` already implies a waiting preemptor. A held job's WHY names
+bound binds the same way: a job stopped three times waits behind a blocked job until it can start as
+a non-borrower, even where it would fit beside it. A held job's WHY names
 what it waits on: `preempted once; waits while #20167 (rel0201) waits`, or, at the bound,
 `preempted 3 times; reserved for rel0201` (WHY kind `preempted`).
 
