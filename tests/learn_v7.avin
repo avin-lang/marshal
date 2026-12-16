@@ -1,7 +1,7 @@
 module tests
 
 // Learning v7 (learn/learn.avin): the owner + kind key and the exact-command key with the
-// repository's identity, one subcategory level started from its parent's high end, the window,
+// repository's identity, one subcategory level started from its family's high end, the window,
 // margin and default of the reservation, lower bounds from runs stopped early, the spread flag, the
 // durations deadlines read, the per-key summaries, and `memory.v7.json` opened, with no other file
 // ever read.
@@ -79,9 +79,10 @@ lvPercentile() -> unit
   assertEq(learn.p90([0, 0, 0, 0, 100]), long(60))
   assertEq(learn.p90([5, 5, 5, 5, 5, 5, 5, 5, 5, 5]), long(5))
   assertEq(learn.p90([100, 0, 0, 0, 0, 0, 0, 0, 0, 0]), long(10))
-  // a subcategory with none of its own starts from its parent's percentile, the same way
+  // a kind with none of its own starts from its family's highest recent peak, not a percentile:
+  // 20G x 1.25 = 25G
   val sub = lvRuns(lvEmpty, "o/k/a", [1, 1, 1, 1, 20, 1, 1, 1, 1, 1])
-  assertEq(learn.reservation(sub, "o/k/b", lvS), learn.Reservation(3840 * lvM, learn.FromParent))
+  assertEq(learn.reservation(sub, "o/k/b", lvS), learn.Reservation(25 * lvG, learn.FromFamily))
 
 @test("learning v7: a run counts when it exits after 10s at any status; a short or signalled run teaches nothing")
 lvCounts() -> unit
@@ -226,27 +227,25 @@ lvSpread() -> unit
   val l = lvRuns(lvEmpty, "sysl/gate", [1, 1, 2, 2, 21])
   assertEq(learn.summary(l, "sysl/gate", lvS).spread, Some(learn.Spread(1 * lvG, 21 * lvG)))
 
-@test("learning v7: a new subcategory starts from its parent's highest peak, then uses its own, never a sibling's")
+@test("learning v7: a new subcategory starts from its family's highest peak, then uses its own")
 lvSubcategory() -> unit
-  // the parent's high end, taught by its subcategories' runs and its own
   var l = lvRuns(lvEmpty, "sysl/gate/full", [20, 20, 20])
   l = lvRuns(l, "sysl/gate", [4])
-  assertEq(l("sysl/gate").peaks, [20 * lvG, 20 * lvG, 20 * lvG, 4 * lvG])
-  assertEq(l("sysl/gate").runs, long(4))
-  assertEq(learn.reservation(l, "sysl/gate", lvS), learn.Reservation(25 * lvG, learn.FromOwn))
-  // a new subcategory: the parent's highest recent peak with the parent's margin, not the default
+  // each run is recorded under its own key only
+  assertEq(l("sysl/gate").peaks, [4 * lvG])
+  assertEq(l("sysl/gate").runs, long(1))
+  assertEq(learn.reservation(l, "sysl/gate", lvS), learn.Reservation(6 * lvG, learn.FromOwn))
+  // a new subcategory: the family's highest recent peak with a high end's margin, not the default
   // and not an average
-  assertEq(learn.reservation(l, "sysl/gate/one-file", lvS), learn.Reservation(25 * lvG, learn.FromParent))
+  assertEq(learn.reservation(l, "sysl/gate/one-file", lvS), learn.Reservation(25 * lvG, learn.FromFamily))
   // after its first counted run it uses its own record; the sibling `full` never enters it
   l = lvRuns(l, "sysl/gate/one-file", [1])
   assertEq(learn.reservation(l, "sysl/gate/one-file", lvS), learn.Reservation(2 * lvG, learn.FromOwn))
   assertEq(lvResv(l, "sysl/gate/full"), 25 * lvG)
-  // no parent record either: the default
+  // no family record at all: the default
   assertEq(learn.reservation(l, "fettle/gate/one-file", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
-  // a sibling's record alone is no parent record: a parent always holds its subcategories' runs,
-  // so a record made only under a sibling key is never read
-  val sib: learn.Learned = Map[string, learn.KeyRecord]().updated("o/k/a", learn.KeyRecord([30 * lvG], [], [], 1))
-  assertEq(learn.reservation(sib, "o/k/b", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
+  // another kind's family is never read
+  assertEq(learn.reservation(l, "sysl/gates/one-file", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
   // a second `/` is refused, and so is an empty part or an owner with a `/`
   assert(learn.kindKey("sysl", "gate/one-file/x").isErr)
   assert(learn.learnKey("sysl", "gate/one-file/x", [], "").isErr)
@@ -258,14 +257,102 @@ lvSubcategory() -> unit
   assertEq(learn.parentKey("sysl/gate"), None)
   assertEq(learn.parentKey(learn.commandKey(["a/b/c"], "/x/y")), None)
 
+@test("learning v7: a subcategory's high run does not move its parent's reservation")
+lvSubDoesNotMoveParent() -> unit
+  var l = lvRuns(lvEmpty, "sysl/filtered-test", [20, 20, 20])
+  assertEq(learn.reservation(l, "sysl/filtered-test", lvS), learn.Reservation(25 * lvG, learn.FromOwn))
+  l = lvRuns(l, "sysl/filtered-test/asan", [60])
+  assertEq(learn.reservation(l, "sysl/filtered-test", lvS), learn.Reservation(25 * lvG, learn.FromOwn))
+  assertEq(l("sysl/filtered-test").peaks, [20 * lvG, 20 * lvG, 20 * lvG])
+  assertEq(l("sysl/filtered-test").runs, long(3))
+  // the subcategory's own record has its run
+  assertEq(l("sysl/filtered-test/asan").peaks, [60 * lvG])
+
+@test("learning v7: a new subcategory starts from the highest recent peak of its parent's own runs and every sibling's")
+lvNewSubFamilyHigh() -> unit
+  // a sibling's peak above the parent's: 30G x 1.25 = 37.5G
+  var l = lvRuns(lvEmpty, "o/k", [10, 10, 10])
+  l = lvRuns(l, "o/k/a", [30])
+  l = lvRuns(l, "o/k/b", [2])
+  assertEq(learn.reservation(l, "o/k/new", lvS), learn.Reservation(38400 * lvM, learn.FromFamily))
+  // the parent's own peak above every sibling's: 40G x 1.25 = 50G
+  l = lvRuns(l, "o/k", [40])
+  assertEq(learn.reservation(l, "o/k/new", lvS), learn.Reservation(50 * lvG, learn.FromFamily))
+  // only the recent window of each member counts: an old high run leaves it
+  var w = lvRuns(lvEmpty, "o/w/a", [50])
+  w = lvRuns(w, "o/w/a", [4, 4, 4, 4, 4, 4, 4, 4, 4, 4])
+  assertEq(learn.reservation(w, "o/w/new", lvS), learn.Reservation(5 * lvG, learn.FromFamily))
+  // the family's high end is capped at the budget like any reservation
+  l = lvRuns(l, "o/k/huge", [76])
+  assertEq(learn.reservation(l, "o/k/new", lvS), learn.Reservation(64 * lvG, learn.FromFamily))
+
+@test("learning v7: a bare parent with no runs of its own reserves its family's high end")
+lvBareParentFamily() -> unit
+  var l = lvRuns(lvEmpty, "o/k/a", [6])
+  l = lvRuns(l, "o/k/b", [12, 12, 12])
+  assert(!l.contains("o/k"))
+  // 12G x 1.25 = 15G, above either subcategory's own percentile or margin
+  assertEq(learn.reservation(l, "o/k", lvS), learn.Reservation(15 * lvG, learn.FromFamily))
+  // its first counted run gives it its own record, which it then uses alone
+  l = lvRuns(l, "o/k", [3])
+  assertEq(learn.reservation(l, "o/k", lvS), learn.Reservation(4608 * lvM, learn.FromOwn))
+  // a parent is never well known from its subcategories' runs
+  assert(!learn.wellKnown(l, "o/k"))
+  // a command key has no family
+  assertEq(learn.familyOf(l, learn.commandKey(["o/k/a"], "/x")), Vector[learn.KeyRecord]())
+
+@test("learning v7: an existing subcategory reserves from its own runs only, whatever its parent and siblings learn")
+lvSubOwnOnly() -> unit
+  var l = lvRuns(lvEmpty, "o/k", [20])
+  l = lvRuns(l, "o/k/a", [1])
+  l = lvRuns(l, "o/k/b", [30, 30, 30])
+  assertEq(learn.reservation(l, "o/k/a", lvS), learn.Reservation(2 * lvG, learn.FromOwn))
+  assertEq(learn.coresOf(l, "o/k/a"), long(150))
+  assertEq(learn.durations(l, "o/k/a"), learn.Durations([60000], 0, false))
+
+@test("learning v7: a parent's runs and spread in `kinds` count only its own runs, not its subcategories'")
+lvParentSummaryOwn() -> unit
+  var l = lvRuns(lvEmpty, "sysl/gate", [1, 1, 1, 1, 1])
+  l = lvRuns(l, "sysl/gate/asan", [21, 21])
+  val k = learn.kindsOf(l, "sysl", lvS)
+  assertEq(k.map(s -> s.key), ["sysl/gate"])
+  assertEq(k(0).runs, long(5))
+  assertEq(k(0).spread, None)
+  assertEq(k(0).reservation, 1536 * lvM)
+  assertEq(k(0).subcategories, ["sysl/gate/asan"])
+  assert(learn.wellKnown(l, "sysl/gate"))
+  assertEq(learn.summary(l, "sysl/gate/asan", lvS).runs, long(2))
+
+@test("learning v7: a file whose parent records hold their subcategories' runs too is read as it is, and they leave the window")
+lvMixedParentFile() -> unit
+  // as written while a subcategory's run was also recorded under its parent: `p`'s record holds its
+  // own 20G runs and its subcategory's 76G one
+  val g = 1024 * lvM
+  val text =
+    s"{\"version\":7,\"keys\":{\"o/p\":{\"peaks\":[${20 * g},${76 * g},${20 * g}],\"cores\":[],\"durations\":[60000,60000,60000],\"runs\":3,\"overrun_ms\":0,\"avgs\":[]},\"o/p/asan\":{\"peaks\":[${76 * g}],\"cores\":[],\"durations\":[60000],\"runs\":1,\"overrun_ms\":0,\"avgs\":[]}}}"
+  val decoded = learn.decodeLearned(text)
+  assertEq(decoded.version, long(7))
+  var l = decoded.learned.getOrElse(lvEmpty)
+  assertEq(l("o/p").peaks.length, 3)
+  assertEq(learn.reservation(l, "o/p", lvS), learn.Reservation(64 * lvG, learn.FromOwn))
+  // the parent's own runs push the old entries out of the window: with the 76G one of ten it is
+  // already only a tenth of the percentile's excess (20G + 5.6G, x 1.25 = 32G); once out, its own 25G.
+  // The subcategory's record keeps its own run.
+  l = lvRuns(l, "o/p", [20, 20, 20, 20, 20, 20, 20, 20])
+  assertEq(learn.reservation(l, "o/p", lvS), learn.Reservation(32 * lvG, learn.FromOwn))
+  l = lvRuns(l, "o/p", [20])
+  assertEq(learn.reservation(l, "o/p", lvS), learn.Reservation(25 * lvG, learn.FromOwn))
+  assertEq(learn.reservation(l, "o/p/asan", lvS), learn.Reservation(64 * lvG, learn.FromOwn))
+
 @test(
-  "learning v7: durations for ETA and deadlines: the last 10 successes, a new subcategory its parent's longest, a timeout's deadline"
+  "learning v7: durations for ETA and deadlines: the last 10 successes, a new subcategory its family's longest, a timeout's deadline"
 )
 lvDurations() -> unit
   var l = lvEmpty
   for ms in [60000, 120000, 90000] do l = learn.recorded(l, "o/k/a", lvExit(1, 0, long(ms)), lvS)
   assertEq(learn.durations(l, "o/k/a"), learn.Durations([60000, 120000, 90000], 0, false))
-  assertEq(learn.durations(l, "o/k"), learn.Durations([60000, 120000, 90000], 0, false))
+  // the parent has no success of its own: its family's longest, as for a new subcategory
+  assertEq(learn.durations(l, "o/k"), learn.Durations([120000], 0, true))
   assertEq(learn.durations(l, "o/k/b"), learn.Durations([120000], 0, true))
   assertEq(learn.durations(l, "o/j"), learn.Durations([], 0, false))
   // a timeout records the deadline it hit, the longest since the last success, which clears it
@@ -291,7 +378,9 @@ lvSummaries() -> unit
   l = lvRuns(l, learn.commandKey(["make"], "/x"), [2])
   val kinds = learn.kindsOf(l, "sysl", lvS)
   assertEq(kinds.map(k -> k.key), ["sysl/gate", "sysl/train"])
-  assertEq(kinds(0), learn.KeySummary("sysl/gate", 25 * lvG, 60000, 4, None, ["sysl/gate/full", "sysl/gate/one-file"]))
+  // a parent only ever run as its subcategories is listed, with no runs of its own and its family's
+  // high end as its reservation
+  assertEq(kinds(0), learn.KeySummary("sysl/gate", 25 * lvG, 0, 0, None, ["sysl/gate/full", "sysl/gate/one-file"]))
   assertEq(kinds(1), learn.KeySummary("sysl/train", 24 * lvG, 60000, 1, None, []))
   assertEq(learn.kindsOf(l, "nobody", lvS), Vector[learn.KeySummary]())
 

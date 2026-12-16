@@ -14,7 +14,7 @@ overrides it (empty for none).
 - **take-slot counts marshal's jobs.** Each running job that is not critical is written as
   `slot-units/<its pid>`, holding its weight in take-slot's whole units, under take-slot's
   `slot-units.mutex`, and removed when it ends however it ends. The weight is the job's peak cores
-  as learned for its kind (the highest of its last 10 runs; a new subcategory uses its parent's), or
+  as learned for its kind (the highest of its last 10 runs; a new subcategory uses its family's highest), or
   the cores it has used so far where more, rounded up, and at least 1.
 - **One landing lane.** A critical job takes `land.lock` before it starts, as take-slot's `LANDING`
   runs do, and holds it, in its pid, until it ends: on success, failure, a kill, or after a daemon

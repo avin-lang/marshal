@@ -62,9 +62,9 @@ is described by three names, each with one purpose:
 | `--description` | describes this one run for people. It may differ every run and is never learned from | `ip3 helpers, 4 files` |
 
 - **Start a new kind only when the size really differs.** A kind may have one subcategory level,
-  `gate/full` and `gate/one-file`; a second `/` is refused. A new subcategory starts from its
-  parent's highest recent peak (never less safe than the parent); after its first run it uses its
-  own record. The parent's record counts its subcategories' runs too.
+  `gate/full` and `gate/one-file`; a second `/` is refused. A new subcategory starts from the
+  highest recent peak of its family (the parent's own runs and every subcategory's); after its first
+  run it uses its own record. The parent learns only from jobs submitted with the bare parent kind.
 - **Anything instance-specific (a ticket, a branch, a file list) goes in the description, never in the
   kind.** A kind that changes every run never learns anything.
 - **Without `--kind`** a job learns under its exact command and its place: inside a git repository

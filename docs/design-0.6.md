@@ -452,7 +452,7 @@ reservation becomes what it holds before it settles and the most it holds after.
 
 ```
 sizing(R) = Fixed            --mem, --external, --exclusive, raised by eviction
-          | Settling         reserved default_mem or what its key learned (own or parent), no --mem;
+          | Settling         reserved default_mem or what its key learned (own or family), no --mem;
                              not yet settled
           | Settled(p, cap)  settled with peak p; cap = its learned reservation, 0 (none) for a
                              defaulted one
@@ -486,7 +486,7 @@ held(R)   = max(hold(R), measured(R))                       // what I1 charges
   in use)`.
 - **Shown.** `ls` and `top` show a running job's hold as RESV, with `?` after it while a defaulted
   job settles (`8.0G?`); the protocol's `resvFrom` is `settling` while a defaulted job settles,
-  stays `learned` or `parent` while a learned one does (it holds what it learned), and is `settled`
+  stays `learned` or `family` while a learned one does (it holds what it learned), and is `settled`
   once either has. `status`'s `held`
   is `Σ held(R)` and its `reserved` `Σ hold(R)`. The settle point is an event, `settled`.
 - **Safety net.** The one 3.5 already has. A settled job that outgrows memory brings danger, and
@@ -531,7 +531,7 @@ hold(R)   = max(book, measured(R) × 1.1)   // never below what it uses now; fol
 
 - **Who is booked.** Only a job reserving from its own key's record (`resvFrom` `learned`) whose key
   is well known (`learn.wellKnown`, the same test as the 1.1× settled hold of 3.6) and has averages.
-  Unlearned, defaulted, parent's, `--mem`, `--external`, `--exclusive`, spread-flagged and evicted
+  Unlearned, defaulted, family's, `--mem`, `--external`, `--exclusive`, spread-flagged and evicted
   jobs keep the sizing of 3.6 exactly. A well-known kind without averages yet (its record predates
   them) settles at 1.1× its peak (3.6) until a counted run teaches one.
 - **No settling.** A booked job does not settle: its kind's runs already say what it uses. The
@@ -636,16 +636,19 @@ Helping submitters converge (the names only help if they are reused):
 **Subcategories (owner, 2026-12-12).** A kind may have one `/` level: `gate/full`, `gate/one-file`.
 There is no new flag, and deeper levels are refused.
 
-- Each subcategory learns on its own key (`sysl/gate/one-file`).
-- A subcategory not seen before starts from its parent's **reservation** (4.2), and its parent's
-  longest recent duration for the deadline, not from `default_mem`. It is part of the parent's work,
-  so the parent's high end is a safe upper bound: it can over-reserve, and it settles below it in
-  its run (3.6). After its first counted run it uses its own record. It never takes an average,
-  and never takes from a sibling.
-- With no parent record either, it starts from the defaults.
-- The parent's record also counts its subcategories' runs, so the parent's high end stays an upper
-  bound for the next new subcategory. A job submitted with the bare parent kind is learned from that
-  same record.
+- Each subcategory learns on its own key (`sysl/gate/one-file`), and only there. The parent's own
+  record (`sysl/gate`) holds only the runs submitted with the bare parent kind, so its reservation,
+  deadline, typical duration, run count, spread flag and well-known status come from those runs
+  alone (owner, 2026-12-16): one heavy subcategory run no longer raises every bare-parent job.
+- A parent and its subcategories are a **family**. A member with nothing of its own learned (a
+  subcategory not seen before, or a parent only ever run as its subcategories) starts from the
+  family's high end: the highest recent peak among the parent's own runs and every subcategory's,
+  × 1.25 and at least 512M more, and the family's longest recent successful duration for the
+  deadline, not from `default_mem`. It is the family's work, so the family's high end is a safe
+  upper bound: it can over-reserve, and it settles below it in its run (3.6). After its first
+  counted run it uses its own record, and from then on no other member's record decides its own
+  reservation. It never takes an average.
+- With no family record at all, it starts from the defaults.
 - The spread flag on a parent suggests a subcategory: `kind gate varies 1–21G: split it (gate/…)?`.
   `marshal kinds` lists subcategories indented under their parent.
 
@@ -1045,7 +1048,7 @@ in parallel.
      owner gets nothing from the owner's other kinds;
    - an overrun raises the next reservation, and a spike decays after 10 runs;
    - two worktrees share a command key, and the same kind from two owners is two keys;
-   - a kind spread past 3× is flagged; a new subcategory starts from its parent's highest peak, then its own; a sibling's record is never used; a second `/` is refused;
+   - a kind spread past 3× is flagged; a new subcategory (or a parent never run bare) starts from its family's highest recent peak, then its own; a subcategory's run never moves its parent's own record; a second `/` is refused;
    - (the rebuild from a 0.5 event log was built, then dropped by section 9; item 7 deletes it.)
 6. **Deadlines.** The formula of section 5, the after-timeout widening, and the kill sequence with
    sample and grace through the platform. Tests: each branch of the formula; SIGTERM then SIGKILL

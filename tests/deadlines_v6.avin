@@ -1,7 +1,7 @@
 module tests
 
 // Deadlines (deadlines/): each branch of the formula of section 5, the widening after a timeout and
-// its 24-hour cap, a given `--deadline` over all of it, a new subcategory starting from its parent's
+// its 24-hour cap, a given `--deadline` over all of it, a new subcategory starting from its family's
 // longest run; and the stopping sequence as a state machine on a made-up clock: the sample, SIGTERM,
 // then SIGKILL after the grace, for a deadline and for a quiet timeout alike.
 import dev.avinlang.marshal.{GroupedCpu, CpuSample, JobTree}
@@ -12,8 +12,8 @@ import dev.avinlang.marshal.learn
 private val dlMin: long = 60000
 private val dlHour: long = 60 * dlMin
 
-private dlD(durations: Vector[long], overrunMs: long = 0, fromParent: bool = false) -> learn.Durations =
-  learn.Durations(durations, overrunMs, fromParent)
+private dlD(durations: Vector[long], overrunMs: long = 0, fromFamily: bool = false) -> learn.Durations =
+  learn.Durations(durations, overrunMs, fromFamily)
 
 @test("deadline: nothing known gives the 2h default, or the configured one")
 deadlineDefault()
@@ -73,20 +73,32 @@ deadlineWideningCap()
     Deadline(30 * dlHour, dlns.FromLearned)
   )
 
-@test("deadline: a new subcategory starts from its parent's longest run, as one run")
-deadlineFromParent()
+@test("deadline: a new subcategory starts from its family's longest run, as one run")
+deadlineFromFamily()
   var l: learn.Learned = Map()
   val s = learn.Settings()
   for ms in [10 * dlMin, 25 * dlMin, 15 * dlMin]
     l = learn.recorded(l, "sysl/gate", learn.Ending(learn.Exited, 0, ms, 0), s)
   val d = learn.durations(l, "sysl/gate/one-file")
-  assert(d.fromParent, s"$d")
-  assertEq(dlns.deadline(0, d), Deadline(100 * dlMin, dlns.FromParent))
+  assert(d.fromFamily, s"$d")
+  assertEq(dlns.deadline(0, d), Deadline(100 * dlMin, dlns.FromFamily))
   // the parent itself is learned from its three
   assertEq(dlns.deadline(0, learn.durations(l, "sysl/gate")), Deadline(45 * dlMin, dlns.FromLearned))
-  // its own first success replaces the parent's
+  // its own first success replaces the family's
   l = learn.recorded(l, "sysl/gate/one-file", learn.Ending(learn.Exited, 0, 2 * dlMin, 0), s)
   assertEq(dlns.deadline(0, learn.durations(l, "sysl/gate/one-file")), Deadline(30 * dlMin, dlns.FromLearned))
+  // a sibling's longer run bounds the next new subcategory, never the parent's own deadline
+  l = learn.recorded(l, "sysl/gate/asan", learn.Ending(learn.Exited, 0, 60 * dlMin, 0), s)
+  assertEq(dlns.deadline(0, learn.durations(l, "sysl/gate/new")), Deadline(240 * dlMin, dlns.FromFamily))
+  assertEq(dlns.deadline(0, learn.durations(l, "sysl/gate")), Deadline(45 * dlMin, dlns.FromLearned))
+
+@test("deadline: a parent only ever run as its subcategories starts from its family's longest run")
+deadlineBareParentFromFamily()
+  var l: learn.Learned = Map()
+  val s = learn.Settings()
+  l = learn.recorded(l, "sysl/gate/full", learn.Ending(learn.Exited, 0, 20 * dlMin, 0), s)
+  l = learn.recorded(l, "sysl/gate/one-file", learn.Ending(learn.Exited, 0, 5 * dlMin, 0), s)
+  assertEq(dlns.deadline(0, learn.durations(l, "sysl/gate")), Deadline(80 * dlMin, dlns.FromFamily))
 
 @test("deadline: huge durations saturate rather than overflow")
 deadlineSaturates()

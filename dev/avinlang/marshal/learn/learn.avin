@@ -7,16 +7,18 @@ module dev.avinlang.marshal.learn
 //
 // - `owner + "/" + kind` when the job names a kind. A kind may have one subcategory level
 //   (`gate/one-file`); a second `/` is refused (`kindRefusal`). A subcategory learns under its own
-//   key, and each of its runs is also recorded under its parent's (`sysl/gate`), so the parent's
-//   high end bounds every one of its subcategories.
+//   key only, so a parent's (`sysl/gate`) record holds only the runs submitted with the bare parent
+//   kind. A parent and its subcategories are a family (`familyOf`).
 // - Otherwise `signature + "\n" + place` (`commandKey`): the argv exactly, joined with NUL, and where
 //   it ran: inside a git repository the repository's identity (its common git directory) and the
 //   path within the worktree, outside one the canonical directory (`placeHere`). Two worktrees of
 //   one repository share the key.
 //
 // No key ever learns from another: a key never seen reserves `defaultMem`, whatever its owner's
-// other kinds or its neighbours have learned. The one exception is a subcategory with no record of
-// its own, which starts from its parent's reservation and longest recent duration, never a sibling's.
+// other kinds or its neighbours have learned. The one exception is a kind of a family with nothing of
+// its own learned (a new subcategory, or a parent only ever run as its subcategories): it starts from
+// the family's high end, the highest recent peak, cores and successful duration of any member, and
+// uses its own record from its first counted run. A member with its own record never reads another's.
 //
 // What a key keeps (`KeyRecord`), at most `Kept` entries of each, oldest first:
 //
@@ -118,6 +120,13 @@ parentKey(key: string) -> Option[string]
   val parts = partsOf(key)
   if parts.length != 3 then None else Some(parts(0) + "/" + parts(1))
 
+// The records of `key`'s family: its parent's (or its own, for a parent) and every learned
+// subcategory's of that parent; none for a command's key.
+familyOf(learned: Learned, key: string) -> Vector[KeyRecord]
+  if isCommandKey(key) || key.isEmpty then return []
+  val root = parentKey(key).getOrElse(key)
+  learned.keys.toVector.filter(k -> k == root || parentKey(k) == Some(root)).sorted.map(k -> learned(k))
+
 // The owner of a kind's key, None for a command's.
 ownerOfKey(key: string) -> Option[string] = if isCommandKey(key) then None else Some(partsOf(key)(0))
 
@@ -185,13 +194,9 @@ data Ending(how: string, code: long, ranMs: long, peak: long, cores: long = -1, 
 // Whether `end` counts: it exited, at any status, after at least `CountedMs`.
 counts(end: Ending) -> bool = end.how == Exited && end.ranMs >= CountedMs
 
-// `learned` with the run that ended as `end` recorded under `key`, and under its parent's key too
-// when `key` is a subcategory's.
-recorded(learned: Learned, key: string, end: Ending, s: Settings) -> Learned
-  var out = learned
-  for k in [key] ++ parentKey(key).toList.toVector
-    out = out.updated(k, taught(out, k, end, s))
-  out
+// `learned` with the run that ended as `end` recorded under `key`, and under no other key.
+recorded(learned: Learned, key: string, end: Ending, s: Settings) -> Learned =
+  learned.updated(key, taught(learned, key, end, s))
 
 // What `key`'s record becomes with `end` added.
 private taught(learned: Learned, key: string, end: Ending, s: Settings) -> KeyRecord
@@ -224,33 +229,31 @@ private kept(xs: Vector[long]) -> Vector[long] = xs.takeRight(Kept)
 
 // Where a reservation came from.
 val FromOwn: string = "learned"
-val FromParent: string = "parent"
+val FromFamily: string = "family"
 val FromDefault: string = "default"
 
-// A key's reservation in bytes, and where it came from (`FromOwn`, `FromParent`, `FromDefault`).
+// A key's reservation in bytes, and where it came from (`FromOwn`, `FromFamily`, `FromDefault`).
 data Reservation(bytes: long, from: string)
 
-// What a job of `key` reserves: from the key's own recent peaks (`fromPeaks`); for a subcategory with
-// none, from its parent's the same way; otherwise `defaultMem`. Rounded up to `ReservationStep` and
-// capped at the budget. A given `--mem` replaces it, which is the caller's to apply.
+// What a job of `key` reserves: from the key's own recent peaks (`fromPeaks`); for a kind with none
+// of its own, from the highest recent peak of its family (`familyOf`) with the margin of a trusted
+// high end (`fromHigh`); otherwise `defaultMem`. Rounded up to `ReservationStep` and capped at the
+// budget. A given `--mem` replaces it, which is the caller's to apply.
 reservation(learned: Learned, key: string, s: Settings) -> Reservation
   val own = recent(learned.get(key).getOrElse(NoRecord).peaks)
   if own.nonEmpty then return Reservation(sized(fromPeaks(own), s), FromOwn)
-  for p in parentKey(key).toList
-    val theirs = recent(learned.get(p).getOrElse(NoRecord).peaks)
-    if theirs.nonEmpty then return Reservation(sized(fromPeaks(theirs), s), FromParent)
+  val family = familyOf(learned, key).flatMap(r -> recent(r.peaks))
+  if family.nonEmpty then return Reservation(sized(fromHigh(family.max), s), FromFamily)
   Reservation(sized(s.defaultMem, s), FromDefault)
 
 // The peak cores, in hundredths, a job of `key` is expected to use: the highest of the key's recent
-// counted runs; for a subcategory with none, its parent's highest recent; -1 where nothing is
-// learned. What take-slot.zsh is told a running job weighs (`takeslot.unitsFor`).
+// counted runs; for a kind with none of its own, the highest recent of its family; -1 where nothing
+// is learned. What take-slot.zsh is told a running job weighs (`takeslot.unitsFor`).
 coresOf(learned: Learned, key: string) -> long
   val own = recent(learned.get(key).getOrElse(NoRecord).cores)
   if own.nonEmpty then return own.max
-  for p in parentKey(key).toList
-    val theirs = recent(learned.get(p).getOrElse(NoRecord).cores)
-    if theirs.nonEmpty then return theirs.max
-  -1
+  val family = familyOf(learned, key).flatMap(r -> recent(r.cores))
+  if family.nonEmpty then family.max else -1
 
 // The reservation `peaks` (not empty, at most `Window` of them) teach (design 3.5): with one or two,
 // their highest × 1.5 and at least 1G more; with three or four, their highest × 1.25 and at least 512M
@@ -259,8 +262,10 @@ coresOf(learned: Learned, key: string) -> long
 fromPeaks(peaks: Vector[long]) -> long
   val n = peaks.length
   if n <= 2 then return longest(peaks.max * 3 / 2, peaks.max + Gibi)
-  val top = if n < PercentileFrom then peaks.max else p90(peaks)
-  longest(top * 5 / 4, top + 512 * Mebi)
+  fromHigh(if n < PercentileFrom then peaks.max else p90(peaks))
+
+// The reservation a trusted high end `top` teaches: `top` × 1.25 and at least 512M more.
+fromHigh(top: long) -> long = longest(top * 5 / 4, top + 512 * Mebi)
 
 // The fewest recent peaks a reservation is taken from their 90th percentile rather than their highest.
 val PercentileFrom: int = 5
@@ -288,18 +293,21 @@ private recent(xs: Vector[long]) -> Vector[long] = xs.takeRight(Window)
 
 // What the ETA and the deadline of a job of `key` are made from: the key's last `Window` successful
 // durations, oldest first; the deadline its latest timeout hit since its last success (0 for none);
-// and whether the durations are its parent's longest recent one (`fromParent`), for a subcategory
-// with no success of its own.
-data Durations(durations: Vector[long], overrunMs: long, fromParent: bool)
+// and whether the durations are its family's longest recent one (`fromFamily`), for a kind with no
+// success of its own.
+data Durations(durations: Vector[long], overrunMs: long, fromFamily: bool)
 
 durations(learned: Learned, key: string) -> Durations
   val r = learned.get(key).getOrElse(NoRecord)
   val own = recent(r.durations)
   if own.nonEmpty then return Durations(own, r.overrunMs, false)
-  for p in parentKey(key).toList
-    val theirs = recent(learned.get(p).getOrElse(NoRecord).durations)
-    if theirs.nonEmpty then return Durations([theirs.max], r.overrunMs, true)
-  Durations([], r.overrunMs, false)
+  val longestRun = familyLongestMs(learned, key)
+  if longestRun > 0 then Durations([longestRun], r.overrunMs, true) else Durations([], r.overrunMs, false)
+
+// The longest recent successful duration of `key`'s family, 0 for none.
+private familyLongestMs(learned: Learned, key: string) -> long
+  val family = familyOf(learned, key).flatMap(r -> recent(r.durations))
+  if family.nonEmpty then family.max else 0
 
 // How widely a key's recent peaks spread: their lowest and highest.
 data Spread(low: long, high: long)
@@ -368,14 +376,11 @@ private ownTypicalMs(learned: Learned, key: string) -> long
   if d.isEmpty then long(0) else d(d.length / 2)
 
 // The typical duration of a job of `key`, which its ETA counts down from: its own median, or for a
-// subcategory with no success of its own its parent's median; 0 for none (an empty key has none).
+// kind with no success of its own its family's longest recent; 0 for none (an empty key has none).
 typicalMs(learned: Learned, key: string) -> long
   if key.isEmpty then return 0
   val own = ownTypicalMs(learned, key)
-  if own > 0 then return own
-  parentKey(key) match
-    Some(p) -> ownTypicalMs(learned, p)
-    None -> 0
+  if own > 0 then own else familyLongestMs(learned, key)
 
 summary(learned: Learned, key: string, s: Settings) -> KeySummary
   val r = learned.get(key).getOrElse(NoRecord)
@@ -389,11 +394,11 @@ summary(learned: Learned, key: string, s: Settings) -> KeySummary
   )
 
 // The summaries of `owner`'s kinds, by name, a subcategory listed in its parent's `subcategories`
-// rather than on its own.
+// rather than on its own; a parent only ever run as its subcategories is listed too, with no runs.
 kindsOf(learned: Learned, owner: string, s: Settings) -> Vector[KeySummary] =
-  learned.keys.toVector.filter(k -> ownerOfKey(k) == Some(owner) && parentKey(k).isEmpty).sorted.map(
-    k -> summary(learned, k, s)
-  )
+  learned.keys.toVector.filter(k -> ownerOfKey(k) == Some(owner)).map(
+    k -> parentKey(k).getOrElse(k)
+  ).distinct.sorted.map(k -> summary(learned, k, s))
 
 // --- the file ---
 
