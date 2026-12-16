@@ -307,6 +307,28 @@ cannotFitHoldsNothingBack()
   setPressure(home, 1, 0, 10 * G)
   assert(reaches(home, big, "running"), m(home, "ls").out)
 
+@test("daemon: a job preempted for starts on what its victim returns before a reading can show it")
+startsOnReturningMemory()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  // with d's 1G reserved and untouched, 50M short of what b's 6G and the 2G floor need; the reading
+  // never changes from this
+  val avail: long = 9 * G - 50 * 1024 * 1024
+  setPressure(home, 1, 0, avail)
+  val a = sleeper(home, "--mem", "2G")
+  val d = sleeper(home, "--mem", "1G")
+  assert(reaches(home, a, "running") && reaches(home, d, "running"), "a and d run")
+  assert(within(20000, () -> overview(home).available == avail), "the daemon has read the machine")
+  val b = sleeper(home, "--mem", "6G")
+  // c borrows, and uses 400M or more: a quarter of it covers the 50M that b lacks
+  val c = submitted(home, "--mem", "3G", "--", "perl", "-e", "$x = 'x' x (400 * 1024 * 1024); sleep 300")
+  assert(reaches(home, c, "running"), "c borrows")
+  assert(within(20000, () -> view(home, c).measured > long(300 * 1024 * 1024)), "c's use is measured")
+  assertEq(m(home, "kill", a.toString()).code, 0)
+  // c is preempted for b, and b starts on the pass after c's end, before any reading shows it
+  assert(reaches(home, b, "running"), m(home, "ls").out)
+  assertEq(view(home, c).preemptions, 1)
+
 @test("daemon: holding a job drops the room nominated for it at once, and a job after it starts in that room")
 holdDropsNomination()
   val home = newHome(

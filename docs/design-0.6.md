@@ -27,7 +27,7 @@ clock, and the e2e ones against a real daemon.
   is preempted the moment J would fit without it.) This binds while J **could fit**: while
   `J.resv ≤ room₀`, where `room₀` is the most any one job could reserve with every job marshal
   started gone and nothing nominated — the budget less what take-slot's runs hold, and the
-  available memory plus what marshal's jobs are measured using, less what take-slot's runs
+  available memory plus what ending marshal's jobs would return (`returned`, I6), less what take-slot's runs
   reserved but have not touched and less `mem_floor` (`sched.roomWithout`). A J that could not fit
   waits on memory marshal cannot free, so it holds back nothing: it blocks no job behind it (they
   start as non-borrowers), preempts nothing, holds no nomination, and its WHY reads
@@ -45,7 +45,10 @@ clock, and the e2e ones against a real daemon.
 - **I3a No standing nomination.** A nomination exists only for the first eligible job in order that
   could fit and does not fit, and only while it would fit once the jobs already stopping are gone.
   A job held, made unready, killed, started or ended, a job no longer first, and a job whose victims
-  have gone while it still does not fit lose theirs in the next pass. So no nomination outlives
+  have gone while it still does not fit lose theirs in the next pass. A victim that has ended counts
+  as gone with what it returns still counted (`reading.returning`, I6) until a machine reading taken
+  after its end shows what it did return; that is at most one measurement, so a nomination is not
+  lost to a stale reading, and none stands on memory that never came back. So no nomination outlives
   what it was for, and a head job that cannot fit never stalls the queue. A job the CPU check holds
   (3.2a) nominates nothing; a nomination it already had stands by the same rule, so the room its
   victims free is still its own when cores free up.
@@ -58,7 +61,16 @@ clock, and the e2e ones against a real daemon.
   period and longest wait, 3.4, are the daemon's clock; `decide` sees only whether a job's gate is
   shut.)
 - **I6 Preemption is minimal.** Preempting for J kills only borrowers of J, only when their removal
-  makes J fit, and never a victim whose survival would still let J fit.
+  makes J fit, and never a victim whose survival would still let J fit. "Makes J fit" counts for the
+  live check only what a kill returns to the machine, `returned(measured) = measured / 4`, never the
+  victims' whole measured footprint: a footprint counts compressed pages at their whole size and
+  memory the machine does not hand back to `available`, and on the owner's machine available rose
+  by 0.29 to 0.86 of what the jobs ended were measured using (about 0.4 for large ones). Counting the
+  whole of it preempted for jobs the machine then had no room for: in the 0.6.11 incident six
+  borrowers measured at 20.5G were killed for a 37G urgent job, available rose by 8.1G, the job
+  could still not fit, and its room went to the jobs behind it. The same quarter counts in `room₀`
+  (I3) and for jobs that ended since the last reading (I3a), so a J at the boundary of what
+  marshal could free does not preempt, and a J that preempts fits once its victims are gone.
 - **I7 Preemption is bounded and never repeated for a job already waiting.** A job stopped before
   (preempted or evicted) starts as a borrower again only while no job that could preempt it waits:
   no eligible job earlier in the pass that could fit with marshal's work gone. So it is preempted
@@ -302,10 +314,14 @@ IDEs, VMs):
 
 ```
 live(J) = reading.pressure == normal
-      and reading.available - Σ_running max(0, hold(R) - measured(R)) ≥ J.resv + cfg.memFloor
+      and reading.available + returned(reading.returning)
+          - Σ_running max(0, hold(R) - measured(R)) ≥ J.resv + cfg.memFloor
 ```
 
-The subtraction keeps room for what running jobs have reserved but not yet touched. The live check
+The subtraction keeps room for what running jobs have reserved but not yet touched.
+`reading.returning` is what the jobs that ended since the reading was taken were last measured
+using; the daemon drops each once a reading taken after its end arrives. With running jobs counted
+gone (preemption, I6), `returned` of their measured memory is added the same way. The live check
 can only refuse what accounting allows, never the reverse. `unknown` pressure (a reading that
 fails) counts as `normal` for this rule but is shown in `status` and `top`; a guard that cannot read
 the machine never holds the queue on a guess, as in 0.5. Defaults: `memFloor` 2G, `killFloor` 1G.
@@ -390,7 +406,7 @@ alone on macOS, and the record says so.
     does not, and starts afresh.
 - **Pressure versus reservations.** Accounting may say yes while the live check says no, when
   something outside marshal holds memory. The job then waits as `blocked (machine: 6G free)`.
-  Preemption for it counts its victims' measured memory as freed.
+  Preemption for it counts a quarter of its victims' measured memory as freed (`returned`, I6).
 
 ### 3.5 A running job over its reservation; eviction
 

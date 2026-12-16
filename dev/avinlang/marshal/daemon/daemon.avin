@@ -134,6 +134,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   var nominations: Vector[NominationView] = []
   var learned: learn.Learned = Map()
   var reading: MemoryReading = marshal.Unread
+  // the running jobs that ended since the last reading was taken, each with when it ended and what it
+  // was last measured using: memory on its way back that the reading cannot show yet (`stillReturning`)
+  var returning: Vector[(long, long)] = []
   var swaps: Vector[(long, long)] = []
   var diskFree: long = -1
   // the whole machine's processor use as measured, and when this daemon began, for `status`
@@ -632,6 +635,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       Some(x) if x.pid == pid && alive(x.state) -> x
       _ -> return
     val ranMs = now() - j.startedAt
+    if j.measured > 0 then returning = returning ++ [(now(), j.measured)]
     val (how, code) = status match
       Err(_) -> ("lost", long(0))
       Ok(ExitStatus.Exited(c)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Exited, long(c))
@@ -865,6 +869,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     for (id, gs) in groups
       for j in jobs.get(id).filter(j -> alive(j.state)).toList do j.known = (j.known ++ gs).distinct
     reading = r
+    returning = stillReturning(returning, at)
     if r.swapUsed >= 0 then swaps = (swaps ++ [(at, r.swapUsed)]).filter(s -> s.0 >= at - marshal.SwapWindowMs)
     diskFree = disk
     sampleMachine(at)
@@ -892,7 +897,13 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       sched.PressureUnknown
     else sched.PressureNormal
     val available = if reading.available < 0 then long.MaxValue / 4 else reading.available
-    sched.Reading(level, available, !marshal.diskLow(diskFree, config.diskMin), landingOther.isEmpty)
+    sched.Reading(
+      level,
+      available,
+      !marshal.diskLow(diskFree, config.diskMin),
+      landingOther.isEmpty,
+      returning.map(e -> e.1).sum
+    )
 
   // ---- the pass ----
 
