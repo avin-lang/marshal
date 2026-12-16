@@ -52,9 +52,16 @@ private said(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong)
 data Inversion(starter: long, waiting: long, fit: string, because: string = "", kind: string = "")
 
 // A start that passed a job of its own level which came first: `reason` is `borrowing`,
-// `dependency` or `held` where the earlier job could not be started, else `unexplained`; `kind` as
-// for an `Inversion`.
+// `dependency` or `held` where the earlier job could not be started, or the daemon's own WHY kind of
+// the earlier job where that kind is one of `ByDesignJumps`, else `unexplained`; `kind` as for an
+// `Inversion`.
 data Jump(starter: long, earlier: long, reason: string, kind: string = "")
+
+// The WHY kinds of a passed-over earlier job of the starter's level that the scheduler leaves behind
+// on purpose: a job that cannot fit now holds nothing back (design I3), a job stopped before waits out
+// its own anti-churn rule (I7), and a job the live free-memory reading blocks does not stall a job
+// that passes the same reading.
+val ByDesignJumps: Set[string] = {"cannot fit", "preempted", "machine"}
 
 // How long a job waited from submit to its first start (at `at`), and its last WHY before it started: empty
 // where the log did not say.
@@ -298,8 +305,9 @@ class Audit(val budget: long, val since: long)
         if counted then inversions += Inversion(j.id, q.id, f, because, passedKind(passed, q.id))
       elif q.state == "queued" && earlier
         val (f, _) = fit(q, held, n, facts)
-        val reason = if j.borrower && f != "fitted" then "borrowing" else "unexplained"
-        if counted then jumps += Jump(j.id, q.id, reason, passedKind(passed, q.id))
+        val kind = passedKind(passed, q.id)
+        val reason = if j.borrower && f != "fitted" then "borrowing" else if ByDesignJumps.contains(kind) then kind else "unexplained"
+        if counted then jumps += Jump(j.id, q.id, reason, kind)
       elif earlier && q.state == "waiting"
         if counted then jumps += Jump(j.id, q.id, "dependency")
       elif earlier && q.state == "held"
@@ -569,7 +577,7 @@ text(a: Audit) -> string
   out += "order"
   out += s"  higher level queued at a start: ${a.inversions.length} (fitted ${count(a.inversions.toVector, "fitted")}, not fitted ${count(a.inversions.toVector, "not fitted")}${notFittedWhy(a)}, unknown ${count(a.inversions.toVector, "unknown")})"
   val js = a.jumps.toVector
-  out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, unexplained ${countJumps(js, "unexplained")})"
+  out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, cannot fit ${countJumps(js, "cannot fit")}, preempted ${countJumps(js, "preempted")}, machine ${countJumps(js, "machine")}, unexplained ${countJumps(js, "unexplained")})"
   for i in a.inversions.filter(i -> i.fit == "fitted")
     out += s"  PROBLEM job ${i.starter} started while higher job ${i.waiting} waited and fitted${passedText(i.kind)}"
   for x in a.jumps.filter(x -> x.reason == "unexplained")
