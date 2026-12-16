@@ -40,6 +40,28 @@ specWithAfter(s: Spec, after: Vector[long], afterAny: bool) -> Spec =
     s.quietWaitMs
   )
 
+// `s` with no `--mem`: the job is sized as one submitted without it.
+specWithoutMem(s: Spec) -> Spec =
+  Spec(
+    s.argv,
+    s.dir,
+    s.env,
+    s.level,
+    s.owner,
+    s.kind,
+    s.description,
+    s.place,
+    -1,
+    s.exclusive,
+    s.external,
+    s.deadlineMs,
+    s.quietMs,
+    s.after,
+    s.afterAny,
+    s.quietLoad,
+    s.quietWaitMs
+  )
+
 // Whether job `from`, through the jobs it waits for and theirs, waits for job `target`.
 private reaches(d: Daemon, from: long, target: long) -> bool
   val seen = Buffer[long]()
@@ -55,7 +77,10 @@ private reaches(d: Daemon, from: long, target: long) -> bool
 
 // Changes job `id` in place (protocol `Amend`). A job that has not started takes a new level,
 // memory, deadline, description and jobs to wait for, and keeps its place; a running one only a new level
-// (which changes whom it is preempted and evicted before), deadline and description. Every value is
+// (which changes whom it is preempted and evicted before), deadline and description, and
+// `--mem learned` (`mem` is `protocol.MemLearned`): a given `--mem` is dropped and the job sized as
+// one submitted without it, from what its key has learned; a running job then holds that until its
+// memory settles. Every value is
 // checked before any is applied, so a refusal changes nothing. Each change is logged in an `amended`
 // event, with what it was and what it became.
 amendJob(
@@ -75,7 +100,9 @@ amendJob(
   if j.state == "ended" then return Failed(s"job $id has ended; marshal rerun $id submits it again")
   val running = alive(j.state)
   if level.nonEmpty && !protocol.Levels.contains(level) then return Failed(s"no level `$level`")
-  if mem >= 0
+  if mem == protocol.MemLearned
+    if j.spec.external then return Failed(s"job $id is external: it must give --mem, and its --mem stays")
+  elif mem >= 0
     if running then return Failed(
       s"job $id is running: it was admitted on its memory; kill it and submit it again"
     )
@@ -103,6 +130,14 @@ amendJob(
     changes += ("mem", marshal.roundSize(j.resv), marshal.roundSize(mem))
     j.resv = mem
     j.resvFrom = "given"
+  if mem == protocol.MemLearned && j.spec.mem >= 0
+    val r = learn.reservation(d.learned, j.learnKey, d.settings())
+    changes += ("mem", marshal.roundSize(j.resv), marshal.roundSize(r.bytes) + " (learned)")
+    j.spec = specWithoutMem(j.spec)
+    j.resv = r.bytes
+    j.resvFrom = r.from
+    j.wellKnown = running && r.from == learn.FromOwn && learn.wellKnown(d.learned, j.learnKey)
+    j.book = if !running && r.from == learn.FromOwn then learn.booking(d.learned, j.learnKey, d.settings()) else 0
   if newDeadline > 0 && newDeadline != j.deadlineMs
     changes += ("deadline", marshal.formatMillis(j.deadlineMs), marshal.formatMillis(newDeadline))
     j.deadlineMs = newDeadline

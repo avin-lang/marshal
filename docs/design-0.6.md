@@ -915,7 +915,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `hold`/`release` with filters, `groups` | drop | they existed to clear the way for urgent work; levels do that |
 | `priority <id> <n>` / `--up` / `--down` | drop | first come, first served within a level; numbers were a third ordering |
 | `priority --urgent` / `--low` | change to `amend <id> --level <l>` | one way to change a level; `top`'s u/w/n keys call it, and `c` is added for critical |
-| `amend` | keep, narrower | queued: `--level`, `--mem`, `--deadline`, `--label`, `--after`; running: `--deadline`, `--label`, `--level` (it changes the job's preemption rank, and critical is evicted last) |
+| `amend` | keep, narrower | queued: `--level`, `--mem` (or `--mem learned`, which drops a given size for the learned one, as if submitted without `--mem`; a running job then holds it until it settles; `--external` refuses), `--deadline`, `--label`, `--after`; running: `--deadline`, `--label`, `--mem learned`, `--level` (it changes the job's preemption rank, and critical is evicted last) |
 | `pause` / `resume` with no id | keep | holds or releases the whole queue, for maintenance |
 | `pause <id>` / `resume <id>` | drop | SIGSTOP frees no memory; preemption is the honest form |
 | `polite` | keep | now scales only the memory budget; `polite_schedule` kept |
