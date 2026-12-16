@@ -354,3 +354,53 @@ auditExplainsJump()
   )
   assertEq(a.jumps.toVector.map(x -> x.kind), ["quiet"])
   assert(audit.text(a).contains("of its level, unexplained, which the daemon held back as quiet"), audit.text(a))
+
+// The audit of two same-level jobs where job 2 starts ahead of queued job 1, the start's passed-over
+// list being `passedOver` (a JSON fragment, or empty for a start that lists none).
+jumpAudit(passedOver: string) -> audit.Audit = auditOf(
+  [
+    au(1000, "submitted", 1, "queued", "normal", 1),
+    au(1001, "submitted", 2, "queued", "normal", 1),
+    au(
+      1002,
+      "started",
+      2,
+      "running",
+      "normal",
+      1,
+      s",\"holds\":0,\"budget\":${10 * Gb},\"available\":-1,\"pressure\":\"normal\",\"disk_ok\":true,\"mem_floor\":0$passedOver"
+    )
+  ]
+)
+
+jumpOver(kind: string) -> audit.Audit = jumpAudit(s",\"passed_over\":[{\"id\":1,\"why_kind\":\"$kind\"}]")
+
+@test("audit: a jump over a job that cannot fit is explained by it")
+auditJumpCannotFit()
+  val a = jumpOver("cannot fit")
+  assertEq(a.jumps.toVector.map(x -> x.reason), ["cannot fit"])
+  assertEq(a.orderProblems(), 0)
+  val text = audit.text(a)
+  assert(text.contains("cannot fit 1, preempted 0, machine 0, unexplained 0"), text)
+  assert(!text.contains("PROBLEM"), text)
+
+@test("audit: a jump over a preempted job is explained by it")
+auditJumpPreempted()
+  val a = jumpOver("preempted")
+  assertEq(a.jumps.toVector.map(x -> x.reason), ["preempted"])
+  assertEq(a.orderProblems(), 0)
+  assert(audit.text(a).contains("cannot fit 0, preempted 1, machine 0, unexplained 0"), audit.text(a))
+
+@test("audit: a jump over a job the live memory reading blocks is explained by it")
+auditJumpMachine()
+  val a = jumpOver("machine")
+  assertEq(a.jumps.toVector.map(x -> x.reason), ["machine"])
+  assertEq(a.orderProblems(), 0)
+  assert(audit.text(a).contains("cannot fit 0, preempted 0, machine 1, unexplained 0"), audit.text(a))
+
+@test("audit: a jump stays unexplained where the passed kind is missing, unlisted or another kind")
+auditJumpStaysUnexplained()
+  for a in [jumpAudit(""), jumpAudit(",\"passed_over\":[{\"id\":9,\"why_kind\":\"cannot fit\"}]"), jumpOver("memory")]
+    assertEq(a.jumps.toVector.map(x -> x.reason), ["unexplained"])
+    assertEq(a.orderProblems(), 1)
+    assert(audit.text(a).contains("PROBLEM job 2 started ahead of earlier job 1"), audit.text(a))
