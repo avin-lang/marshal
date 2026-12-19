@@ -198,6 +198,14 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `--after <ids>`, `--after-ok <ids>` | waits until jobs `ids` (`3,4`) have succeeded; cancelled if one did not |
 | `--after-any <ids>` | waits until they have ended, however |
 
+**What a job's environment holds.** The submitter's environment, plus three variables marshal sets
+(and which replace any of the same name the submitter had): `MARSHAL_JOB` (the job's id),
+`MARSHAL_HOME`, and `MARSHAL_MEM_BYTES`, the memory reservation the job was admitted with, in decimal
+bytes: `--mem` where given, else what marshal learned for the kind, else `default_mem`. A tool that
+runs parallel children (a build, a test suite) can cap them by it. It is the reservation at the job's
+start; a job that is requeued or preempted and starts again gets the one it is readmitted with, and
+`marshal amend` or settling afterwards does not change it.
+
 ### Exit statuses
 
 `wait` and `run` exit with the job's own status; 128 + the signal for a job ended by a signal; 124

@@ -1,0 +1,61 @@
+module tests
+
+// `MARSHAL_MEM_BYTES`, end to end through the executable under test: each job's environment holds the
+// reservation it was admitted with, in decimal bytes, whatever the submitter's own environment held.
+import avin.fs
+
+private val EnvConfig: string = "{\"memory\": \"10G\", \"settle_window\": \"60s\"}"
+
+// A job's command that writes its `MARSHAL_MEM_BYTES` to `out`, then sleeps `secs`.
+private writer(out: string, secs: int) -> Vector[string] = [
+  "sh",
+  "-c",
+  "printf %s \"$MARSHAL_MEM_BYTES\" > " + out + "; sleep " + secs.toString()
+]
+
+// What the job wrote to `out` once it has.
+private written(out: string) -> string
+  assert(within(20000, () -> fs.readText(out).getOrElse("").nonEmpty), "the job wrote nothing")
+  fs.readText(out).ok.get
+
+@test("e2e mem env: a job with --mem finds exactly that many bytes in MARSHAL_MEM_BYTES")
+memEnvExplicit()
+  val home = newHome(EnvConfig)
+  defer cleanUp(home)
+  val out = home + "/mem.out"
+  val id = submitted(home, (["--mem", "3G", "--"] ++ writer(out, 1))*)
+  assertEq(written(out), (3 * G).toString())
+  assertEq(view(home, id).resv, 3 * G)
+
+@test("e2e mem env: a job without --mem and without history finds the default reservation")
+memEnvDefault()
+  val home = newHome(EnvConfig)
+  defer cleanUp(home)
+  val out = home + "/mem.out"
+  val id = submitted(home, (["--"] ++ writer(out, 1))*)
+  assertEq(written(out), (8 * G).toString())
+  assertEq(view(home, id).resv, 8 * G)
+
+@test("e2e mem env: a job sized by learning finds its learned reservation")
+memEnvLearned()
+  val home = newHome(EnvConfig)
+  defer cleanUp(home)
+  val kind = ["--owner", "lv", "--kind", "envkind", "--"]
+  val first = submitted(home, (kind ++ ["sleep", "11"])*)
+  assertEq(m(home, "wait", first.toString()).code, 0)
+  val out = home + "/mem.out"
+  val second = submitted(home, (kind ++ writer(out, 1))*)
+  val got = written(out)
+  val v = view(home, second)
+  assertEq(v.resvFrom, "learned")
+  assert(v.resv != 8 * G, s"learned ${v.resv}")
+  assertEq(got, v.resv.toString())
+
+@test("e2e mem env: the job's value replaces a MARSHAL_MEM_BYTES in the submitter's environment")
+memEnvOverridesSubmitter()
+  val home = newHome(EnvConfig)
+  defer cleanUp(home)
+  val out = home + "/mem.out"
+  val r = mWith(home, [("MARSHAL_MEM_BYTES", "12345")], (["submit", "--mem", "2G", "--"] ++ writer(out, 1))*)
+  assertEq(r.code, 0)
+  assertEq(written(out), (2 * G).toString())
