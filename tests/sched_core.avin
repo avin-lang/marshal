@@ -546,6 +546,52 @@ scHeadFittableAgain()
   val b = scRun(scJob(5, Normal, 12, since = 15), 20, measuredG = 12, borrower = true)
   assertEq(scDecide([head], [b], reading = scCalm(19)), [Preempt(5, 1), Nominate(1, 20 * scG)])
 
+@test("sched core: a head within fitSlack of fitting holds back the jobs after it but preempts nothing")
+scNearFitHead()
+  val head = scJob(1, Urgent, 20, since = 10)
+  val later = scJob(3, Normal, 2, since = 20)
+  // 21G available: 19G could be freed, 1G short of 20G, within the slack: the job after it borrows
+  assert(not sched.couldFit(head, [], scCalm(21), scCfg))
+  assert(sched.nearFit(head, [], scCalm(21), scCfg))
+  assertEq(scDecide([head, later], [], reading = scCalm(21)), [Start(3, true)])
+  // a job stopped before waits rather than borrow in the room the head is near
+  assertEq(scDecide([head, scJob(4, Normal, 2, since = 20, noBorrow = true)], [], reading = scCalm(21)), [])
+  // a borrower is not preempted while the head could not fit, and a nomination it had goes
+  val b = scRun(scJob(5, Normal, 4, since = 15), 20, measuredG = 4, borrower = true)
+  assertEq(scDecide([head], [b], reading = scCalm(20)), [])
+  assertEq(scDecide([head], [b], [Nomination(1, 20 * scG)], scCalm(20)), [Unnominate(1)])
+  // a job after it that could fit still preempts a borrower for itself: a head that never comes to fit
+  // stalls nothing
+  val big = scRun(scJob(7, Normal, 30, since = 25), 30, measuredG = 1, borrower = true)
+  val second = scJob(6, Urgent, 6, since = 20)
+  assertEq(scDecide([head, second], [big], reading = scCalm(21)), [Preempt(7, 6), Nominate(6, 6 * scG)])
+  // 20G available: 18G, 2G short, beyond the slack: the head holds nothing back
+  assert(not sched.nearFit(head, [], scCalm(20), scCfg))
+  assertEq(scDecide([head, later], [], reading = scCalm(20)), [Start(3, false)])
+  // the slack is a twentieth of the job, at least 1G
+  assertEq(sched.fitSlack(4 * scG), scG)
+  assertEq(sched.fitSlack(30 * scG), 30 * scG / 20)
+  // WHY: near fitting it is blocked, not told it cannot fit
+  val near = daemon.whyOf(head, "queued", None, false, scCalm(21), [], [], None, scCfg, None, None)
+  assert(not near.startsWith("cannot"), near)
+  assert(
+    daemon.whyOf(head, "queued", None, false, scCalm(20), [], [], None, scCfg, None, None).startsWith("cannot fit now"),
+    "beyond the slack"
+  )
+
+@test("sched core: the 0.6.15 incident, an urgent 22G train at the edge of fitting loses no room to normal jobs")
+scIncident0615()
+  // a 56G budget; the train needs 22G, and the room marshal could free swung between 21G and 23G
+  val cfg = Config(60129542144)
+  val train = Job(31068, 31068, Urgent, 23622320128, 0)
+  val fettle = Job(31013, 31013, Normal, 7784628224, 50)
+  // a reading 1G short: before, the normal job ahead of the borrowers started as a non-borrower
+  // that could never be preempted; now it starts only as a borrower
+  val reading = Reading(PressureNormal, 23 * scG)
+  assert(not sched.couldFit(train, [], reading, cfg))
+  assert(sched.nearFit(train, [], reading, cfg))
+  assertEq(sched.decide([train, fettle], [], [], reading, cfg, 1000), [Start(31013, true)])
+
 @test(
   "sched core: what take-slot's runs hold is not marshal's to free, and an exclusive job asks only for its own size"
 )
@@ -746,7 +792,7 @@ private scCheckPass(
         // I4: a non-borrower starts only once every eligible job ahead of it has, or could not fit
         if not borrower
           for x in eligible
-            if scAheadOf(x, j, reservation) and sched.couldFit(x, running, reading, scCfg)
+            if scAheadOf(x, j, reservation) and sched.nearFit(x, running, reading, scCfg)
               assert(started.contains(x.id), s"step $step: job $id started before job ${x.id}")
         // I7: a job stopped before borrows only while it has been stopped fewer than `MaxStops`
         // times, and only where it, every job that could preempt it still waiting, and every job
@@ -756,7 +802,7 @@ private scCheckPass(
           var need = if j.exclusive then scCfg.budget else j.resv
           var waits = false
           for x in eligible
-            val could = not sched.sitsOut(x, reservation) and sched.couldFit(x, running, reading, scCfg)
+            val could = not sched.sitsOut(x, reservation) and sched.nearFit(x, running, reading, scCfg)
             if x.id != id and scAheadOf(x, j, reservation) and could and not started.contains(x.id)
               waits = true
               need = need + (if x.exclusive then scCfg.budget else x.resv)
@@ -813,7 +859,13 @@ private scCheckPass(
     val waiting = sched.passOrder(eligible, reservation).filter(
       j -> not started.contains(j.id) and not sched.sitsOut(j, reservation) and sched.couldFit(j, running, reading, scCfg)
     )
-    if waiting.nonEmpty
+    // behind a job within `fitSlack` of fitting a job starts only as a borrower, so one stopped before
+    // that may not borrow again (I7) waits rather than preempt for room it could not take
+    val nearAheadOf = (j: Job) -> sched.passOrder(eligible, reservation).exists(
+      x -> scAheadOf(x, j, reservation) and not started.contains(x.id) and not sched.sitsOut(x, reservation) and
+        sched.nearFit(x, running, reading, scCfg) and not sched.couldFit(x, running, reading, scCfg)
+    )
+    if waiting.nonEmpty and not (waiting(0).noBorrow and nearAheadOf(waiting(0)))
       val j = waiting(0)
       val atJ = running ++ eligible.filter(
         x -> started.contains(x.id) and scAheadOf(x, j, reservation)

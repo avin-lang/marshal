@@ -33,7 +33,16 @@ clock, and the e2e ones against a real daemon.
   start as non-borrowers), preempts nothing, holds no nomination, and its WHY reads
   `cannot fit now (needs 40G, at most 34G could be freed)`. The moment the memory outside marshal
   falls so that it could fit, it blocks and preempts as any job does, so its wait stays bounded by
-  marshal's own work once the machine has the room. The one wait on something outside marshal that
+  marshal's own work once the machine has the room. A J that the budget's side of `room₀` admits and
+  the machine's reading falls short of by no more than `fitSlack` (a twentieth of `J.resv`, at
+  least 1G; `sched.nearFit`) is between the two: the books are exact, only a reading swings. The jobs
+  after it start only as borrowers, and a job stopped before waits behind it rather than borrow
+  (I7), but it preempts and nominates nothing until it could fit, and a job after it that could fit
+  still preempts for itself, so it stalls nothing. Its WHY reads as blocked. Without it, readings
+  two seconds apart swung `room₀` by 1–2G about a J at the edge: in each moment it read as unable
+  to fit, a normal job started as a non-borrower, which is never preempted, and took its room (the
+  0.6.15 incident, an urgent 22G train passed over for half an hour). No pass preempts a job it
+  started itself. The one wait on something outside marshal that
   holds back the jobs behind it is a `--quiet-load` job at its quiet gate (3.4): it would start, but
   waits for the load average to settle, and starts nothing behind it meanwhile, since they would add
   the load it waits out. That wait is bounded by its `--quiet-wait` (10m by default), after which it

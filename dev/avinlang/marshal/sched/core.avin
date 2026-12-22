@@ -26,10 +26,15 @@ module dev.avinlang.marshal.sched
 //   stopping are gone. Every other nomination is dropped in the pass that finds it: a held, unready,
 //   started or ended job's, a job's no longer first, and a job's whose victims have gone while it
 //   still does not fit.
-// - A job that could not fit even with every job marshal started gone and no room nominated
-//   (`couldFit`) waits without holding back the jobs after it: it is not first for the rule above,
-//   it preempts nothing, and the jobs after it start as non-borrowers. Once the memory outside
-//   marshal falls far enough that it could fit, it is first again.
+// - A job that could not fit even with every job marshal started gone and no room nominated, not
+//   even within `fitSlack` of it (`nearFit`), waits without holding back the jobs after it: it is
+//   not first for the rule above, it preempts nothing, and the jobs after it start as
+//   non-borrowers. Once the memory outside marshal falls far enough that it could fit, it is first
+//   again. One within `fitSlack` of fitting has the jobs after it start only as borrowers, though
+//   one of them that could fit still preempts for itself; it preempts and nominates nothing until it
+//   could fit (`couldFit`): readings that swing by a
+//   gigabyte would otherwise let a job that started normally, never preempted, take its room in
+//   each moment it read as unable to fit.
 // - A job preempted or evicted before (`noBorrow`) starts as a borrower again only where every job
 //   that could preempt it fits beside it: every eligible job passed over earlier in the pass that could
 //   fit with marshal's work gone (blocked, held by the CPU check, or itself held back this way) is
@@ -374,12 +379,21 @@ fits(
 // using, and of what the jobs ended since the reading are still returning), less what take-slot's runs
 // reserved but have not touched and the floor. The rest of the machine is not marshal's to free.
 roomWithout(running: Vector[Running], reading: Reading, cfg: Config) -> long
+  val books = booksWithout(running, cfg)
+  val machine = machineWithout(running, reading, cfg)
+  if books < machine then books else machine
+
+// `roomWithout`'s bound from the books: the budget less what take-slot's runs hold.
+booksWithout(running: Vector[Running], cfg: Config) -> long =
+  cfg.budget - running.filter(r -> r.outside).map(r -> held(r)).sum
+
+// `roomWithout`'s bound from the machine's reading: available memory, with what ending marshal's jobs
+// would return, less what take-slot's runs reserved but have not touched and the floor.
+machineWithout(running: Vector[Running], reading: Reading, cfg: Config) -> long
   val kept = running.filter(r -> r.outside)
   val freed = returned(running.filter(r -> not r.outside).map(r -> r.measured).sum + reading.returning)
   val untouched = kept.map(r -> larger(0, holding(r) - r.measured)).sum
-  val books = cfg.budget - kept.map(r -> held(r)).sum
-  val machine = reading.available + freed - untouched - cfg.memFloor
-  if books < machine then books else machine
+  reading.available + freed - untouched - cfg.memFloor
 
 // What the machine's available memory is counted to gain when marshal's jobs measured using `bytes`
 // in all end: a quarter of it. A job's measured footprint counts its compressed pages at their whole
@@ -399,6 +413,22 @@ val ReturnedPart: long = 4
 couldFit(j: Job, running: Vector[Running], reading: Reading, cfg: Config) -> bool =
   j.resv <= roomWithout(running, reading, cfg)
 
+// Whether `j` could fit with every job marshal started gone, or would but for at most `fitSlack` of
+// the machine's reading (`machineWithout`). The books (`booksWithout`) are exact and get no slack:
+// only a reading swings. Such a job has the jobs after it start as borrowers, so a reading's swing
+// does not let a job that started normally take its room; it preempts only once it could fit
+// (`couldFit`).
+nearFit(j: Job, running: Vector[Running], reading: Reading, cfg: Config) -> bool =
+  j.resv <= booksWithout(running, cfg) and j.resv <= machineWithout(running, reading, cfg) + fitSlack(j.resv)
+
+// How far short of fitting a job may be and still hold back the jobs after it: a twentieth of what it
+// reserves, at least `FitSlackMin`. On the owner's machine the room marshal could free swung by 1–2G
+// between readings two seconds apart.
+fitSlack(resv: long) -> long = larger(FitSlackMin, resv / FitSlackPart)
+
+val FitSlackMin: long = 1024 * 1024 * 1024
+val FitSlackPart: long = 20
+
 // The order preemption victims are taken in: lowest level first, then newest start first.
 victimOrder(a: Running, b: Running) -> int
   if a.job.level != b.job.level then return rank(a.job.level) - rank(b.job.level)
@@ -417,12 +447,14 @@ minimalVictims(
     nominated: Vector[Nomination],
     reading: Reading,
     cfg: Config,
-    reservation: Option[Reservation] = None
+    reservation: Option[Reservation] = None,
+    startedNow: Vector[long] = []
 ) -> Vector[Running]
   val stopping = running.filter(r -> r.stopping).map(r -> r.job.id)
   if fits(j, running, stopping, nominated, reading, cfg) then return []
+  // a job the same pass started is never a victim: starting it to stop it is only churn
   val candidates = running.filter(
-    r -> not r.stopping and not r.outside and preemptibleUnder(r, j, reservation)
+    r -> not r.stopping and not r.outside and not startedNow.contains(r.job.id) and preemptibleUnder(r, j, reservation)
   ).sortWith(victimOrder)
   var k = 1
   while k <= candidates.length and not fits(
@@ -541,6 +573,11 @@ decide(
   if reading.pressure == PressureWarn then return out.toVector
   var live = running
   var blockedAhead = false
+  // some eligible job passed over earlier in the pass is within `fitSlack` of fitting (`nearFit`):
+  // the jobs after it start only as borrowers
+  var nearAhead = false
+  // the jobs this pass started, none of which it preempts
+  val startedNow = Buffer[long]()
   // some eligible job passed over earlier in the pass could preempt a borrower started now: one
   // blocked, or one the CPU check holds, that could fit with marshal's work gone (`reborrows`)
   var preemptorWaits = false
@@ -554,10 +591,10 @@ decide(
   for j in passOrder(jobs.filter(eligible), reservation)
     // a waiter marshal cannot start (take-slot's) holds back everything after it in the order
     if j.outside then break
-    val borrowing = blockedAhead or reservation.exists(v -> j.owner != v.owner)
+    val borrowing = blockedAhead or nearAhead or reservation.exists(v -> j.owner != v.owner)
     // whether it could fit with marshal's work gone: passed over, it is one that could preempt a
     // borrower started after it (`aheadNeed`)
-    val standing = couldFit(j, live, reading, cfg) and not sitsOut(j, reservation)
+    val standing = nearFit(j, live, reading, cfg) and not sitsOut(j, reservation)
     // a job preempted or evicted before borrows only where every job that could preempt it fits
     // beside it
     if j.noBorrow and borrowing and not reborrows(j, preemptorWaits, roomBeside(live, reading, cfg, aheadNeed), cfg)
@@ -582,6 +619,7 @@ decide(
         out += AwaitQuiet(j.id)
         break
       out += Start(j.id, borrowing)
+      startedNow += j.id
       // counted at its learned cores (or the whole limit) until measured: the CPU check's bound
       live = live ++ [Running(j, now, 0, borrowing, false, false, 0, Fixed, j.cores)]
       noms = noms.filter(n -> n.id != j.id)
@@ -590,14 +628,21 @@ decide(
       if standing then aheadNeed = aheadNeed + charge(j, cfg)
       continue
     val nominatedNow = noms.exists(n -> n.id == j.id)
-    // a job that could not fit with all of marshal's own work gone holds no room and holds back
-    // nothing: waiting on it would wait on memory marshal cannot free (I3)
+    // a job that could not fit with all of marshal's own work gone holds no room and preempts
+    // nothing; one not even near fitting holds back nothing either: waiting on it would wait on
+    // memory marshal cannot free (I3)
     if not couldFit(j, live, reading, cfg)
       if nominatedNow
         out += Unnominate(j.id)
         noms = noms.filter(n -> n.id != j.id)
+      if not nearFit(j, live, reading, cfg) then continue
+      // near fitting: the jobs after it start only as borrowers, but one after it that could fit
+      // still preempts for itself, so a head that never comes to fit stalls nothing
+      nearAhead = true
+      preemptorWaits = true
+      aheadNeed = aheadNeed + charge(j, cfg)
       continue
-    val victims = minimalVictims(j, live, noms, reading, cfg, reservation)
+    val victims = minimalVictims(j, live, noms, reading, cfg, reservation, startedNow.toVector)
     if victims.nonEmpty
       for v in victims do out += Preempt(v.job.id, j.id)
       // The nomination is the room `j` takes when it starts, not the memory its victims hold. Once
