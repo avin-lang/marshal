@@ -121,6 +121,25 @@ clock, and the e2e ones against a real daemon.
     default; a job's identity (id, pid, process group, state, log, command, directory, owner,
     level) survives, so adopted jobs go on being measured and are ended and recorded as before. The
     file read is kept as `state.v7.json.bad`. Only a file that is not JSON at all is set aside.
+  - One daemon runs on a home, whatever `sock`, `starting` and `daemon.pid` say: before it reads,
+    binds or writes anything else there it locks `daemon.lock`, and holds the lock until its process
+    is gone. One that cannot get the lock exits: at once where a daemon answers at `sock`, else after
+    8 seconds, since a daemon that is stopping holds it to the end. The lock is a record lock
+    (`lockf`), which belongs to the process: it stays through exec, no job inherits it, and
+    `kill -9` frees it.
+  - A client that comes while a daemon restarts waits for it. Before the exec the daemon puts its own
+    pid in `starting`, and the new image removes that once it listens; a client that finds nobody at
+    `sock` starts a daemon only where `starting` names no live process. This is chosen over handing
+    the listening socket to the new image because clients of every version honour `starting`, and
+    because the command that restarts can do it for a daemon that does not: `marshal restart` writes
+    the daemon's pid there before it asks, so an upgrade from a version with neither the lock nor
+    the mark is covered from before its socket goes until the new image, which takes the lock,
+    listens. The pid is the daemon's, not the command's, so an interrupted command changes nothing.
+  - A daemon that finds its `sock` gone, or not the socket it bound, binds it again at its next
+    tick.
+  - `marshal restart` waits for its connection to end, which the exec does, and succeeds only where
+    the daemon that then answers has the pid it asked; otherwise it says which one answers, or that
+    the daemon did not restart.
   - Job ids never go back: at start `nextId` is above the state's, the highest id in
     `events.v7.jsonl` and the highest `jobs/<id>.log`, so no job's log is ever overwritten.
 - **I14 A hold tracks real use, and falls only once.** A running job that is not `--external` or

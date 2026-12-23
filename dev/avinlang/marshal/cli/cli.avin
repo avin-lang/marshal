@@ -815,7 +815,8 @@ restart(args: Vector[string]) -> int
     ["--force"] -> (true, false)
     ["--wait"] -> (false, true)
     _ -> return complain(unknownOption(args.find(a -> a != "--force" and a != "--wait").getOrElse(args(0))))
-  val program = process.executable() match
+  // the tests' switch names a program that takes its time to become this one
+  val program = process.env("MARSHAL_TEST_RESTART_PROGRAM").orElse(process.executable()) match
     Some(x) -> x
     None -> return complain("marshal: cannot tell where this program is, to restart the daemon as it")
   val conn = connect(false) match
@@ -830,13 +831,39 @@ restart(args: Vector[string]) -> int
       return complain(
         s"marshal: restart refused: this marshal (${protocol.Version}) cannot read the running daemon's state ($why), so it could not take over the daemon's jobs; the daemon is untouched. restart --wait lets the running jobs end, then stops the daemon and starts this version; --force does not override this"
       )
-  val reply = ask(conn, Request.Restart(program, force, wait))
-  val _ = conn.close()
-  reply match
-    Ok(Done(said)) -> cameBack(said, false)
-    Ok(Failed(e)) -> complain(e)
-    Ok(other) -> complain(s"marshal: unexpected reply $other")
+  val asked = ask(conn, Request.Hello) match
+    Ok(Hi(_, pid)) -> pid
+    Ok(other) -> return complain(s"marshal: unexpected reply $other")
+    Err(e) -> return complain(e)
+  // a daemon marks its restart itself; this does it for a version that does not. It names the daemon,
+  // which keeps its pid, so it holds even where this command is interrupted.
+  for why in daemon.markStarting(home(), asked).err.toList do eprintln(s"marshal: cannot mark the restart: $why")
+  val reply = exchange(conn, Request.Restart(program, force, wait))
+  val code = reply match
+    Ok(Some(Done(said))) -> becameNew(conn, said, asked)
+    // it restarted before its reply was written
+    Ok(None) -> becameNew(conn, "marshal: the daemon restarted", asked)
+    Ok(Some(Failed(e))) ->
+      daemon.unmarkStarting(home(), asked)
+      complain(e)
+    Ok(Some(other)) -> complain(s"marshal: unexpected reply $other")
     Err(e) -> complain(e)
+  val _ = conn.close()
+  code
+
+// How long a restarting daemon may take to end its old image, and then to answer.
+private val RestartLimit: time.Duration = millis(15000)
+
+// Waits until daemon `asked`, at the other end of `conn`, has become its new image, and answers as
+// `cameBack` does. The connection ends with the old image, so none of its answers is taken for the
+// new one's.
+becameNew(conn: UnixStream, said: string, asked: long) -> int
+  val _ = conn.setTimeout(RestartLimit)
+  conn.readLine() match
+    Err(IoError(ErrorKind.TimedOut, _, _)) ->
+      daemon.unmarkStarting(home(), asked)
+      complain(s"marshal: daemon $asked did not restart; ${home()}/daemon.log may say why")
+    _ -> cameBack(said, false, Some(asked))
 
 // `restart --wait` where this program cannot read the daemon's state (`why`): the daemon on `conn`
 // stops once its running jobs have ended, starting nothing new, and this program's daemon starts in
@@ -851,15 +878,16 @@ restartWhenIdle(conn: UnixStream, why: string) -> int
     Ok(Done(_)) ->
       val until = time.monotonic() + millis(10000)
       while fs.exists(home() + "/sock") and time.monotonic() < until do threads.sleep(millis(50))
-      cameBack("marshal: the daemon stopped once its jobs had ended, and this version started", true)
+      cameBack("marshal: the daemon stopped once its jobs had ended, and this version started", true, None)
     Ok(Failed(e)) -> complain(e)
     Ok(other) -> complain(s"marshal: unexpected reply $other")
     Err(e) -> complain(e)
 
 // Waits for the daemon to answer again after a restart, starting it where `start` says so, and prints
-// `said` with its pid and version.
-cameBack(said: string, start: bool) -> int
-  val until = time.monotonic() + millis(15000)
+// `said` with its pid and version. `asked` is the pid of the daemon asked to restart in place: another
+// daemon answering in its stead is a failure.
+cameBack(said: string, start: bool, asked: Option[long]) -> int
+  val until = time.monotonic() + RestartLimit
   while time.monotonic() < until
     threads.sleep(millis(100))
     connect(start) match
@@ -868,6 +896,10 @@ cameBack(said: string, start: bool) -> int
         val _ = c.close()
         hi match
           Ok(Hi(v, pid)) ->
+            for a in asked.toList
+              if a != pid then return complain(
+                s"marshal: daemon $a was asked to restart, but daemon $pid, version $v, answers in its place"
+              )
             println(s"$said: daemon $pid, version $v")
             return 0
           _ -> ()
@@ -954,14 +986,17 @@ reconnect(limit: time.Duration) -> Result[UnixStream, string]
         s"marshal: the daemon went away and did not come back within ${Reconnecting.toMillis / 1000}s: $e"
       )
 
-// A connection to the daemon, starting one when none listens and `start` allows it.
+// A connection to the daemon, starting one when none listens and `start` allows it. One that is
+// already on its way, a restarting one above all, is waited for either way.
 connect(start: bool) -> Result[UnixStream, string]
   val dir = home()
   val sock = dir + "/sock"
   UnixStream.connect(sock) match
     Ok(c) -> return Ok(c)
-    Err(e) -> if not start then return Err(s"marshal: no daemon at $sock: ${e.message}")
-  launch(dir)?
+    Err(e) -> if not start and not daemon.isStarting(dir) then return Err(s"marshal: no daemon at $sock: ${e.message}")
+  val launched = if start then launch(dir)? else false
+  // the daemon this command launched is no longer on its way, whether it listens or gave way to another
+  defer (if launched then daemon.unmarkStarting(dir, process.pid()))
   // the daemon is listening once its socket answers
   val until = time.monotonic() + millis(10000)
   while time.monotonic() < until
@@ -974,28 +1009,16 @@ connect(start: bool) -> Result[UnixStream, string]
   Err(s"marshal: the daemon did not start; the end of $dir/daemon.log:\n$tail")
 
 // Starts a daemon in the background, detached from this session (`daemon` leads a session of its
-// own), unless another command is starting one already: the directory `starting`, made by one
-// command alone, says which, and holds that command's pid so a command that died starting one does
-// not block the next. The daemon removes it once it listens.
-launch(dir: string) -> Result[unit, string]
+// own), unless one is on its way already: the directory `starting`, made by one command alone, says
+// so, and holds that command's pid, or a restarting daemon's own, so one that died on the way does
+// not block the next. The daemon removes it once it listens. Answers whether this command started one.
+launch(dir: string) -> Result[bool, string]
   fs.createDirAll(dir).mapErr(e -> s"marshal: cannot make $dir: ${e.message}")?
   val lock = dir + "/starting"
+  if fs.isDir(lock) and not daemon.isStarting(dir) then val _ = fs.removeDirAll(lock)
   fs.createDir(lock) match
-    Ok(_) -> marshal.writeAtomic(lock + "/pid", process.pid().toString).mapErr(
-      e -> s"marshal: cannot start a daemon: ${e.message}"
-    )?
-    Err(IoError(ErrorKind.AlreadyExists, _, _)) ->
-      // no pid yet: the command that made it is about to write one
-      val owner = fs.readText(lock + "/pid").ok.flatMap(t -> t.trim.toLongOption)
-      val alive = owner.forall(p -> process.signal(p, 0).isOk)
-      if alive then return Ok(())
-      val _ = fs.removeDirAll(lock) // the createDir below reports a lock that stays
-      fs.createDir(lock) match
-        Ok(_) -> marshal.writeAtomic(lock + "/pid", process.pid().toString).mapErr(
-          e -> s"marshal: cannot start a daemon: ${e.message}"
-        )?
-        Err(IoError(ErrorKind.AlreadyExists, _, _)) -> return Ok(())
-        Err(e) -> return Err(s"marshal: cannot start a daemon: ${e.message}")
+    Ok(_) -> daemon.markStarting(dir, process.pid()).mapErr(why -> s"marshal: cannot start a daemon: $why")?
+    Err(IoError(ErrorKind.AlreadyExists, _, _)) -> return Ok(false)
     Err(e) -> return Err(s"marshal: cannot start a daemon: ${e.message}")
   val exe = process.executable() match
     Some(x) -> x
@@ -1003,4 +1026,4 @@ launch(dir: string) -> Result[unit, string]
   Command("sh", "-c", "\"$0\" daemon </dev/null >>\"$1\" 2>&1 &", exe, dir + "/daemon.log").run().mapErr(
     e -> s"marshal: cannot start the daemon: ${e.message}"
   )?
-  Ok(())
+  Ok(true)

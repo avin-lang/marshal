@@ -1,0 +1,94 @@
+module dev.avinlang.marshal.daemon
+
+// One daemon to a home. A daemon holds a lock on `<home>/daemon.lock` from before it reads or writes
+// anything else there until its process is gone, whatever ends it; one that cannot have the lock
+// exits. The directory `<home>/starting` is a courtesy on top of that: while the pid in it names a
+// live process, a daemon is on its way, and a client waits for it instead of starting another.
+//
+// The lock is a record lock (`lockf`), which belongs to the process and not to the open file: it stays
+// through `process.exec`, a job the daemon starts never shares it, and the system drops it with the
+// process, `kill -9` included. It also goes as soon as the process closes any descriptor of the
+// file, so nothing in the daemon opens `daemon.lock` again, and its descriptor (`creat`'s) stays open
+// across exec, its number handed to the next image in `$MARSHAL_DAEMON_LOCK`.
+import avin.c.{Errno, EACCES, EAGAIN}
+import avin.fs
+import avin.net.UnixStream
+import avin.process
+import avin.threads
+import avin.time
+import avin.time.millis
+import dev.avinlang.marshal
+
+@c(const: "F_TLOCK")
+private val TryLock: int
+
+@c("int creat(const char *path, mode_t mode)", errno)
+private creat(file: string, mode: int) -> Result[int, Errno]
+
+@c("int lockf(int fd, int function, off_t size)", errno)
+private lockf(fd: int, function: int, size: long) -> Result[unit, Errno]
+
+// Where a daemon that restarts tells its next image the descriptor its lock is held by.
+val LockVariable: string = "MARSHAL_DAEMON_LOCK"
+
+// How long a daemon waits for the lock: one that is stopping holds it until its process is gone. It
+// is less than a client waits for the daemon it started.
+private val LockWaitMs: long = 8000
+
+lockFile(home: string) -> string = home + "/daemon.lock"
+
+// Why a daemon does not have its home's lock: another one has it, or it cannot be taken at all.
+data Unheld
+  Taken(why: string)
+  Unlockable(why: string)
+
+// Takes the lock of `home` for the rest of this process's life; the descriptor it is held by.
+// `resumed`: an earlier image of this process may hold it already.
+holdHome(home: string, resumed: bool) -> Result[int, Unheld]
+  if resumed
+    for fd in process.env(LockVariable).flatMap(t -> t.toIntOption).toList
+      if lockf(fd, TryLock, 0).isOk then return Ok(fd)
+  val file = lockFile(home)
+  val fd = creat(file, 0o600).mapErr(e -> Unlockable(s"cannot make $file: ${e.message}"))?
+  val until = time.monotonic() + millis(LockWaitMs)
+  loop
+    lockf(fd, TryLock, 0) match
+      Ok(_) -> return Ok(fd)
+      Err(EAGAIN) -> ()
+      Err(EACCES) -> ()
+      Err(e) -> return Err(Unlockable(s"cannot lock $file: ${e.message}"))
+    if not resumed and answers(home) then return Err(Taken("another daemon is listening"))
+    if time.monotonic() >= until then return Err(Taken(s"another daemon holds $file"))
+    threads.sleep(millis(50))
+
+// Whether a daemon listens on the socket of `home`.
+private answers(home: string) -> bool = UnixStream.connect(home + "/sock") match
+  Ok(c) ->
+    val _ = c.close()
+    true
+  Err(_) -> false
+
+// What tells the file at `file` from any other put in its place; None where there is none.
+private identityOf(file: string) -> Option[(long, long)] = fs.metadata(file).ok.map(m -> (m.device, m.inode))
+
+// ---- a daemon on its way ----
+
+private startingDir(home: string) -> string = home + "/starting"
+
+// The pid in `starting`, None where there is none.
+private startingPid(home: string) -> Option[long] =
+  fs.readText(startingDir(home) + "/pid").ok.flatMap(t -> t.trim.toLongOption)
+
+// Says a daemon of `home` is on its way for as long as process `pid` lives, whoever said so before.
+markStarting(home: string, pid: long) -> Result[unit, string]
+  val _ = fs.createDir(startingDir(home)) // one that is there already is taken over
+  marshal.writeAtomic(startingDir(home) + "/pid", pid.toString).mapErr(e -> e.message)
+
+// Whether a daemon of `home` is on its way. A `starting` with no pid yet counts: the command that made
+// it is about to write one.
+isStarting(home: string) -> bool =
+  fs.isDir(startingDir(home)) and startingPid(home).forall(p -> process.signal(p, 0).isOk)
+
+// Takes back what `markStarting(home, pid)` said, unless another has said it since.
+unmarkStarting(home: string, pid: long)
+  if startingPid(home) == Some(pid) then val _ = fs.removeDirAll(startingDir(home))

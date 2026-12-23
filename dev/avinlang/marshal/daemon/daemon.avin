@@ -164,6 +164,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   ).flatMap(t -> t.toLongOption).filter(n -> n >= 1).getOrElse(RotateBytes)
   // the program a restart becomes, once its reply is written
   var execAfter: Option[string] = None
+  // the descriptor this daemon's lock on its home is held by; the socket it listens on, by its file's
+  // identity; and whether it could not bind that again
+  var lock: int = -1
+  var bound: Option[(long, long)] = None
+  var unreachable: bool = false
   // a `stop --wait` or `restart --wait` waiting for its moment, with the reply it owes
   var stopWhenIdle: Option[Channel[Reply]] = None
   var restartWhenClear: Option[(string, Channel[Reply])] = None
@@ -781,6 +786,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     if reservation.isDefined and standing().isEmpty
       reservation = None
       dirty = true
+    stayReachable()
     if not measuring then measure()
 
   // A thread that measures every running job's tree and the machine, and reports back.
@@ -1403,11 +1409,30 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     dirty = true
     save()
     recordRaw("daemon_stopped", [("how", Json.str("restart")), ("pid", Json.num(process.pid()))])
-    val _ = fs.remove(home + "/sock") // the new image binds it again
+    // from here until the new image listens, a client that finds nobody at `sock` waits for it
+    for why in markStarting(home, process.pid()).err.toList do eprintln(s"marshal: cannot mark the restart: $why")
     stopRemote() // the new image binds its port again
-    val e = process.exec(program, ["daemon", "--resume"]).err.get
+    val environment = process.environment().updated(LockVariable, lock.toString)
+    val e = process.exec(program, ["daemon", "--resume"], environment).err.get
     eprintln(s"marshal: cannot restart as $program: ${e.message}; this daemon goes on")
+    unmarkStarting(home, process.pid())
     startRemote()
+
+  // Binds `sock` again where it is gone or no longer the socket this daemon listens on, so that it
+  // never runs on where no client can reach it; and takes the lock again where its file is gone.
+  stayReachable()
+    if not fs.exists(lockFile(home)) then for fd in holdHome(home, false).ok.toList do lock = fd
+    if bound.isDefined and identityOf(home + "/sock") == bound then return
+    val _ = fs.remove(home + "/sock") // this daemon holds the lock, so whatever is there is not a daemon's
+    UnixListener.bind(home + "/sock") match
+      Ok(l) ->
+        bound = identityOf(home + "/sock")
+        eprintln(s"marshal: $home/sock was removed or replaced; daemon ${process.pid()} listens there again")
+        unreachable = false
+        acceptOn(l, events)
+      Err(e) ->
+        if not unreachable then eprintln(s"marshal: $home/sock is gone and cannot be bound again: ${e.message}")
+        unreachable = true
 
   // ---- the remote API ----
 
@@ -1447,6 +1472,17 @@ connection(conn: UnixStream, events: Channel[Message])
     if wrote.isErr then break
   val _ = conn.close()
 
+// Serves every client of `listener`, each on a thread of its own.
+private acceptOn(listener: UnixListener, events: Channel[Message])
+  spawn(() ->
+    loop
+      listener.accept() match
+        Ok(conn) -> spawn(() -> connection(conn, events))
+        Err(e) ->
+          eprintln(s"marshal: accept failed: ${e.message}")
+          break
+    ())
+
 // Runs the daemon for marshal's home directory `home` until it is stopped; answers the exit status.
 // `resumed` says this process ran an earlier image of the daemon, which saved its state and became
 // this one.
@@ -1456,12 +1492,22 @@ run(home: string, resumed: bool = false) -> int
       eprintln(s"marshal: cannot make $home/jobs: ${e.message}")
       return 1
     Ok(_) -> ()
+  // before anything of the home is read, bound or written: a daemon without the lock changes nothing
+  val lock = holdHome(home, resumed) match
+    Ok(fd) -> fd
+    Err(Taken(why)) ->
+      eprintln(s"marshal: $why; this one exits")
+      return 0
+    Err(Unlockable(why)) ->
+      eprintln(s"marshal: $why")
+      return 1
   // a restarted daemon already leads its session
   if not resumed
     process.newSession() match
       Ok(_) -> ()
       Err(e) -> eprintln(s"marshal: cannot lead a session of its own: ${e.message}")
-  if resumed then val _ = fs.remove(home + "/sock") // bindReplacing below takes it over either way
+  // the earlier image's socket, closed with it; bindReplacing below takes it over either way
+  if resumed then val _ = fs.remove(home + "/sock")
   val listener = UnixListener.bindReplacing(home + "/sock") match
     Ok(l) -> l
     Err(IoError(ErrorKind.AlreadyExists, _, _)) ->
@@ -1487,6 +1533,8 @@ run(home: string, resumed: bool = false) -> int
     Err(e) -> eprintln(s"marshal: cannot write $home/daemon.pid: ${e.message}")
   val events = Channel[Message]()
   val d = Daemon(home, config, events)
+  d.lock = lock
+  d.bound = identityOf(home + "/sock")
   val (learned, why) = learn.openLearned(home + "/" + learn.LearnedFileName)
   if why.nonEmpty then eprintln(s"marshal: ${learn.LearnedFileName} $why; it is set aside and learning starts again")
   d.learned = learned
@@ -1498,14 +1546,7 @@ run(home: string, resumed: bool = false) -> int
   // an earlier image of this daemon (a restart in place) may have left its ticket
   for s in d.slots.toList do s.forgetTickets()
   d.startRemote()
-  spawn(() ->
-    loop
-      listener.accept() match
-        Ok(conn) -> spawn(() -> connection(conn, events))
-        Err(e) ->
-          eprintln(s"marshal: accept failed: ${e.message}")
-          break
-    ())
+  acceptOn(listener, events)
   signal.watch(signal.Terminate) match
     Ok(term) -> spawn(() ->
       term.wait()

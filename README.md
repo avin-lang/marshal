@@ -571,6 +571,10 @@ width is the terminal's, else `$COLUMNS`, else 80.
 marshal keeps its files in `~/.marshal`, or `$MARSHAL_HOME`: the socket `sock`, `daemon.log`, the
 state `state.v7.json` (written after every change; a `restart` takes it over), the event log
 `events.v7.jsonl`, what is learned in `memory.v7.json`, and each job's log in `jobs/<id>.log`.
+One daemon runs on a home at a time: it holds a lock on `daemon.lock` until its process ends, and a
+second one exits, saying so in `daemon.log`. A daemon whose `sock` is removed makes it again within
+seconds. A command given while the daemon restarts waits for it, and `restart` fails, naming both
+pids, if another daemon answers than the one it asked.
 `marshal clean` removes the logs of ended jobs (never one whose job has not ended; `--older-than t`,
 `--keep n` newest, `--dry-run` lists them only) and the `runs/`, `steps/` and `typed/` directories
 marshal 0.5 left.

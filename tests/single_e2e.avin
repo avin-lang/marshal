@@ -1,0 +1,269 @@
+module tests
+
+// One daemon to a home, end to end (design I13): clients that come while a daemon restarts wait for it
+// and never start another; of two daemons started at once one exits; the lock on `daemon.lock` goes
+// with its process, however that ends; a daemon whose `sock` is gone or replaced binds it again; and
+// `restart` succeeds only where the daemon it asked is the one that answers.
+import avin.fs
+import avin.net.{UnixListener, UnixStream}
+import avin.process
+import avin.process.{Child, Command, ExitStatus}
+import avin.threads
+import avin.threads.{Atomic, spawn}
+import avin.time.millis
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{Reply, Request}
+
+// The pid `home`'s daemon answers with; None where none answers.
+private answering(home: string) -> Option[long] = UnixStream.connect(home + "/sock").ok.flatMap(c -> pidOver(c))
+
+private pidOver(c: UnixStream) -> Option[long]
+  val reply = asking(c, Request.Hello)
+  val _ = c.close()
+  reply match
+    Some(Reply.Hi(_, pid)) -> Some(pid)
+    _ -> None
+
+private asking(c: UnixStream, request: Request) -> Option[Reply]
+  if c.writeText(protocol.requestLine(request) + "\n").isErr then return None
+  c.readLine().ok.flatten.flatMap(l -> protocol.replyOf(l).ok)
+
+// A daemon of `home` started by hand from `program`, its output in `<home>/<log>`.
+private byHand(home: string, log: string, program: string = bin()) -> Child =
+  homed(Command(program, "daemon"), home).toFile(home + "/" + log).errorsToOutput().start().ok.get
+
+private saidIn(home: string, log: string) -> string = fs.readText(home + "/" + log).getOrElse("")
+
+// A running job of `home` that ends with status 7 once the file `go` is there.
+private untilGo(home: string) -> long
+  val id = submitted(
+    home,
+    "--mem",
+    "1G",
+    "--",
+    "sh",
+    "-c",
+    s"while [ ! -f $home/go ]; do sleep 0.1; done; exit 7"
+  )
+  assert(reaches(home, id, "running"), "the job runs")
+  id
+
+// The pids of the daemons that ever ran on `home`, and how many started other than by a restart.
+private daemonsOf(home: string) -> (Vector[long], int)
+  val starts = named(home, "daemon_started")
+  (
+    starts.flatMap(e -> e.get("pid").flatMap(v -> v.asLong).toVector).distinct,
+    starts.count(e -> e.get("resumed").flatMap(v -> v.asBool) != Some(true))
+  )
+
+// A program that becomes marshal half a second after it is run: a daemon restarted as it leaves its home
+// without a listener that long, as a large state or a newly installed program does.
+private slowMarshal(home: string) -> string
+  val file = home + "/slow.sh"
+  fs.writeText(file, s"#!/bin/sh\nsleep 0.5\nexec '${bin()}' \"$$@\"\n").ok.get
+  assertEq(Command("chmod", "+x", file).run().ok, Some(ExitStatus.Exited(0)))
+  file
+
+// Asks `home`'s daemon to restart as `slowMarshal`, over its socket, and waits for its old image to go.
+private restartSlowly(home: string)
+  val slow = slowMarshal(home)
+  val c = UnixStream.connect(home + "/sock").ok.get
+  assert(asking(c, Request.Restart(slow)).isDefined, "it agrees")
+  val _ = c.readLine()
+  val _ = c.close()
+
+// `marshal restart` from the program under test, with `env`, which must name daemon `daemon`.
+private restartNaming(home: string, daemon: long, env: Vector[(string, string)] = [])
+  val r = mWith(home, env, "restart")
+  assert(r.code == 0, r.out)
+  assert(r.out.contains(s"daemon $daemon,"), r.out)
+
+// Runs `restarts` with `home`'s daemon's pid while `clients` clients of each of `programs` ask the
+// daemon things without a pause; then checks that one daemon ran throughout and that job `id`, which
+// `untilGo` started, ends with its own status.
+private restartsUnderLoad(home: string, id: long, clients: int, programs: Vector[string], restarts: long -> unit)
+  val daemon = answering(home)
+  assert(daemon.isDefined, "a daemon answers")
+  val over: Atomic[bool] = Atomic(false)
+  val failures: Atomic[int] = Atomic(0)
+  val asked: Atomic[int] = Atomic(0)
+  val threads = programs.flatMap(program -> (0 ..< clients).toVector.map(n -> spawn(() ->
+    while not over.load()
+      val r = if n rem 2 == 0 then mFrom(program, home, [], "ls") else mFrom(program, home, [], "status")
+      val _ = asked.add(1)
+      if r.code != 0
+        val _ = failures.add(1)
+        eprintln(s"a client of $program failed: ${r.out}")
+    ())))
+  restarts(daemon.get)
+  assert(within(10000, () -> answering(home).isDefined), "a daemon answers")
+  over.store(true)
+  for t in threads do t.join()
+  assertEq(answering(home), daemon)
+  assert(asked.load() > 0, "the clients asked")
+  assertEq(failures.load(), 0)
+  assertEq(daemonsOf(home), (daemon.toVector, 1))
+  assertEq(view(home, id).state, "running")
+  fs.writeText(home + "/go", "").ok.get
+  assertEq(m(home, "wait", id.toString).code, 7)
+  assertEq(view(home, id).outcome, "exit")
+  assert(not events(home).exists(e -> e.get("outcome").flatMap(v -> v.asString) == Some("lost")), "no job is lost")
+
+@test("single: through repeated restarts under many clients one daemon runs, and its job keeps its exit status")
+restartsKeepOneDaemon()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val id = untilGo(home)
+  restartsUnderLoad(home, id, 20, [bin()], daemon ->
+    for _ in 0 ..< 4
+      restartNaming(home, daemon)
+      restartSlowly(home)
+      assert(within(10000, () -> answering(home) == Some(daemon)), "the same daemon is back"))
+
+// The marshal installed on this machine, or the one `$MARSHAL_PREVIOUS_BIN` names: the version an
+// upgrade restarts from.
+private previousBin() -> Option[string] =
+  Some(process.env("MARSHAL_PREVIOUS_BIN").getOrElse("/opt/homebrew/bin/marshal")).filter(p -> fs.exists(p))
+
+@test("single: a restart from the installed marshal to this one, under clients of both, keeps one daemon and its job")
+upgradeKeepsOneDaemon()
+  for previous in previousBin().toList
+    for n in 0 ..< 4
+      val home = newHome(SmallConfig)
+      defer cleanUp(home)
+      val started = mFrom(previous, home, [], "ls")
+      assert(started.code == 0, started.out)
+      val id = untilGo(home)
+      val env = if n rem 2 == 0 then [] else [("MARSHAL_TEST_RESTART_PROGRAM", slowMarshal(home))]
+      restartsUnderLoad(home, id, 15, [bin(), previous], daemon -> restartNaming(home, daemon, env))
+
+@test("single: of two daemons started at once by hand one listens and the other exits, having changed nothing")
+twoAtOnce()
+  for _ in 0 ..< 5
+    val home = newHome(SmallConfig)
+    defer cleanUp(home)
+    val pair = [byHand(home, "one.log"), byHand(home, "two.log")]
+    val ended = pair.map(c -> spawn(() -> process.waitPid(c.pid()).ok))
+    assert(within(10000, () -> answering(home).isDefined), "one answers")
+    val winner = answering(home).get
+    val loser = if winner == pair(0).pid() then 1 else 0
+    assertEq(winner, pair(1 - loser).pid())
+    assertEq(ended(loser).join(), Some(ExitStatus.Exited(0)))
+    assert(saidIn(home, if loser == 0 then "one.log" else "two.log").contains("another daemon"), "it says why")
+    assertEq(daemonsOf(home), ([winner], 1))
+    assertEq(daemonPid(home), winner.toString)
+
+@test("single: a daemon without the lock exits though sock, starting and daemon.pid are all gone")
+lockDecides()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val id = untilGo(home)
+  val daemon = answering(home)
+  val _ = fs.removeDirAll(home + "/starting")
+  fs.remove(home + "/daemon.pid").ok.get
+  fs.remove(home + "/sock").ok.get
+  val second = byHand(home, "second.log")
+  assertEq(process.waitPid(second.pid()).ok, Some(ExitStatus.Exited(0)))
+  assert(saidIn(home, "second.log").contains("another daemon"), saidIn(home, "second.log"))
+  assert(within(10000, () -> answering(home) == daemon), "the first daemon is reached again")
+  assertEq(daemonsOf(home), (daemon.toVector, 1))
+  assertEq(view(home, id).state, "running")
+
+@test("single: the lock of a daemon killed with -9 is free, though a job of its runs on")
+killedLeavesNoLock()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val id = untilGo(home)
+  val daemon = answering(home).get
+  assert(process.signal(daemon, 9).isOk)
+  assert(within(5000, () -> process.signal(daemon, 0).isErr), "it is gone")
+  // as a start or a restart cut short by the same kill leaves it
+  val _ = fs.createDir(home + "/starting")
+  fs.writeText(home + "/starting/pid", daemon.toString).ok.get
+  val r = m(home, "ls")
+  assert(r.code == 0, r.out)
+  assert(answering(home).isDefined and answering(home) != Some(daemon), "a new daemon answers")
+  assertEq(view(home, id).state, "running")
+  fs.writeText(home + "/go", "").ok.get
+
+@test("single: a daemon whose sock is removed, or replaced by another file, binds it again")
+bindsAgain()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "ls").code, 0)
+  assertEq(m(home, "resume").code, 0)
+  val daemon = answering(home)
+  assert(daemon.isDefined, "a daemon answers")
+  fs.remove(home + "/sock").ok.get
+  // a client that finds no socket waits for the daemon's
+  val r = m(home, "ls")
+  assert(r.code == 0, r.out)
+  assertEq(answering(home), daemon)
+  fs.remove(home + "/sock").ok.get
+  fs.writeText(home + "/sock", "not a socket").ok.get
+  assert(within(10000, () -> answering(home) == daemon), "it listens again")
+  // the socket it bound again is replaced by a restart as the first was
+  val again = m(home, "restart")
+  assert(again.code == 0, again.out)
+  assertEq(answering(home), daemon)
+  assertEq(daemonsOf(home), (daemon.toVector, 1))
+
+@test("single: a daemon that cannot become the program it is given goes on, reachable")
+failedRestartGoesOn()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "ls").code, 0)
+  val daemon = answering(home)
+  val c = UnixStream.connect(home + "/sock").ok.get
+  assert(asking(c, Request.Restart(home + "/no-such-program")).isDefined, "it agrees")
+  assertEq(pidOver(c), daemon)
+  assertEq(answering(home), daemon)
+  assert(not fs.exists(home + "/starting"), "no daemon is on its way")
+
+@test("single: a command that finds a daemon on its way waits for it")
+waitsForStarting()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  fs.createDir(home + "/starting").ok.get
+  fs.writeText(home + "/starting/pid", process.pid().toString).ok.get
+  // `version` never starts a daemon, and names the one that runs
+  val asked = spawn(() -> m(home, "version"))
+  threads.sleep(millis(1000))
+  val daemon = byHand(home, "daemon.log")
+  val r = asked.join()
+  assert(r.code == 0, r.out)
+  assert(r.out.contains(s"pid ${daemon.pid()}"), r.out)
+
+@test("single: restart fails, naming both, where another daemon answers than the one it asked")
+restartNamesTheWrongDaemon()
+  val home = newHome(SmallConfig)
+  defer
+    val _ = fs.removeDirAll(home)
+    val _ = fs.remove(entryOf(home))
+  // stands in for a daemon that restarts and is replaced: pid 11 until it was asked, 22 afterwards
+  spawn(() ->
+    val listener = UnixListener.bind(home + "/sock").ok.get
+    var pid: long = 11
+    loop
+      val c = listener.accept() match
+        Ok(c) -> c
+        Err(_) -> break
+      loop
+        val request = c.readLine().ok.flatten.flatMap(l -> protocol.requestOf(l).ok) match
+          Some(r) -> r
+          None -> break
+        val restarting = request match
+          Request.Restart(_, _, _) -> true
+          _ -> false
+        val reply = if restarting then Reply.Done("marshal: the daemon restarts, keeping its jobs")
+          else Reply.Hi("0.0.0", pid)
+        val _ = c.writeText(protocol.replyLine(reply) + "\n")
+        if restarting
+          pid = 22
+          break
+      val _ = c.close()
+    ())
+  assert(within(5000, () -> fs.exists(home + "/sock")), "it listens")
+  val r = mWith(home, [("MARSHAL_TEST_RESTART_UNCHECKED", "1")], "restart")
+  assert(r.code != 0, r.out)
+  assert(r.out.contains("daemon 11 was asked to restart, but daemon 22"), r.out)
