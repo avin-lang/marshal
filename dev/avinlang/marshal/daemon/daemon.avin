@@ -1097,8 +1097,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector ++ schedWaiters()
     var blocker: Option[long] = None
     var blockerOwner = ""
-    // what the jobs passed over that could fit with marshal's work gone are charged (`sched.roomBeside`)
-    var aheadNeed: long = 0
+    // the most any one job passed over that could fit with marshal's work gone is charged (`sched.roomBeside`)
+    var aheadMost: long = 0
+    // the highest-level job stopped before that fits but is held back, and so holds back lower levels
+    var refused: Option[sched.Job] = None
     val reservation = res.map(v -> sched.Reservation(v.owner, v.since))
     for sj in sched.passOrder(waiting, reservation)
       // a take-slot waiter has no WHY of its own, but holds back the jobs after it
@@ -1107,7 +1109,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         continue
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
-      val said = whyOf(
+      val plain = whyOf(
         sj,
         j.state,
         if j.state == "waiting" then firstAfter else None,
@@ -1122,10 +1124,18 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         cfg.budget < config.budget,
         blockerOwner,
         stopsPhrase(j.preemptions, j.evictions),
-        sched.roomBeside(running, r, cfg, aheadNeed)
+        sched.roomBeside(running, r, cfg, aheadMost)
       )
-      // a job that would start but waits at its quiet gate says how its wait stands
       val t = now()
+      val said = refused match
+        Some(x) if whyKind(plain) == "behind higher" and sched.rank(sj.level) < sched.rank(x.level) -> s"behind #${x.id}"
+        // only the first job blocked may preempt, so only it waits for a borrower it spares
+        _ if blocker.isEmpty and (whyKind(plain) == "memory" or whyKind(plain) == "machine") ->
+          plain + sparingWhy(sj, sched.sparing(sj, running, noms, r, cfg, t, reservation), cfg)
+        _ -> plain
+      if refused.isEmpty and whyKind(plain) == "preempted" and not sched.sitsOut(sj, reservation)
+        if sched.fits(sj, running, [], noms, r, cfg) then refused = Some(sj)
+      // a job that would start but waits at its quiet gate says how its wait stands
       val why = if said == "starting" and atGate(j)
         marshal.gateWhy(j.gate, t, j.spec.quietLoad, config.quietSettleMs, quietWaitOf(j.spec))
       else evictedWhy(j.evictedRanMs, admittedAt(j), said)
@@ -1144,7 +1154,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       // nor does one that sits out the reservation (`sched.sitsOut`)
       val standing = sched.eligible(sj) and not sched.sitsOut(sj, reservation)
       if standing and sched.nearFit(sj, running, r, cfg)
-        aheadNeed = aheadNeed + sched.charge(sj, cfg)
+        if sched.charge(sj, cfg) > aheadMost then aheadMost = sched.charge(sj, cfg)
         if blocker.isEmpty
           blocker = Some(sj.id)
           blockerOwner = sj.owner
