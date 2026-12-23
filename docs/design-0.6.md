@@ -26,7 +26,7 @@ clock, and the e2e ones against a real daemon.
 - **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
   for longer than one scheduler tick plus the preemption grace. (Such a job is a borrower of J and
   is preempted the moment J would fit without it.) Two waits are longer, and both bounded: J leaves a
-  borrower that has run long alone until J has been eligible for `spareWait`, 30 minutes (I6), and a
+  borrower of its own level that has run long alone until J has been eligible for `spareWait`, 30 minutes (I6), and a
   job stopped `MaxStops` times is not stopped again, but starts only where J fits beside it (I7).
   This binds while J **could fit**: while
   `J.resv ≤ room₀`, where `room₀` is the most any one job could reserve with every job marshal
@@ -78,8 +78,9 @@ clock, and the e2e ones against a real daemon.
 - **I6 Preemption is minimal, and loses the least work.** Preempting for J kills only borrowers of J,
   only when their removal makes J fit, and never a victim whose survival would still let J fit. A lower
   level goes before a higher one; within a level the victims are those that lose the least work
-  (`stopLoss`, 3.2). A borrower that has run at least 5 minutes is spared until J has been eligible for
-  30 (`spared`); a critical J spares none, nor does the reserving owner's J another owner's borrower.
+  (`stopLoss`, 3.2). A borrower of J's own level that has run at least 5 minutes is spared until J has been
+  eligible for 30 (`spared`); a J of a higher level spares none, nor does the reserving owner's J another
+  owner's borrower.
   "Makes J fit" counts for the
   live check only what a kill returns to the machine, `returned(measured) = measured / 4`, never the
   victims' whole measured footprint: a footprint counts compressed pages at their whole size and
@@ -262,7 +263,7 @@ minimalVictims(J):
 
 stopLoss(R)  = (now - R.startedAt + 15s) × (R.stops + 1)
 spared(R, J) = now - R.startedAt ≥ 5m and now - J.eligibleSince < 30m
-               and J.level ≠ critical and not (J is the reserving owner's and R another's)
+               and J.level = R.level and not (J is the reserving owner's and R another's)
 ```
 
 Only the first blocked job in order may preempt in a pass. A later blocked job waits for the next
@@ -275,8 +276,8 @@ a job stopped already is the likelier to finish. Taking the newest first, until 
 more: it stopped a job that had run for an hour where two that had run for a minute made the room. The
 search tries sparing the costliest first and stops after 1000 choices a level, with the best set it has.
 
-**Sparing a long borrower.** Where the only room is that of a borrower that has run 5 minutes or more, J
-leaves it alone until J has been eligible for 30 minutes; it then preempts as above. A borrower
+**Sparing a long borrower.** Where the only room is that of a borrower of J's own level that has run 5 minutes
+or more, J leaves it alone until J has been eligible for 30 minutes; it then preempts as above. A borrower
 started after J became eligible, so J has always waited at least as long as it ran, and the bound is on
 the whole of J's wait for borrowers. New borrowers may start meanwhile, and are stopped for J as soon
 as that is enough. J's WHY says so: `blocked (needs 14G, 9.0G free); lets #31608 finish until it has
@@ -285,9 +286,9 @@ waited 30m`.
 **What it is expected to save.** A replay of the 24 hours to 2026-12-22 23:15 through `decide`, over
 twelve settings of what the replay cannot know (the share of a job's use that returns to the machine,
 the phase of the ticks), lost 500 minutes of run time on average by the rules before and 348 by these:
-less in 11 of the 12. Waits were no longer (urgent 55s on average in both, normal 46s and 28s). Sparing
-gives nearly all of it: with an urgent job sparing a normal borrower for 10 minutes or not at all, 487
-and 446 were lost. The replay sees far fewer preemptions than the log (200 against 557), and a small
+less in 11 of the 12, with every level but critical sparing lower ones too. As built, a higher level
+spares no lower one, so that `--urgent` never waits for normal work: 446 were lost that way. An urgent
+job sparing a normal borrower for 30 minutes would save about 100 more, and is the owner's to choose. The replay sees far fewer preemptions than the log (200 against 557), and a small
 change moves one run by a hundred minutes and more, so only the direction and rough size are to be trusted.
 
 **Preempt** = SIGTERM to the whole job, SIGKILL after `preempt_grace`, then requeue with its seq

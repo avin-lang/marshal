@@ -246,9 +246,9 @@ stopped before). It ends each with SIGTERM to the whole job, SIGKILL after `pree
 back in the queue in its original place. The room is held for the waiting job (`nominated`) so nothing
 else takes it.
 
-A borrower that has run for five minutes is left to finish until the waiting job has waited 30 minutes;
-its WHY then ends `; lets #12 finish until it has waited 30m`. A critical job, and the reserving owner's
-job against another owner's, does not wait for that.
+A borrower that has run for five minutes is left to finish by a job of its own level until that job has
+waited 30 minutes; its WHY then ends `; lets #12 finish until it has waited 30m`. A job of a higher level
+does not wait for that, nor does the reserving owner's job for another owner's.
 
 A preempted job starts again wherever the largest job waiting ahead of it would still have room beside
 it. Where it fits but must wait for that, no job of a lower level starts either.
