@@ -17,8 +17,9 @@ became so.
 Each rule below is testable against the scheduler core (section 3) with a fake platform and a fake
 clock, and the e2e ones against a real daemon.
 
-- **I1 Memory fit.** No job starts unless `Σ held(running) + Σ nominated + resv(J) ≤ budget` and the
-  live check (3.3) passes. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
+- **I1 Memory fit.** No job starts unless `counted(running) + Σ nominated + resv(J) ≤ budget` and the
+  live check (3.3) passes. `counted` is what running jobs use and the pooled room for the rest of
+  their holds (3.3b), never more than `Σ held(running)`. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
   now: its reservation, or, once it has settled, twice its peak, 1.1 times for a well-known kind (at
   least 1G, and at most its `--mem` or learned reservation) (3.6), or its booking (3.6a).
 - **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
@@ -237,12 +238,12 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
   return actions
 
 fits(J, room) = accounting(J) and live(J) and diskOk and exclusiveOk(J)
-  accounting(J) = Σ held(running) + Σ nominated(others) + J.resv ≤ cfg.budget
+  accounting(J) = counted(running) + Σ nominated(others) + J.resv ≤ cfg.budget      // counted: 3.3b
   exclusiveOk(J) = no exclusive job running and (not J.exclusive or nothing running)
 
 minimalVictims(J):
   C = running R preemptible by J, ordered: lowest level first, then newest startedAt first
-  take a prefix of C until fits(J) holds with that prefix's held memory removed
+  take a prefix of C until fits(J) holds with that prefix no longer counted
       (and, for the live check, its measured memory added back to available)
   if no prefix makes J fit: return none              // never preempt speculatively
   for each victim in the prefix, in reverse: spare it if J still fits without killing it   // I6
@@ -386,9 +387,8 @@ once, eviction in danger (3.5) is the backstop, as for the booking (3.6a).
 - **Monotone.** A job leaving never makes `pooled` larger. Where the largest, m₁, leaves, the next, m₂,
   is counted whole instead of in part, which adds less than the m₁ ≥ m₂ taken away. So a fit still
   only grows as jobs go, which `minimalVictims` rests on (I6).
-- **Not pooled.** Room nominated for a waiting job is promised to it, and stays whole. The budget
-  (`accounting`) counts every hold whole: it caused 142 of the 1422 refusals of a higher job, the
-  machine 1280.
+- **Not pooled.** Room nominated for a waiting job is promised to it, and stays whole. So does
+  what `roomBeside` (I7) takes for jobs started again: that room must still be left once they grow.
 - **The share is a judgement, still to be tuned from the log.** The 2237 jobs of one day were replayed
   through `decide` with shares of 100, 75, 50, 25 and 0 percent. The replay did not reproduce the day:
   with the 0.6.16 rules it gave 446 to 2719 hours of waiting, by its assumptions about CPU and
@@ -398,6 +398,38 @@ once, eviction in danger (3.5) is the backstop, as for the booking (3.6a).
   than 0.6.16 (26 to 34 against 14 to 18), and 25 percent had more evictions again (35 to 47). Half
   is kept until the log of real use says otherwise: `marshal audit`'s `protect` evictions and machine
   waits are what to judge it by.
+
+### 3.3b What the budget counts (owner, 2026-12-22)
+
+```
+whole           = the running jobs not measured yet, and take-slot's runs
+shared          = the other running jobs
+counted(running) = Σ held(whole) + Σ measured(shared) + pooled(shared)
+```
+
+With only the live check pooled, the budget became the limit: a minute after 0.6.17 started, 57G was
+held of the 56G budget and 18G used, the machine had 29G available at normal pressure, and 61 jobs
+waited as `blocked (needs 2.8G, 0 free)`. So the budget counts holds as the live check does.
+
+- **What the budget still protects against.** The live check trusts a reading of the machine. Jobs
+  started since that reading have touched nothing of it, and the live check keeps only a share of
+  their holds, so a burst of starts could reserve far more than the machine has: with 56G available
+  and no budget, 20 jobs of 4G submitted at once all start, 80G of them. A job not measured yet uses
+  an unknown amount, so the budget counts its whole hold, and 14 start. Once measured, their use is
+  in both sums. The budget also keeps `reserve` for the rest of the machine at moments when the rest
+  happens to use little, and it is what polite mode lowers.
+- **What it no longer promises.** The holds together may pass the budget (`status` shows `reserved`
+  above it). Then the live check has judged that the machine has the memory, and eviction in danger
+  (3.5) is the backstop where many jobs grow at once.
+- **Kept whole.** A take-slot run counts `max(measured, default_mem)` as before, since marshal does not
+  size it. An exclusive job is charged the whole budget, and runs alone, so its hold is the largest
+  and counts in full.
+- **Monotone,** as `pooled` is: a job leaving takes its use or its whole hold with it and never raises
+  the rest. What a victim's going frees is the difference, which may be less than its hold.
+- **One rule, `sched.counted`:** `fits` (so preemption and nominations), `room₀`'s side of the books,
+  the WHYs `blocked (needs …)` and `polite: blocked …`, `status` and `top`, and the `counted` that a
+  `started` or `waiting` event records, by which `marshal audit` judges a fit. In an older log the
+  audit uses `holds`.
 
 ### 3.4 Cases
 
@@ -567,14 +599,14 @@ held(R)   = max(hold(R), measured(R))                       // what I1 charges
   before hold exactly what they reserved at start, and a job over its reservation is charged
   `measured` as in 3.5 (`held = max(resv, measured)`). An
   exclusive job is charged the whole budget as before.
-- **Polite** (`marshal polite`) is the budget in `accounting`, so it caps the sum of holds, not the
-  start-time placeholders. Its WHY reads `polite: blocked (needs 8.0G; 16G of the 17G polite budget
-  in use)`.
+- **Polite** (`marshal polite`) is the budget in `accounting`, so it caps what running jobs are
+  counted at (3.3b), not the start-time placeholders. Its WHY reads `polite: blocked (needs 8.0G; 12G
+  of the 17G polite budget in use)`.
 - **Shown.** `ls` and `top` show a running job's hold as RESV, with `?` after it while a defaulted
   job settles (`8.0G?`); the protocol's `resvFrom` is `settling` while a defaulted job settles,
   stays `given`, `learned` or `family` while such a one does (it holds that size), and is `settled`
   once either has. `status`'s `held`
-  is `Σ held(R)` and its `reserved` `Σ hold(R)`. The settle point is an event, `settled`.
+  is `Σ held(R)`, its `reserved` `Σ hold(R)`, and its `counted` what counts against the budget (3.3b). The settle point is an event, `settled`.
 - **Safety net.** The one 3.5 already has. A settled job that outgrows memory brings danger, and
   eviction (youngest first) handles it. A settled job "grew after settling" when it measures more
   than it held at its settle point (`basis`). A defaulted job that had settled is requeued with `peak × 1.25` (at least 1G, even below the default:
@@ -653,7 +685,7 @@ says, so the daemon logs the numbers it decided by and who caused each end, not 
   …]` for each running job. About 200 bytes and 20 per job: some 2 MB a day. Swap is
   `vm.swapusage`; compressed memory is `compressor_page_count` of `vm_statistics64`.
 - **`waiting`**, written when the WHY's kind changes, carries the members a `started` event carries
-  for admission (`budget`, `holds`, `untouched`, `kept` (3.3a), `nominated`, `available`, `pressure`, `mem_floor`,
+  for admission (`budget`, `holds`, `counted` (3.3b), `untouched`, `kept` (3.3a), `nominated`, `available`, `pressure`, `mem_floor`,
   `disk_ok`) beside `why_kind`.
 - **`preempted`** has `by`, the id of the job the pass preempted it for. **`killed`** has `cause`
   (`kill`: `marshal kill <id>` or `top`; `kill_many`: `--owner`, `--description`, `--all`; `stop_force`:

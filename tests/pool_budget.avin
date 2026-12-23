@@ -1,0 +1,197 @@
+module tests
+
+// What the budget counts running jobs at (`sched.counted`, design 3.3b), without a daemon: their use
+// and the pooled room for the rest of their holds, but the whole hold of a job not measured yet, of a
+// take-slot run and of an exclusive job; that a job leaving never makes it larger; what it lets start
+// and whom it preempts; that a burst of starts between two readings stays inside the budget; and that
+// a queued job's WHY and `status` say the same as admission.
+import avin.random.Random
+import dev.avinlang.marshal.cli
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.StatusView
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Action, Level, Start, Preempt, Nominate}
+import dev.avinlang.marshal.sched.{Normal, Urgent, PressureNormal}
+
+private val pbG: long = 1073741824
+
+private val pbCfg: Config = Config(56 * pbG)
+
+private pbJob(id: long, resvG: long, level: Level = Normal, since: long = 0) -> Job =
+  Job(id, id, level, resvG * pbG, since)
+
+// Job `id` holding `holdG` gigabytes and measured using `measuredG` (0: not measured yet), running
+// since `at`.
+private pbRun(
+    id: long,
+    holdG: long,
+    measuredG: long,
+    at: long = 0,
+    borrower: bool = false,
+    outside: bool = false
+) -> Running = Running(pbJob(id, holdG), at, measuredG * pbG, borrower, false, outside)
+
+private pbFree(availG: long) -> Reading = Reading(PressureNormal, availG * pbG)
+
+// Up to eight running jobs of random sizes: some not measured yet, some of take-slot's.
+private pbRandom(rng: Random) -> Vector[Running] = (0 ..< 1 + rng.nextInt(8)).toVector.map(
+  i -> Running(
+    Job(long(i) + 1, long(i) + 1, Normal, rng.nextLong(12 * pbG), 0),
+    0,
+    if rng.nextInt(4) == 0 then long(0) else rng.nextLong(12 * pbG),
+    true,
+    false,
+    rng.nextInt(5) == 0
+  )
+)
+
+@test("pool budget: running jobs are counted at their use, the largest untouched hold and half of the others")
+pbCounted()
+  assertEq(sched.counted([], pbCfg), 0)
+  // one job is counted at its whole hold, and one over its hold at what it uses
+  assertEq(sched.counted([pbRun(1, 10, 2)], pbCfg), 10 * pbG)
+  assertEq(sched.counted([pbRun(1, 4, 9)], pbCfg), 9 * pbG)
+  // 5G used; untouched 8G in full and half of 3G + 1G
+  assertEq(sched.counted([pbRun(1, 4, 1), pbRun(2, 10, 2), pbRun(3, 3, 2)], pbCfg), 15 * pbG)
+
+@test("pool budget: a job not measured yet, a take-slot run and an exclusive job are counted at their whole hold")
+pbWhole()
+  val measured = [pbRun(1, 10, 2), pbRun(2, 6, 2)]
+  assertEq(sched.counted(measured, pbCfg), 14 * pbG)
+  // not measured yet: 6G more, not the 3G its share would be
+  assertEq(sched.counted(measured ++ [pbRun(3, 6, 0)], pbCfg), 20 * pbG)
+  // take-slot's: its 8G, or what it uses where that is more
+  assertEq(sched.counted(measured ++ [pbRun(-3, 8, 1, outside = true)], pbCfg), 22 * pbG)
+  assertEq(sched.counted(measured ++ [pbRun(-3, 8, 9, outside = true)], pbCfg), 23 * pbG)
+  assertEq(sched.booksWithout(measured ++ [pbRun(-3, 8, 1, outside = true)], pbCfg), 48 * pbG)
+  val alone = Running(Job(1, 1, Normal, 56 * pbG, 0, exclusive = true), 0, pbG, false)
+  assertEq(sched.counted([alone], pbCfg), 56 * pbG)
+
+@test("pool budget: a job leaving never raises the count, so a fit is only ever gained as jobs go")
+pbMonotone()
+  val rng = Random(20261223)
+  var fitted = 0
+  var gained = 0
+  for step in 0 ..< 4000
+    val running = pbRandom(rng)
+    val out = long(rng.nextInt(running.length)) + 1
+    val left = running.filter(r -> r.job.id != out)
+    val all = sched.counted(running, pbCfg)
+    assert(sched.counted(left, pbCfg) <= all, s"step $step: job $out left and more was counted")
+    // never more than the holds together, nor less than what is used
+    assert(all <= running.map(r -> sched.held(r)).sum, s"step $step: more than the holds")
+    assert(all >= running.map(r -> r.measured).sum, s"step $step: less than the use")
+    assertEq(sched.counted(running, Config(56 * pbG, poolPercent = 100)), running.map(r -> sched.held(r)).sum)
+    // the machine has room for anything, so the budget decides
+    val j = Job(99, 99, Urgent, rng.nextLong(30 * pbG), 0)
+    val before = sched.fits(j, running, [], [], pbFree(500), pbCfg)
+    val after = sched.fits(j, running, [out], [], pbFree(500), pbCfg)
+    if before
+      fitted += 1
+      assert(after, s"step $step: the fit was lost as job $out ended")
+    elif after then gained += 1
+  assert(fitted > 100 and gained > 100, s"$fitted fitted, $gained gained")
+
+@test("pool budget: holds of 57G used at 18G no longer fill a 56G budget")
+pbLiveIncident()
+  // eight jobs of the queue the 2.8G jobs waited behind, `blocked (needs 2.8G, 0 free)`
+  val running = [
+    pbRun(1, 12, 4),
+    pbRun(2, 10, 3),
+    pbRun(3, 8, 3),
+    pbRun(4, 7, 2),
+    pbRun(5, 6, 2),
+    pbRun(6, 5, 2),
+    pbRun(7, 5, 1),
+    pbRun(8, 4, 1)
+  ]
+  assertEq(running.map(r -> sched.held(r)).sum, 57 * pbG)
+  // 18G used, 8G in full and half of 31G
+  assertEq(sched.counted(running, pbCfg), 41 * pbG + pbG / 2)
+  assertEq(sched.decide([pbJob(9, 3)], running, [], pbFree(29), pbCfg, 10), [Start(9, false)])
+  // the live check still has its say: 23.5G is kept, so with 28G available a 3G job waits
+  assertEq(sched.decide([pbJob(9, 3)], running, [], pbFree(28), pbCfg, 10), [])
+
+@test("pool budget: 20 small jobs submitted at once reserve no more than the budget until they are measured")
+pbBurst()
+  val jobs = (1 ..< 21).toVector.map(i -> pbJob(long(i), 4))
+  val reading = pbFree(56)
+  val starts = (cfg: Config) -> sched.decide(jobs, [], [], reading, cfg, 10).count(a -> a match
+    Start(_, _) -> true
+    _ -> false)
+  // the live check alone, reading a machine none of them has touched, would start all 80G of them
+  assertEq(starts(Config(1000 * pbG)), 20)
+  // the budget starts 14, all of its 56G
+  assertEq(starts(pbCfg), 14)
+  val running = jobs.take(14).map(j -> Running(j, 10, 0, false))
+  // nor does the next pass start another while no reading has come
+  assertEq(sched.decide(jobs.drop(14), running, [], reading, pbCfg, 11), [])
+  // measured using 1G each, they are counted at 14G + 3G + 19.5G: four more fit in the 19.5G left, each
+  // counted whole until it is measured, and the machine's 42G has room for them
+  val seen = running.map(r -> Running(r.job, r.startedAt, pbG, false))
+  val more = sched.decide(jobs.drop(14), seen, [], pbFree(42), pbCfg, 12)
+  assertEq(more.length, 4)
+
+@test("pool budget: preemption counts what a victim's going frees, and takes none where the pool has room")
+pbPreempts()
+  // 16G held and 4G used by a job from before, 8G held and 1G used by a borrower: counted at 20.5G
+  val running = [pbRun(8, 16, 4), pbRun(9, 8, 1, at = 20, borrower = true)]
+  val head = pbJob(1, 12, Urgent, since = 10)
+  // 32.5G in all: inside 34G, where the whole holds (36G) are not
+  assertEq(sched.decide([head], running, [], pbFree(100), Config(34 * pbG), 30), [Start(1, false)])
+  // over 30G: the borrower's going frees 4.5G, enough
+  assertEq(
+    sched.decide([head], running, [], pbFree(100), Config(30 * pbG), 30),
+    [Preempt(9, 1), Nominate(1, 12 * pbG)]
+  )
+  // over 27G even without it: none is taken for nothing
+  assertEq(sched.decide([head], running, [], pbFree(100), Config(27 * pbG), 30), [])
+
+@test("pool budget: a queued job's WHY names the budget exactly where admission refuses it for the budget")
+pbWhyAgrees()
+  val rng = Random(13)
+  val cfg = Config(40 * pbG)
+  var blocked = 0
+  var started = 0
+  for step in 0 ..< 3000
+    val running = pbRandom(rng).filter(r -> not r.outside)
+    val j = Job(99, 99, Normal, pbG + rng.nextLong(12 * pbG), 0)
+    val why = daemon.whyOf(j, "queued", None, false, pbFree(500), running, [], None, cfg, None, None)
+    val starts = sched.decide([j], running, [], pbFree(500), cfg, 10) == [Start(99, false)]
+    if starts then started += 1
+    if daemon.whyKind(why) == "memory" then blocked += 1
+    assertEq(why == "starting", starts)
+    assertEq(daemon.whyKind(why) == "memory", not starts)
+  assert(blocked > 100 and started > 100, s"$blocked blocked, $started started")
+
+// A status of a 56G budget with 57G held and reserved, and 18G measured.
+private pbStatus(counted: long) -> StatusView = StatusView(
+  "0.6.18",
+  1,
+  56 * pbG,
+  57 * pbG,
+  57 * pbG,
+  18 * pbG,
+  0,
+  "normal",
+  29 * pbG,
+  0,
+  "process-group",
+  false,
+  None,
+  [],
+  8,
+  61,
+  counted = counted
+)
+
+@test("pool budget: status says what is counted against the budget, and what is reserved")
+pbStatusText()
+  val text = cli.statusText(pbStatus(41 * pbG))
+  assert(
+    text.contains("memory: budget 56G; counted 41G; held 57G (reserved 57G, measured 18G); nominated 0"),
+    text
+  )
+  // a daemon that does not say counts whole holds
+  assertEq(protocol.countedOf(pbStatus(-1)), 57 * pbG)
