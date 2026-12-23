@@ -383,13 +383,22 @@ once, eviction in danger (3.5) is the backstop, as for the booking (3.6a).
 - **One rule, `sched.pooled`,** wherever untouched holds are counted: `fits` (so preemption's victims
   and nominations too), `room₀` for take-slot's runs, the WHY `blocked (machine: …)`, and the `kept`
   the event log records (3.7).
-- **Monotone.** A job leaving never makes `pooled` larger: losing the largest, m₁, leaves the next,
-  m₂ ≤ m₁, counted whole instead of in part, and that adds at most m₁'s place. So a fit still only
-  grows as jobs go, which `minimalVictims` rests on (I6).
+- **Monotone.** A job leaving never makes `pooled` larger. Where the largest, m₁, leaves, the next, m₂,
+  is counted whole instead of in part, which adds less than the m₁ ≥ m₂ taken away. So a fit still
+  only grows as jobs go, which `minimalVictims` rests on (I6).
 - **Not pooled.** Room nominated for a waiting job is promised to it, and stays whole. The budget
   (`accounting`) counts every hold whole: it caused 142 of the 1422 refusals of a higher job, the
   machine 1280.
-@@REPLAY@@
+- **The share is a judgement, still to be tuned from the log.** The 2237 jobs of one day were replayed
+  through `decide` with shares of 100, 75, 50, 25 and 0 percent. The replay did not reproduce the day:
+  with the 0.6.16 rules it gave 446 to 2719 hours of waiting, by its assumptions about CPU and
+  returned memory, where the log has 198, and it put the machine under the floor for 85 to 175
+  seconds where the log has no eviction. So its figures cannot set the share. What it shows of the
+  direction, without the CPU check: 50 percent cut the waiting to about a fifth, with more evictions
+  than 0.6.16 (26 to 34 against 14 to 18), and 25 percent had more evictions again (35 to 47). Half
+  is kept until the log of real use says otherwise: `marshal audit`'s `protect` evictions and machine
+  waits are what to judge it by.
+
 ### 3.4 Cases
 
 - **Larger than the machine.** `--mem` above the budget is refused at submit (exit 2). A learned
