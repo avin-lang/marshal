@@ -143,7 +143,10 @@ or `--exclusive`, and kinds with few runs or widely spread peaks, are never book
 memory covers it, `mem_floor`, and room for what the running jobs hold and have not touched. Jobs
 seldom all reach their holds at the same moment, so that room is pooled: the largest untouched hold
 in full, and half of the others together. Whichever one job grows to its hold finds its room; if
-several do at once, eviction protects the machine. The memory budget still counts every hold whole.
+several do at once, eviction protects the machine. The memory budget counts running jobs the same
+way: what they are measured using, and that pooled room. A job not measured yet (its first seconds)
+is counted at its whole hold, so jobs submitted together never start with more reserved than the
+budget. `marshal status` shows both figures: `counted`, against the budget, and `reserved`.
 
 ## Install
 
@@ -230,8 +233,9 @@ Every job has a level, `critical > urgent > normal > low`. The queue's order is 
 arrival: **first come, first served within a level**. `--critical` is for merge trains and patch
 releases; `--low` for work that may wait (it never ages into normal, and runs at nice 19).
 
-A job starts when its reservation fits the budget beside what running jobs hold (each holds
-`max(reservation, measured)`), and the machine's own free memory has room for it plus `mem_floor`.
+A job starts when its reservation fits the budget beside what running jobs are counted at
+(their use and the pooled room for the rest of what they hold, above), and the machine's own free
+memory has room for it plus `mem_floor`.
 When the first job in order does not fit, later jobs that do fit may still start, as **borrowers**:
 `ls` shows them `borrowing`. The moment the job they passed would fit without them, marshal
 **preempts** the fewest borrowers that make room (lowest level, then newest first): SIGTERM to the
@@ -403,7 +407,8 @@ What lets it name a cause, not only an outcome:
   reading (`machine`), audit uses the nearest sample to say whether memory used outside marshal or
   the room kept for marshal's own untouched holds kept them out (`machine waits: 3 (memory used outside
   marshal 2, ...)`). A `waiting` event carries the same admission numbers a `started` event does, `untouched`
-  (all the running jobs hold and have not used) and `kept` (the pooled room kept for it) among them.
+  (all the running jobs hold and have not used), `kept` (the pooled room kept for it) and `counted`
+  (what the budget counts the running jobs at) among them.
 - **Kills.** A `killed` event says its `cause`: `kill` (`marshal kill <id>`), `kill_many` (`--owner`,
   `--description`, `--all`), `stop_force`, `terminated` (the daemon was told to end) or `restart` (the
   stop began under an earlier daemon image), with `by_pid` for the asking process and `was`, the state it
@@ -470,7 +475,7 @@ passes; `--follow` goes on until killed. `--since` looks back from a job id, a t
 
 ## marshal top
 
-`marshal top` is the live view for people: meters for the memory held, reserved and available on
+`marshal top` is the live view for people: meters for the memory counted, reserved and available on
 the machine, the jobs, and the selected job's log. `h` lists its keys: the arrows, PgUp/PgDn and
 Home/End select a job; Enter or `l` opens its log; `k` kills it (after asking); `p` holds or
 releases it; `f` and `o` filter by state and owner; `q` quits. Every action has a plain-letter key,

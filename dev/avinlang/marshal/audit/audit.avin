@@ -50,6 +50,12 @@ private keptOf(ev: Json) -> long
   val kept = said(ev, "kept")
   if kept >= 0 then kept else num(ev, "untouched")
 
+// What event `ev` says the budget counted of the running jobs: its `counted`, or the whole of their
+// holds (`holds`) in a log from before the budget was pooled.
+private countedOf(ev: Json) -> long
+  val counted = said(ev, "counted")
+  if counted >= 0 then counted else num(ev, "holds")
+
 // A start while a job of a higher level was queued: whether that job `fit` by reservations
 // (`fitted`, `not fitted`, or `unknown` where no budget was given and the start logged none). A job
 // that did not fit says `because`: `memory`, `polite`, `machine` (the live reading), `pressure`,
@@ -76,13 +82,14 @@ val ByDesignJumps: Set[string] = {"cannot fit", "preempted", "machine"}
 data Wait(id: long, level: string, ms: long, why: string, at: long = 0, kept: long = -1)
 
 // What a `started` event says the scheduler judged that start against: the budget in force, what
-// running jobs held (`holds`), the room the live check `kept` for what they held and had not touched
+// running jobs were `counted` at against it (`sched.counted`; their whole holds in a log from before the
+// budget was pooled), the room the live check `kept` for what they held and had not touched
 // (`sched.pooled`; the whole of it in a log from before the untouched holds were pooled), the room
 // nominated for jobs (id, bytes), the bytes available (-1 unread), whether the machine was calm and
 // the disk had room, and the floor.
 data Facts(
     budget: long,
-    holds: long,
+    counted: long,
     kept: long,
     nominated: Vector[(long, long)],
     available: long,
@@ -252,7 +259,7 @@ class Audit(val budget: long, val since: long)
     Some(
       Facts(
         num(ev, "budget"),
-        num(ev, "holds"),
+        countedOf(ev),
         keptOf(ev),
         noms,
         ev.get("available").flatMap(v -> v.asLong).getOrElse(-1),
@@ -274,10 +281,10 @@ class Audit(val budget: long, val since: long)
       Some(f) ->
         val others = f.nominated.filter(x -> x.0 != q.id).map(x -> x.1).sum
         val charge = if q.exclusive then f.budget else q.resv
-        val used = f.holds + others + charge
+        val used = f.counted + others + charge
         if not f.calm then return ("not fitted", "pressure")
         if not f.diskOk then return ("not fitted", "disk")
-        if q.exclusive and (n > 0 or f.holds > 0) then return ("not fitted", "exclusive")
+        if q.exclusive and (n > 0 or f.counted > 0) then return ("not fitted", "exclusive")
         if used > f.budget
           val polite = f.budget < fullBudget and used <= fullBudget
           return ("not fitted", if polite then "polite" else "memory")
