@@ -43,7 +43,11 @@ tsShare(home: string) -> TakeSlotView
 tsProcess() -> long
   val child = Command("sleep", "120").start().ok.get
   val pid = child.pid()
-  spawn(() -> child.waitFor())
+  // reaps it once it is killed: until then its pid still answers as a live one
+  spawn(() ->
+    child.waitFor() match
+      Ok(_) -> ()
+      Err(e) -> eprintln(s"cannot wait for process $pid: ${e.message}"))
   pid
 
 tsStop(pid: long)
@@ -89,7 +93,7 @@ tsDeadIgnored()
   assert(reaches(home, id, "running"), m(home, "ls").out)
   assertEq(tsShare(home).holders, [])
   assertEq(tsShare(home).charged, long(0))
-  assertEq(m(home, "kill", id.toString()).code, 0)
+  assertEq(m(home, "kill", id.toString).code, 0)
 
 @test("take-slot: a running job is written into take-slot's units and removed when it ends; a critical one is not")
 tsUnitsWritten()
@@ -98,21 +102,21 @@ tsUnitsWritten()
   val id = sleeper(home, "--mem", "1G")
   assert(reaches(home, id, "running"))
   val pid = view(home, id).pid
-  assert(within(3000, () -> tsHeld(home) == [pid.toString()]), tsHeld(home).mkString(" "))
+  assert(within(3000, () -> tsHeld(home) == [pid.toString]), tsHeld(home).mkString(" "))
   // nothing learned and sleep uses no processor: the least weight, 1 unit
   assertEq(fs.readText(tsSlots(home) + s"/slot-units/$pid").ok.get, "1\n")
   assert(not fs.exists(tsSlots(home) + "/slot-units.mutex"), "the mutex was left held")
   // marshal's own job is not charged as take-slot's
   threads.sleep(millis(2500))
   assertEq(tsShare(home).holders, [])
-  assertEq(m(home, "kill", id.toString()).code, 0)
-  m(home, "wait", id.toString())
+  assertEq(m(home, "kill", id.toString).code, 0)
+  m(home, "wait", id.toString)
   assert(within(3000, () -> tsHeld(home).isEmpty), tsHeld(home).mkString(" "))
   val crit = sleeper(home, "--critical", "--mem", "1G")
   assert(reaches(home, crit, "running"))
   threads.sleep(millis(500))
   assertEq(tsHeld(home), [])
-  assertEq(m(home, "kill", crit.toString()).code, 0)
+  assertEq(m(home, "kill", crit.toString).code, 0)
 
 @test("take-slot: a critical job holds land.lock while it runs and releases it on success, failure and a kill")
 tsCriticalLanding()
@@ -132,11 +136,11 @@ tsCriticalLanding()
   val id = sleeper(home, "--critical", "--mem", "1G")
   assert(reaches(home, id, "running"))
   val pid = view(home, id).pid
-  assertEq(tsLanding(home), pid.toString())
+  assertEq(tsLanding(home), pid.toString)
   assertEq(tsShare(home).landingJob, id)
   assert(m(home, "status").out.contains(s"land.lock held by #$id"), m(home, "status").out)
-  assertEq(m(home, "kill", id.toString()).code, 0)
-  m(home, "wait", id.toString())
+  assertEq(m(home, "kill", id.toString).code, 0)
+  m(home, "wait", id.toString)
   assert(not fs.exists(tsSlots(home) + "/land.lock"), "land.lock outlived a kill")
   assertEq(tsShare(home).landing, long(0))
 
@@ -150,10 +154,10 @@ tsLandingAcrossRestart()
   val r = m(home, "restart", "--force")
   assert(r.code == 0, r.out)
   assertEq(view(home, id).state, "running")
-  assertEq(tsLanding(home), pid.toString())
+  assertEq(tsLanding(home), pid.toString)
   assert(within(3000, () -> tsShare(home).landingJob == id), m(home, "status").out)
-  assertEq(m(home, "kill", id.toString()).code, 0)
-  m(home, "wait", id.toString())
+  assertEq(m(home, "kill", id.toString).code, 0)
+  m(home, "wait", id.toString)
   assert(within(3000, () -> not fs.exists(tsSlots(home) + "/land.lock")), "land.lock outlived the job")
 
 @test("take-slot: while take-slot's landing holds land.lock a critical job waits, and other jobs do not")
@@ -173,7 +177,7 @@ tsTakeSlotLandingFirst()
   assertEq(tsShare(home).landingJob, long(0))
   tsStop(other)
   assert(reaches(home, crit, "running"), m(home, "ls").out)
-  assertEq(tsLanding(home), view(home, crit).pid.toString())
+  assertEq(tsLanding(home), view(home, crit).pid.toString)
   assertEq(m(home, "kill", "--all", "--include-critical").code, 0)
 
 // Writes a take-slot ticket for the process `pid`, arrived `agoMs` before now; answers its file.
@@ -218,7 +222,7 @@ tsDeadWaiter()
   val id = sleeper(home, "--mem", "1G")
   assert(reaches(home, id, "running"), m(home, "ls").out)
   assertEq(tsShare(home).waiting, [])
-  assertEq(m(home, "kill", id.toString()).code, 0)
+  assertEq(m(home, "kill", id.toString).code, 0)
 
 @test("take-slot: a later take-slot.zsh waiter does not jump marshal's earlier waiting job, whose ticket stands first")
 tsMarshalFirst()
@@ -254,7 +258,7 @@ tsMarshalFirst()
   assert(within(15000, () -> code.load() >= 0), "take-slot never followed")
   assertEq(code.load(), 0)
   assert(fs.exists(home + "/marker"))
-  assertEq(m(home, "kill", id.toString()).code, 0)
+  assertEq(m(home, "kill", id.toString).code, 0)
 
 // The take-slot script marshal shares with; $TAKE_SLOT overrides.
 tsScript() -> string = process.env("TAKE_SLOT").getOrElse("/Users/ed/dev/sysl-lang/sysl/.claude/scripts/take-slot.zsh")
@@ -277,7 +281,7 @@ tsScriptWaits()
       _ -> 125))
   threads.sleep(millis(3000))
   assert(not fs.exists(home + "/marker"), "take-slot ran over marshal's units")
-  assertEq(m(home, "kill", id.toString()).code, 0)
+  assertEq(m(home, "kill", id.toString).code, 0)
   assert(within(20000, () -> code.load() >= 0), "take-slot never took its slot")
   assertEq(code.load(), 0)
   assert(fs.exists(home + "/marker"))
@@ -295,7 +299,7 @@ tsZombie() -> long
         "-o",
         "stat=",
         "-p",
-        pid.toString()
+        pid.toString
       ).output().getOrElse("").trim.startsWith("Z")
     ),
     "a zombie"
@@ -316,8 +320,8 @@ tsZombieNotCharged()
     m(home, "status").out.contains("take-slot: 0 runs") or not m(home, "status").out.contains("take-slot: 1 run"),
     m(home, "status").out
   )
-  assert(within(6000, () -> not tsHeld(home).contains(zombie.toString())), tsHeld(home).mkString(" "))
-  assertEq(m(home, "kill", id.toString()).code, 0)
+  assert(within(6000, () -> not tsHeld(home).contains(zombie.toString)), tsHeld(home).mkString(" "))
+  assertEq(m(home, "kill", id.toString).code, 0)
 
 @test("take-slot: a units file marshal wrote for a daemon child that is no job is not charged, and is removed")
 tsOwnChildNotCharged()
@@ -330,7 +334,7 @@ tsOwnChildNotCharged()
   val id = idIn(a.out)
   assert(reaches(home, id, "running"), "the job runs")
   val pid = view(home, id).pid
-  assert(within(3000, () -> tsHeld(home) == [pid.toString()]), tsHeld(home).mkString(" "))
+  assert(within(3000, () -> tsHeld(home) == [pid.toString]), tsHeld(home).mkString(" "))
   // the restart in place saves a state that is not JSON: the daemon starts without the job, which is still its child
   val r = mWith(home, [("MARSHAL_TEST_RESTART_UNCHECKED", "1")], "restart")
   assert(r.code == 0, r.out)
@@ -343,7 +347,7 @@ tsOwnChildNotCharged()
   assert(reaches(home, tracked, "running"), "the tracked job runs")
   threads.sleep(millis(1500))
   assertEq(process.signal(pid, 9).isOk, true)
-  assertEq(m(home, "wait", tracked.toString()).code, 7)
+  assertEq(m(home, "wait", tracked.toString).code, 7)
   assertEq(view(home, tracked).code, long(7))
   assert(logged(home, "reaped_untracked", 15000), "the untracked child was reaped")
   assert(process.signal(pid, 0).isErr, "the child is gone, not a zombie")
