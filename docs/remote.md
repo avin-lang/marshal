@@ -50,7 +50,7 @@ daemon to be running.
 
 | GET | Answers |
 | --- | --- |
-| `/v1/status` | `{"version", "host", "memory": {"budget_bytes", "held_bytes", "reserved_bytes", "measured_bytes", "nominated_bytes"}, "pressure", "available_bytes", "swap_used_bytes", "disk_free_bytes", "containment", "paused", "reservation", "jobs": {"running", "queued"}}` |
+| `/v1/status` | `{"version", "host", "memory": {"budget_bytes", "counted_bytes", "held_bytes", "reserved_bytes", "measured_bytes", "nominated_bytes"}, "pressure", "available_bytes", "swap_used_bytes", "disk_free_bytes", "containment", "paused", "reservation", "jobs": {"running", "queued"}}` |
 | `/v1/jobs` | `{"jobs": [Job…]}`: the running jobs, then the ones not started, each by id, then the most recently ended, newest first |
 | `/v1/jobs/<id>` | one `Job`, or `404 {"error":"no such job"}` |
 | `/v1/jobs/<id>/log?from=<offset>&max=<bytes>` | `{"from", "next", "done", "text"}`: the log's bytes starting at `from`. `max` is 65536 if not given and at most 1 MiB. To follow the log, ask again with `from=next`. `done` turns true once the job has ended and `next` has reached the log's end. A job not started yet gets 200 with empty text; a job that started but whose log file has been deleted gets `404 {"error":"log removed"}` |
@@ -59,6 +59,8 @@ On `/v1/status`:
 
 - `pressure` is the machine's memory pressure: `normal`, `warn`, `critical` or `unknown`.
 - `available_bytes` is the machine's available memory, or `null` where it was not read.
+- `counted_bytes` is what is counted against the budget: what running jobs use and the pooled room
+  kept for the rest of what they hold.
 - `held_bytes` is what running jobs hold: each job's reservation or its measured memory, whichever
   is larger.
 - `reservation` is the owner reservation standing, `{"owner", "until", "left_s"}`, or `null`.

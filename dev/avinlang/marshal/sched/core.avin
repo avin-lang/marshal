@@ -7,9 +7,10 @@ module dev.avinlang.marshal.sched
 // duration, ETA or deadline: no decision rests on how long anything is expected to run.
 //
 // - Order is level (critical, urgent, normal, low) then submission number, nothing else: no age.
-// - A job starts when it fits: its reservation fits the budget beside what running jobs hold
-//   (`max(holding, measured)`, where a job sizing itself holds less once it settles: `holding`)
-//   and the room nominated for other waiting jobs, the live check
+// - A job starts when it fits: its reservation fits the budget beside what running jobs are counted
+//   at (`counted`: what they are measured using and the pooled room for the rest of their holds, but
+//   the whole hold of a job not measured yet and of a take-slot run; a job sizing itself holds less
+//   once it settles: `holding`) and the room nominated for other waiting jobs, the live check
 //   passes (the machine's free memory, less the room kept for what running jobs hold but have not
 //   touched, leaves `memFloor` beside it), the disk is not full, and no exclusive job stands in the
 //   way. Running jobs seldom reach their holds together, so that room is pooled (`pooled`): the
@@ -178,7 +179,8 @@ data Reading(
 // memory the live check keeps beside a starting job, and the free memory below which jobs are evicted.
 // `cpuLimit` is the soft CPU check's limit in hundredths of a core (`cpuHeld`); 0 turns it off.
 // `poolPercent` is the share of the running jobs' untouched holds, beyond the largest, that the live
-// check keeps room for (`pooled`), in percent; 100 keeps room for every job reaching its hold at once.
+// check and the budget keep room for (`pooled`), in percent; 100 keeps room for every job reaching its
+// hold at once.
 data Config(
     budget: long,
     memFloor: long = 2147483648,
@@ -284,8 +286,19 @@ settledHold(peak: long, wellKnown: bool = false) -> long =
 // `bytes`, but no more than `cap` where `cap` is above 0.
 private capped(bytes: long, cap: long) -> long = if cap > 0 and bytes > cap then cap else bytes
 
-// What admission charges a running job: what it holds, or what it is measured using where that is more.
+// The whole hold of a running job: what it holds, or what it is measured using where that is more.
 held(r: Running) -> long = larger(holding(r), r.measured)
+
+// What `running` are counted at against the budget: what they are measured using, and the room kept
+// for what they hold and have not touched (`pooled`), so a job that uses little of its hold leaves the
+// rest of it to others. Two kinds are counted at their whole hold (`held`): a job not measured yet
+// (`measured` 0), as what it uses is not known, so jobs started together between two readings never
+// reserve more than the budget among them; and take-slot's runs (`outside`), which marshal does not
+// size. A job leaving `running` never makes it larger, whichever job it is. It is never more than the
+// sum of the holds.
+counted(running: Vector[Running], cfg: Config) -> long
+  val (whole, shared) = running.partition(r -> r.outside or r.measured <= 0)
+  whole.map(r -> held(r)).sum + shared.map(r -> r.measured).sum + pooled(shared, cfg)
 
 // What a running job is judged over its reservation against: its own reservation, or for a settled
 // job what it held when it settled (`grewAfterSettling`).
@@ -342,7 +355,8 @@ reborrows(j: Job, preemptorWaits: bool, beside: long, cfg: Config) -> bool =
 // could reserve with marshal's work gone (`roomWithout`), less `ahead`, what the eligible jobs passed
 // over earlier in the pass that could fit with marshal's work gone are charged (`charge`), and less
 // what the running borrowers stopped before and not stopping hold (`held`), so that the jobs started
-// again this way, in this pass or an earlier one, fit beside those jobs together.
+// again this way, in this pass or an earlier one, fit beside those jobs together. Their holds are
+// taken whole, not `counted`: the room must still be left once each has grown to its hold.
 roomBeside(running: Vector[Running], reading: Reading, cfg: Config, ahead: long) -> long
   val again = running.filter(r -> r.borrower and r.job.noBorrow and not r.stopping and not r.outside)
   roomWithout(running, reading, cfg) - ahead - again.map(r -> held(r)).sum
@@ -452,8 +466,8 @@ cpuHeld(j: Job, running: Vector[Running], cfg: Config) -> bool =
   cfg.cpuLimit > 0 and (j.level == Normal or j.level == Low) and coresBusy(running, cfg) >= cfg.cpuLimit
 
 // Whether `j` fits beside `running` and the room nominated for other jobs, with the running jobs
-// whose ids are in `gone` counted as ended: their held memory leaves the accounting, and for the live
-// check what their ending returns (`returned` of their measured memory, and of what the jobs ended
+// whose ids are in `gone` counted as ended: the accounting is of the jobs left (`counted`), and for the
+// live check what their ending returns (`returned` of their measured memory, and of what the jobs ended
 // since the reading are still returning) is added to what is available, and the room kept for the
 // untouched holds (`pooled`) is that of the jobs left. What is left for `j` only grows as `gone`
 // grows, so the fit is monotone in it.
@@ -476,9 +490,8 @@ fits(
 ) -> bool
   val left = running.filter(r -> not gone.contains(r.job.id))
   val freed = returned(running.filter(r -> gone.contains(r.job.id)).map(r -> r.measured).sum + reading.returning)
-  val heldSum = left.map(r -> held(r)).sum
   val others = nominated.filter(n -> n.id != j.id).map(n -> n.memory).sum
-  val accounting = heldSum + others + charge(j, cfg) <= cfg.budget
+  val accounting = counted(left, cfg) + others + charge(j, cfg) <= cfg.budget
   val calm = reading.pressure == PressureNormal or reading.pressure == PressureUnknown
   val live = calm and reading.available + freed - pooled(left, cfg) - others >= j.resv + cfg.memFloor
   val exclusiveOk = not left.exists(r -> r.job.exclusive) and (not j.exclusive or left.isEmpty)
@@ -496,9 +509,10 @@ roomWithout(running: Vector[Running], reading: Reading, cfg: Config) -> long
   val machine = machineWithout(running, reading, cfg)
   if books < machine then books else machine
 
-// `roomWithout`'s bound from the books: the budget less what take-slot's runs hold.
+// `roomWithout`'s bound from the books: the budget less what take-slot's runs are counted at (`counted`:
+// their whole holds).
 booksWithout(running: Vector[Running], cfg: Config) -> long =
-  cfg.budget - running.filter(r -> r.outside).map(r -> held(r)).sum
+  cfg.budget - counted(running.filter(r -> r.outside), cfg)
 
 // `roomWithout`'s bound from the machine's reading: available memory, with what ending marshal's jobs
 // would return, less the room kept for what take-slot's runs hold but have not touched and the floor.
