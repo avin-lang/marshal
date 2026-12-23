@@ -181,7 +181,7 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `kill <id>` / `kill --owner o` / `--description text` / `--all` `[--include-critical]` | ends a job's whole process tree, or every job selected; critical jobs only with `--include-critical` |
 | `hold <id>`, `release <id>` | keeps a queued job from starting, in its place; lets it start again |
 | `pause`, `resume` | holds the whole queue (running jobs go on), and releases it |
-| `reserve --owner o --for t`, `unreserve` | [a reservation](#reservations) for one owner's work, at most 24h |
+| `reserve --owner o --for t [--mem size]`, `unreserve` | [a reservation](#reservations) for one owner's work, at most 24h, of the whole machine or of a share |
 | `amend <id> [options]` | changes a job in place ([Amending and rerunning](#amending-and-rerunning)) |
 | `rerun <id> [--quick-anyway]` | submits an ended job again; prints the new id |
 | `tail <id> [-f] [-n lines]`, `grep <id> <pattern> [options]` | read a job's log ([Reading logs](#reading-logs)) |
@@ -325,9 +325,22 @@ marshal run --exclusive --quiet-load auto --owner sysl --kind bench -- ./bench.s
 `marshal reserve --owner o --for t` declares a window for one owner's work, such as a release (at
 most 24h; it ends by itself, or with `unreserve`). While it stands, every job of another owner that
 starts starts as a borrower, so the reserving owner's jobs preempt them when they need the room. The
-machine stays busy between a release's jobs, and a release job never waits on another owner's job.
-Jobs already running when the window opens finish normally. A job the owner's work preempted
-borrows again as soon as none of the owner's jobs waits (at most three times).
+machine stays busy between a release's jobs. Jobs already running when the window opens finish normally.
+A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. A job
+stopped three times starts once it fits with the room every waiting job of the owner needs still free,
+and is not stopped again, so an owner's job may wait for it, but no longer than one such job takes.
+
+With `--mem`, only that much is reserved:
+
+```sh
+marshal reserve --owner rel --for 6h --mem 20G
+```
+
+The owner's jobs that fit in the 20G go first and stop what borrowed it. The rest of the budget is
+shared as if nothing were reserved, by the owner's further jobs too. What the owner leaves unused is lent:
+another owner's job that does not fit in the rest starts there as a borrower. Give `reserve` again to
+change the size or the time of a reservation in place; without `--mem` it is for the whole machine.
+`status` and `ls` say which: `reserved for rel, 5h left` or `20G reserved for rel, 5h left`.
 
 ## Reading the queue
 
@@ -345,7 +358,9 @@ why it has not started:
 | `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
 | `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
 | `nominated (after quick #32, at most 2m)` | room is held for it until those [quick jobs](#quick-jobs) end; no other takes it |
-| `preempted 3 times; reserved for sysl` | it has been stopped as often as a borrower may be, and waits for another owner's reservation to end |
+| `preempted 3 times; starts once it fits beside sysl's 2 waiting jobs (31G)` | the machine is reserved for sysl; this job will not be stopped again, so it starts only once those jobs' room stays free beside it |
+| `blocked (needs 12G, 6.0G free; 20G kept for sysl)` | the free room leaves out what a [reservation](#reservations) of 20G still keeps for sysl |
+| `cannot fit beside the 20G reserved for sysl (needs 40G); borrows what sysl leaves unused` | it is larger than all the reservation leaves; it starts when sysl uses little enough of its share |
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
 | `evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)` | it was evicted to protect the machine, and waits until its whole reservation fits; what blocks it now follows the colon |
 | `disk low` | free disk is under `disk_min` |

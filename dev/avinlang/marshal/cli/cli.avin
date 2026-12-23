@@ -50,8 +50,8 @@ val Commands: Vector[(string, string)] = [
   ("pause", "holds the whole queue: running jobs go on, nothing new starts"),
   ("resume", "releases the queue"),
   (
-    "reserve --owner <o> --for <t>",
-    "for a release: while it stands, other owners' jobs start only as borrowers, which the owner's jobs preempt; at most 24h"
+    "reserve --owner <o> --for <t> [--mem <size>]",
+    "for a release: while it stands, other owners' jobs start only as borrowers, which the owner's jobs preempt; at most 24h. --mem reserves only that much, and the rest is shared as usual. Given again, it changes the reservation"
   ),
   ("unreserve", "ends the reservation"),
   ("tail <id> [-f] [-n <lines>]", "the job's log; -f follows it until the job ends"),
@@ -523,7 +523,12 @@ list(args: Vector[string]) -> int
     println(Json.obj(("status", json.toTree(st)), ("jobs", Json.Arr(shown.map(j -> json.toTree(j))))).render)
     return 0
   for r in st.reservation.toList
-    println(s"reserved for ${r.owner}, ${marshal.formatMillis(r.leftMs)} left: other owners' jobs start as borrowers")
+    println(
+      s"${marshal.reservedText(r.owner, r.mem)}, ${marshal.formatMillis(r.leftMs)} left: " + (
+        if r.mem <= 0 then "other owners' jobs start as borrowers"
+        else s"other owners' jobs run in the rest, and borrow what ${r.owner} leaves unused"
+      )
+    )
   for t in st.takeSlot.toList
     if t.holders.nonEmpty or t.waiting.nonEmpty or t.landing != 0 then println(takeSlotLine(t))
   printListing(table(ListingColumns, shown.map(listingRow)))
@@ -616,7 +621,7 @@ statusText(s: StatusView) -> string
     lines += s"nominated: ${size(n.memory)} for #${n.id}" + (
       if n.victims.isEmpty then "" else s", preempting ${n.victims.map(v -> s"#$v").mkString(", ")}"
     )
-  for r in s.reservation.toList do lines += s"reserved for ${r.owner}, ${marshal.formatMillis(r.leftMs)} left"
+  for r in s.reservation.toList do lines += s"${marshal.reservedText(r.owner, r.mem)}, ${marshal.formatMillis(r.leftMs)} left"
   for t in s.takeSlot.toList do lines += takeSlotLine(t)
   lines.mkString("\n")
 
@@ -687,17 +692,22 @@ killed(request: Request) -> int = askDaemon(request) match
 reserve(args: Vector[string]) -> int
   var owner = ""
   var forMs: long = 0
+  var mem: long = 0
   var i = 0
   while i < args.length
     val word = args(i)
     word match
-      "--owner" | "--for" ->
+      "--owner" | "--for" | "--mem" ->
         if i + 1 >= args.length then return complain(s"marshal: $word needs a value")
         val v = args(i + 1)
         if word == "--owner"
           owner = marshal.checkOwner(v) match
             Ok(o) -> o
             Err(e) -> return complain(s"marshal: $e")
+        elif word == "--mem"
+          mem = marshal.parseSize(v) match
+            Some(n) if n > 0 -> n
+            _ -> return complain(s"marshal: --mem is a size such as 20G or 512M, not `$v`")
         else
           forMs = marshal.parseDeadline(v) match
             Some(ms) -> ms
@@ -705,8 +715,8 @@ reserve(args: Vector[string]) -> int
         i += 1
       _ -> return complain(unknownOption(word))
     i += 1
-  if owner.isEmpty or forMs <= 0 then return complain("marshal: reserve --owner <name> --for <t>")
-  simple(Request.Reserve(owner, forMs))
+  if owner.isEmpty or forMs <= 0 then return complain("marshal: reserve --owner <name> --for <t> [--mem <size>]")
+  simple(Request.Reserve(owner, forMs, mem))
 
 // A request whose reply is printed: what it says when done (as a listing where `listing`), its
 // refusal otherwise.

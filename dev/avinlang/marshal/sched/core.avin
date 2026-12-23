@@ -49,6 +49,8 @@ module dev.avinlang.marshal.sched
 //   its room does not hold it back; under a reservation it lets another owner's preempted job use the
 //   room the reserving owner leaves idle. Held back though it fits, it holds back every job of a lower
 //   level. Stopped `MaxStops` times, it starts by the same rule as a non-borrower: not stopped again.
+//   Under another owner's reservation it then needs the room of all that owner's waiting jobs beside it.
+// - A reservation (`Reservation`) is for the whole machine or for a share of the budget (reserve.avin).
 // - An exclusive job is charged the whole budget and starts only when nothing runs; while it runs
 //   nothing starts.
 // - A job whose quiet gate is shut (`quietGate`, `--quiet-load`) does not start where it would fit:
@@ -202,12 +204,13 @@ val SpareWaitMs: long = 1800000
 // The share `pooled` keeps of the untouched holds beyond the largest, in percent (design 3.3a).
 val PoolPercent: long = 50
 
-// A standing reservation (`marshal reserve --owner o --for t`): the owner it is for and the instant
-// it opened, on the daemon's clock. While it stands, the owner's eligible jobs are taken first, every
+// A standing reservation (`marshal reserve --owner o --for t`): the owner it is for, the instant it
+// opened, on the daemon's clock, and the bytes of the budget it is for (`--mem`), 0 for the whole
+// machine. While one for the whole machine stands, the owner's eligible jobs are taken first, every
 // job of another owner starts only as a borrower, and a borrower of another owner that started inside
 // the window is preemptible by any job of the owner. A job that was running when the window opened is
-// not touched by it.
-data Reservation(owner: string, since: long)
+// not touched by it. What one for a share does is in reserve.avin.
+data Reservation(owner: string, since: long, mem: long = 0)
 
 // Memory freed for waiting job `id` by preemption, held for it until it starts.
 data Nomination(id: long, memory: long)
@@ -344,9 +347,7 @@ preemptible(r: Running, j: Job) -> bool =
 // `preemptible`, or `j` is the reserving owner's and `r` a borrower of another owner that started
 // inside the window.
 preemptibleUnder(r: Running, j: Job, reservation: Option[Reservation]) -> bool =
-  preemptible(r, j) or reservation.exists(
-    v -> j.owner == v.owner and r.job.owner != v.owner and r.borrower and not r.job.quick and r.startedAt >= v.since
-  )
+  preemptible(r, j) or reservation.exists(v -> j.owner == v.owner and borrowsFrom(r, v))
 
 // Whether job `j`, preempted or evicted before (`noBorrow`), may start as a borrower now, where
 // `preemptorWaits` says an eligible job passed over earlier in the pass could fit with marshal's work
@@ -374,25 +375,14 @@ roomBeside(running: Vector[Running], reading: Reading, cfg: Config, ahead: long)
   )
   roomWithout(running, reading, cfg) - ahead - again.map(r -> held(r)).sum
 
-// Whether `j` sits out `reservation`: stopped `MaxStops` times, it may not borrow, and another owner's
-// job starts only as a borrower while the window stands, so it starts after the window and, until
-// then, neither preempts nor holds back any job (it is passed over as if not there).
-sitsOut(j: Job, reservation: Option[Reservation]) -> bool =
-  j.noBorrow and j.stops >= MaxStops and reservation.exists(v -> j.owner != v.owner)
-
-// `jobs` in the order a pass takes them: under a reservation, the reserving owner's first, each part
-// in the order, but that a job with room `nominated` for it, or a waiter marshal does not start
-// (`outside`), has the quick jobs of its level after it (`quickAfter`).
-passOrder(
-    jobs: Vector[Job],
-    reservation: Option[Reservation],
-    nominated: Vector[Nomination] = []
-) -> Vector[Job] = reservation match
-  None -> quickAfter(jobs, nominated)
-  Some(v) -> quickAfter(jobs.filter(j -> j.owner == v.owner), nominated) ++ quickAfter(
-    jobs.filter(j -> j.owner != v.owner),
-    nominated
-  )
+// `jobs` in the order a pass takes them: those a reservation takes `first` (their ids, `takenFirst`),
+// then the rest, each part in the order, but that a job with room `nominated` for it, or a waiter
+// marshal does not start (`outside`), has the quick jobs of its level after it (`quickAfter`).
+passOrder(jobs: Vector[Job], first: Vector[long], nominated: Vector[Nomination] = []) -> Vector[Job]
+  if first.isEmpty then return quickAfter(jobs, nominated)
+  val ids = first.toSet
+  val (taken, rest) = jobs.partition(j -> ids.contains(j.id))
+  quickAfter(taken, nominated) ++ quickAfter(rest, nominated)
 
 // `jobs` in the order, the quick jobs of each level moved after the last of its other jobs that has
 // room `nominated` for it or is `outside`: its turn has come, and no quick job takes it.
@@ -406,9 +396,9 @@ private quickAfter(jobs: Vector[Job], nominated: Vector[Nomination]) -> Vector[J
     rest.take(k) ++ inOrder(jobs.filter(j -> j.level == l and j.quick)) ++ rest.drop(k))
 
 // Whether `a` and `b` stand in the same part of a pass's order, where a quick job comes first: one
-// level, and under a reservation both the reserving owner's jobs or neither.
-private peers(a: Job, b: Job, reservation: Option[Reservation]) -> bool =
-  a.level == b.level and reservation.forall(v -> (a.owner == v.owner) == (b.owner == v.owner))
+// level, and both among the jobs a reservation takes `first` or neither.
+private peers(a: Job, b: Job, first: Vector[long]) -> bool =
+  a.level == b.level and first.contains(a.id) == first.contains(b.id)
 
 // What the other jobs would do in this pass were no quick job there, running or waiting: those that
 // would start (or wait only at their quiet gate), and those that would preempt to make room. What
@@ -742,7 +732,9 @@ private coverOf(ordered: Vector[Running], need: long) -> Vector[Running]
 //
 // `reservation` is the owner reservation standing now, if any (`Reservation`): its owner's jobs are
 // taken first, and another owner's job that starts is a borrower whether or not a job waits ahead of
-// it. Outside a reservation no job that started normally is ever preempted.
+// it. Under one for a share of the budget that is so of the jobs and the room of the share alone, and
+// the rest is scheduled as though it did not stand (reserve.avin). Outside a reservation no job that
+// started normally is ever preempted.
 //
 // Every pass prunes the nominations, so no path can leave one standing (the daemon's own drops,
 // when a job starts or ends, only come sooner): the
@@ -798,26 +790,49 @@ decide(
   // the first quick job that does not fit, and the first the CPU check holds
   var quickWaits: Option[Job] = None
   var quickCpu: Option[Job] = None
-  for j in passOrder(jobs.filter(eligible), reservation, noms)
+  // the jobs a reservation takes first, and whether it is for a share and they have had their turn
+  val eligibles = jobs.filter(eligible)
+  val first = takenFirst(eligibles, live, reading, cfg, reservation)
+  val share = shareOf(reservation, cfg)
+  var pastFirst = false
+  // the jobs taken first that have not started
+  var waitingFirst = if first.isEmpty then [] else eligibles.filter(x -> first.contains(x.id))
+  for j in passOrder(eligibles, first, noms)
+    if share.isDefined and not pastFirst and not first.contains(j.id)
+      // the rest of the budget is scheduled as though the share's jobs were not there: what they wait
+      // for is kept from it (`keptFrom`), so they hold back none of the jobs after them
+      pastFirst = true
+      blockedAhead = false
+      nearAhead = false
+      aheadMost = 0
+      passable = 0
+      cpuAhead = false
+      quickWaits = None
+      quickCpu = None
     // a waiter marshal cannot start (take-slot's) holds back everything after it in the order
     if j.outside then break
     // a waiting quick job leaves the other jobs of its level their turn, and holds back the rest
-    if quickWaits.exists(q -> not peers(q, j, reservation)) then blockedAhead = true
-    if quickCpu.exists(q -> not peers(q, j, reservation)) then cpuAhead = true
-    val borrowing = not j.quick and (
-      blockedAhead or nearAhead or quickWaits.isDefined or reservation.exists(v -> j.owner != v.owner)
-    )
+    if quickWaits.exists(q -> not peers(q, j, first)) then blockedAhead = true
+    if quickCpu.exists(q -> not peers(q, j, first)) then cpuAhead = true
+    val terms = termsOf(j, first, waitingFirst, live, noms, reading, cfg, reservation)
+    // the rooms it must leave free, and whether it fits beside them now
+    val room = terms.room
+    val fitsNow = () -> fits(j, live, [], room, reading, cfg)
+    val victimsNow = () -> victimsOn(terms, j, waitingFirst, live, noms, reading, cfg, now, startedNow.toVector)
+    val limits = terms.limits
+    val borrowing = not j.quick and (blockedAhead or nearAhead or quickWaits.isDefined or terms.borrows)
+    // a job stopped `MaxStops` times waits, as if not there, while the reserving owner's jobs need its
+    // room; one larger than all a share leaves, until it fits in what the share leaves unused
+    if waitsForOwner(j, waitingFirst, live, reading, cfg, reservation) or (terms.past and not fitsNow()) then continue
     // whether it could fit with marshal's work gone: passed over, it is one that could preempt a
     // borrower started after it (`aheadMost`)
-    val standing = nearFit(j, live, reading, cfg) and not sitsOut(j, reservation)
-    // a job stopped `MaxStops` times waits a reservation of another owner out, as if not there
-    if borrowing and sitsOut(j, reservation) then continue
+    val standing = not terms.past and nearFit(j, live, reading, limits)
     // a job stopped before borrows only where each job that could preempt it fits beside it; held back
     // where it would fit now, it holds back every job of a lower level too, so none passes it
     val refused = borrowing and j.noBorrow
-      and not reborrows(j, aheadMost > 0, roomBeside(live, reading, cfg, aheadMost), cfg)
+      and not reborrows(j, aheadMost > 0, roomBeside(live, reading, limits, aheadMost), cfg)
     if refused or rank(j.level) < passable
-      if refused and rank(j.level) > passable and fits(j, live, [], noms, reading, cfg) then passable = rank(j.level)
+      if refused and rank(j.level) > passable and fitsNow() then passable = rank(j.level)
       if standing then aheadMost = larger(aheadMost, charge(j, cfg))
       continue
     // whether it starts as a borrower, if it starts: one stopped `MaxStops` times is not stopped again
@@ -834,13 +849,13 @@ decide(
         kept = kept ++ [j.id]
       elif not blockedAhead and not cpuAhead and noms.exists(n -> n.id == j.id)
         val stopping = live.filter(r -> r.stopping).map(r -> r.job.id)
-        if fits(j, live, stopping, noms, reading, cfg) then kept = kept ++ [j.id]
+        if fits(j, live, stopping, room, reading, cfg) then kept = kept ++ [j.id]
       // once cores free up it may not fit, and then it preempts the borrowers started after it
       if standing
         aheadMost = larger(aheadMost, charge(j, cfg))
       if not j.quick then cpuAhead = true elif quickCpu.isEmpty then quickCpu = Some(j)
       continue
-    if fits(j, live, [], noms, reading, cfg)
+    if fitsNow()
       // a job waiting for quiet holds back everything after it: they would add the load it waits out
       if j.quietGate
         // room quick jobs once held from it stays its own, so that none starts ahead of it again
@@ -850,6 +865,7 @@ decide(
         break
       out += Start(j.id, borrows)
       startedNow += j.id
+      waitingFirst = waitingFirst.filter(x -> x.id != j.id)
       // counted at its learned cores (or the whole limit) until measured: the CPU check's bound
       live = live ++ [Running(j, now, 0, borrows, false, false, 0, Fixed, j.cores)]
       noms = noms.filter(n -> n.id != j.id)
@@ -861,16 +877,7 @@ decide(
     // it would start but for quick jobs, or would preempt but that quick jobs hold too much for that
     // to make it fit: its room is kept for it, and it waits for them to end, which they soon do
     if goes.contains(j.id) or (
-      wouldPreempt.contains(j.id) and minimalVictims(
-        j,
-        live,
-        noms,
-        reading,
-        cfg,
-        now,
-        reservation,
-        startedNow.toVector
-      ).isEmpty
+      wouldPreempt.contains(j.id) and victimsNow().isEmpty
     )
       if not nominatedNow
         out += Nominate(j.id, charge(j, cfg))
@@ -882,17 +889,17 @@ decide(
     // a job that could not fit with all of marshal's own work gone holds no room and preempts
     // nothing; one not even near fitting holds back nothing either: waiting on it would wait on
     // memory marshal cannot free (I3)
-    if not couldFit(j, live, reading, cfg)
+    if not couldFit(j, live, reading, limits)
       if nominatedNow
         out += Unnominate(j.id)
         noms = noms.filter(n -> n.id != j.id)
-      if not nearFit(j, live, reading, cfg) then continue
+      if not nearFit(j, live, reading, limits) then continue
       // near fitting: the jobs after it start only as borrowers, but one after it that could fit
       // still preempts for itself, so a head that never comes to fit stalls nothing
       nearAhead = true
       aheadMost = larger(aheadMost, charge(j, cfg))
       continue
-    val victims = minimalVictims(j, live, noms, reading, cfg, now, reservation, startedNow.toVector)
+    val victims = victimsNow()
     if victims.nonEmpty
       for v in victims do out += Preempt(v.job.id, j.id)
       // The nomination is the room `j` takes when it starts, not the memory its victims hold. Once
@@ -909,7 +916,7 @@ decide(
       // its room stands while the jobs already stopping are what it waits for; once they are gone
       // and it still does not fit, the room is stale and goes now, so the jobs after it may use it
       val stopping = live.filter(r -> r.stopping).map(r -> r.job.id)
-      if fits(j, live, stopping, noms, reading, cfg)
+      if fits(j, live, stopping, room, reading, cfg)
         kept = kept ++ [j.id]
       else
         out += Unnominate(j.id)

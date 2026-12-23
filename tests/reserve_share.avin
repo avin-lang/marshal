@@ -1,0 +1,254 @@
+module tests
+
+// A reservation for a share of the budget (`marshal reserve --mem`, sched/reserve.avin): the share is the
+// owner's, the rest is scheduled as though there were no reservation, what the owner leaves unused is
+// lent, and the owner's jobs beyond the share compete normally.
+import avin.random.Random
+import dev.avinlang.marshal
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Config, Nomination, Action, Start, Preempt, Nominate}
+import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical}
+
+private rsJob(id: long, level: Level, resvG: long, owner: string, since: long = 0, stops: int = 0) -> Job =
+  Job(id, id, level, resvG * scG, since, noBorrow = stops > 0, owner = owner, stops = stops)
+
+// `gb` gigabytes of the 32G budget reserved for `rel` since 50.
+private rsShare(gb: long) -> Option[sched.Reservation] = Some(sched.Reservation("rel", 50, gb * scG))
+
+private rsDecide(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    shareG: long = 12,
+    noms: Vector[Nomination] = [],
+    availG: long = 64,
+    cfg: Config = scCfg
+) -> Vector[Action] = sched.decide(jobs, running, noms, scCalm(availG), cfg, 100, 0, rsShare(shareG))
+
+@test("reserve share: another owner's job starts normally in the rest, and as a borrower in what the share leaves unused")
+rsRestThenLent()
+  // 20G beside the 12G share: the first two fit in it, the third borrows the share, the fourth finds no room
+  val jobs = [
+    rsJob(1, Normal, 10, "a"), rsJob(2, Normal, 10, "b"), rsJob(3, Normal, 8, "a"), rsJob(4, Normal, 8, "b")
+  ]
+  assertEq(rsDecide(jobs, []), [Start(1, false), Start(2, false), Start(3, true)])
+  // the machine's memory is kept for the share as the budget is: 24G free, less the 2G floor and 12G
+  assertEq(rsDecide([rsJob(1, Normal, 10, "a")], [], availG = 24), [Start(1, false)])
+  assertEq(rsDecide([rsJob(1, Normal, 11, "a")], [], availG = 24), [Start(1, true)])
+
+@test("reserve share: the owner's job starts in its share at once, ahead of higher levels, stopping only what borrowed")
+rsOwnerTakesShare()
+  val own = scRun(rsJob(1, Normal, 20, "a"), 60)
+  // the share is free: it starts beside an urgent job that waits for the rest
+  assertEq(
+    rsDecide([rsJob(2, Urgent, 10, "b", since = 70), rsJob(3, Low, 12, "rel", since = 80)], [own]),
+    [Start(3, false)]
+  )
+  // the share is lent: the borrower goes, the job that started normally in the rest does not
+  val lent = scRun(rsJob(4, Urgent, 8, "b"), 60, borrower = true)
+  assertEq(rsDecide([rsJob(3, Low, 12, "rel", since = 80)], [own, lent]), [Preempt(4, 3), Nominate(3, 12 * scG)])
+
+@test("reserve share: the owner's waiting job makes no borrowers of the others and takes no turn from them")
+rsOwnerHoldsNothingBack()
+  // from before the window 24G runs, so the owner's 12G job waits, and none takes the 8G left of its share
+  val before = scRun(rsJob(9, Normal, 24, "x"), 10)
+  val rel = rsJob(5, Normal, 12, "rel", since = 80)
+  assertEq(rsDecide([rel, rsJob(6, Normal, 4, "a", since = 90)], [before]), [])
+  // where it waits for cores alone, an urgent job starts in the rest, and not as a borrower
+  val cfg = Config(32 * scG, cpuLimit = 100)
+  val busy = Running(rsJob(9, Normal, 4, "x"), 10, 0, false, cores = 100)
+  assertEq(rsDecide([rel, rsJob(6, Urgent, 16, "a", since = 90)], [busy], cfg = cfg), [Start(6, false)])
+  // and one that needs the room it waits for does not borrow it
+  assertEq(rsDecide([rel, rsJob(6, Urgent, 17, "a", since = 90)], [busy], cfg = cfg), [])
+
+@test("reserve share: the owner's jobs beyond the share compete normally")
+rsBeyondShare()
+  // 12G reserved: the owner's 8G job runs in it; its 6G job is over what is left and takes its turn in the
+  // order, after another owner's job submitted before it, and not as a borrower
+  val r1 = rsJob(3, Normal, 8, "rel")
+  val a = rsJob(2, Normal, 10, "a")
+  val r2 = rsJob(4, Normal, 6, "rel")
+  assertEq(rsDecide([a, r1, r2], []), [Start(3, false), Start(2, false), Start(4, false)])
+  // an urgent job of another owner goes ahead of it, and a waiting one is not passed by it for free
+  val urgent = rsJob(8, Urgent, 24, "a")
+  assertEq(rsDecide([r2, urgent], [scRun(r1, 60)]), [Start(8, true)])
+  // it stops no borrower but by the plain rule: this one is ahead of it
+  val ahead = scRun(rsJob(8, Urgent, 20, "a"), 60, borrower = true)
+  assertEq(rsDecide([rsJob(4, Normal, 6, "rel", since = 80)], [scRun(r1, 60), ahead]), [])
+
+@test("reserve share: which of the owner's jobs the share takes")
+rsTakenFirst()
+  val taken = (jobs: Vector[Job], running: Vector[Running], gb: long) ->
+    sched.takenFirst(jobs, running, scCalm(), scCfg, rsShare(gb))
+  val small = rsJob(3, Normal, 4, "rel")
+  // in the order, as long as they fit together in it; the one whose turn it is holds the next back
+  assertEq(taken([rsJob(1, Normal, 8, "rel"), rsJob(2, Normal, 8, "rel"), small], [], 12), [1])
+  assertEq(taken([rsJob(1, Normal, 8, "rel"), small, rsJob(2, Urgent, 1, "a")], [], 12), [1, 3])
+  // what the owner's running jobs are counted at is taken from it
+  assertEq(taken([small], [scRun(rsJob(1, Normal, 9, "rel"), 60)], 12), [])
+  assertEq(taken([small], [scRun(rsJob(1, Normal, 8, "rel"), 60)], 12), [3])
+  // one larger than the share competes for the rest and lets the next take the share; one the rest
+  // cannot hold either needs the share too, so none after it takes it
+  assertEq(taken([rsJob(1, Normal, 16, "rel"), small], [], 12), [3])
+  assertEq(taken([rsJob(1, Normal, 24, "rel"), small], [], 12), [])
+  // one that could not fit with marshal's work gone, or is held, takes no turn
+  assertEq(taken([rsJob(1, Critical, 40, "rel"), small], [], 12), [3])
+  assertEq(taken([Job(1, 1, Normal, 12 * scG, 0, held = true, owner = "rel"), small], [], 12), [3])
+  // the whole machine, named or not: every job of the owner
+  assertEq(taken([rsJob(1, Normal, 24, "rel"), small, rsJob(2, Normal, 1, "a")], [], 32), [1, 3])
+  assertEq(taken([rsJob(1, Normal, 24, "rel"), small, rsJob(2, Normal, 1, "a")], [], 0), [1, 3])
+
+@test("reserve share: a job larger than the rest only borrows, and waiting holds back nothing")
+rsPastRest()
+  // 24G can never fit in the 20G rest: it borrows the unused share where the machine has room
+  val big = rsJob(1, Urgent, 24, "a")
+  assertEq(rsDecide([big], []), [Start(1, true)])
+  // while it does not fit, the jobs behind it start in the rest, and not as borrowers
+  val runs = scRun(rsJob(9, Normal, 10, "x"), 60)
+  assertEq(rsDecide([big, rsJob(2, Normal, 6, "b")], [runs]), [Start(2, false)])
+  // an exclusive job borrows the share when nothing runs, and keeps its turn while something does
+  val alone = Job(3, 3, Normal, 4 * scG, 0, true, owner = "a")
+  assertEq(rsDecide([alone], []), [Start(3, true)])
+  assertEq(rsDecide([alone, rsJob(4, Normal, 4, "b")], [runs]), [Start(4, true)])
+
+@test("reserve share: a job stopped three times starts for good, in the rest or in what the share leaves unused")
+rsStoppedOften()
+  val done = rsJob(1, Normal, 24, "a", since = 90, stops = 3)
+  assertEq(rsDecide([done], []), [Start(1, false)])
+  // the owner's job does not stop it
+  assertEq(rsDecide([rsJob(2, Normal, 12, "rel", since = 95)], [scRun(done, 100)]), [])
+  // while a job of the owner waits for cores, its room is not lent
+  val cfg = Config(32 * scG, cpuLimit = 100)
+  val busy = Running(rsJob(9, Normal, 4, "x"), 10, 0, false, cores = 100)
+  val rel = rsJob(2, Normal, 8, "rel", since = 80)
+  assertEq(rsDecide([rel, rsJob(3, Urgent, 21, "a", stops = 3)], [busy], cfg = cfg), [])
+  assertEq(rsDecide([rel, rsJob(3, Urgent, 20, "a", stops = 3)], [busy], cfg = cfg), [Start(3, false)])
+  assertEq(rsDecide([rsJob(3, Urgent, 21, "a", stops = 3)], [busy], cfg = cfg), [Start(3, false)])
+
+@test("reserve share: a job blocked in the rest preempts by the plain rule only, for room beside the share")
+rsBlockedInRest()
+  // 20G beside the share, 10G of it a borrower that started after the urgent job waited
+  val b = scRun(rsJob(7, Low, 10, "b"), 95, borrower = true)
+  val c = scRun(rsJob(8, Normal, 8, "c"), 60)
+  val j = rsJob(1, Urgent, 12, "a", since = 90)
+  // 14G is free, 12G of it the share's: it borrows the share rather than stop anything
+  assertEq(rsDecide([j], [b, c]), [Start(1, true)])
+  // with the owner's job in the share, it makes its own room
+  val rel = scRun(rsJob(2, Normal, 12, "rel"), 60)
+  assertEq(rsDecide([j], [b, c, rel]), [Preempt(7, 1), Nominate(1, 12 * scG)])
+  // both a job of the share and one of the rest may have room nominated: one for each
+  val lent = scRun(rsJob(3, Low, 12, "c"), 60, borrower = true)
+  assertEq(
+    rsDecide([rsJob(4, Normal, 12, "rel", since = 80), j], [b, c, lent]).filter(a -> a == Nominate(4, 12 * scG)),
+    [Nominate(4, 12 * scG)]
+  )
+
+@test("reserve share: another owner's job stops the owner's borrower only where it fits without the room that gives the share back")
+rsOwnersBorrower()
+  // the owner's 8G job started as a borrower, over the share then; it is what the share holds now
+  val own = scRun(rsJob(7, Low, 8, "rel"), 95, borrower = true)
+  val c = scRun(rsJob(8, Normal, 16, "c"), 60)
+  // 8G is free, 4G of it the share's: the owner's job gone, 12G would be kept, and 4G left for 8G
+  val j = rsJob(1, Urgent, 9, "a", since = 90)
+  assertEq(rsDecide([j], [own, c]), [])
+  // with 20G of the owner's running besides, its share stays full without the borrower
+  val more = scRun(rsJob(9, Normal, 20, "rel"), 60)
+  assertEq(rsDecide([j], [own, more]), [Preempt(7, 1), Nominate(1, 9 * scG)])
+
+@test("reserve share property: with the owner using its whole share, the others are scheduled as with no reservation")
+rsPropertyRest()
+  val rng = Random(20261223)
+  val levels: Vector[Level] = [Low, Normal, Normal, Urgent, Critical]
+  val sizes: Vector[long] = [1, 2, 4, 6, 8, 12, 16, 20]
+  var starts = 0
+  for step in 0 ..< 3000
+    val full = scRun(rsJob(1, Normal, 12, "rel"), 60)
+    val running = (0 ..< rng.nextInt(4)).map(i ->
+      val j = rsJob(long(10 + i), levels(rng.nextInt(5)), sizes(rng.nextInt(4)), "b")
+      scRun(j, 60 + rng.nextLong(40),borrower = rng.nextInt(2) == 0)).toVector
+    val jobs = (0 ..< rng.nextInt(6)).map(i ->
+      rsJob(long(20 + i), levels(rng.nextInt(5)), sizes(rng.nextInt(8)), "a", since = 50 + rng.nextLong(50))).toVector
+    val shared = rsDecide(jobs, [full] ++ running)
+    val plain = sched.decide(jobs, [full] ++ running, [], scCalm(), scCfg, 100)
+    assertEq(shared, plain, s"step $step")
+    starts += plain.length
+  assert(starts > 500, s"only $starts actions")
+
+@test("reserve share property: a job of another owner that starts normally leaves the share free, and none is stopped but a borrower")
+rsPropertyShare()
+  val rng = Random(20261224)
+  val levels: Vector[Level] = [Low, Normal, Normal, Urgent, Critical]
+  val sizes: Vector[long] = [1, 2, 4, 6, 8, 12, 16, 24]
+  val owners: Vector[string] = ["rel", "a", "b"]
+  val v = rsShare(12).get
+  var jobs: Vector[Job] = []
+  var running: Vector[Running] = []
+  var noms: Vector[Nomination] = []
+  var now: long = 100
+  var normal = 0
+  var preempted = 0
+  for step in 0 ..< 4000
+    now += 1
+    if rng.nextInt(2) == 0
+      val id = long(step + 1)
+      val owner = owners(rng.nextInt(3))
+      jobs = jobs ++ [Job(id, id, levels(rng.nextInt(5)), sizes(rng.nextInt(8)) * scG, now, owner = owner)]
+    elif running.nonEmpty
+      val gone = running(rng.nextInt(running.length)).job.id
+      running = running.filter(r -> r.job.id != gone and not r.stopping)
+    var live = running
+    val taken = sched.takenFirst(jobs, running, scCalm(200), scCfg, rsShare(12))
+    for a in sched.decide(jobs, running, noms, scCalm(200), scCfg, now, 0, rsShare(12))
+      a match
+        Start(id, borrower) ->
+          val j = jobs.find(x -> x.id == id).get
+          live = live ++ [Running(j, now, 0, borrower)]
+          assert(sched.counted(live, scCfg) <= scCfg.budget, s"step $step: job $id does not fit")
+          if j.owner != "rel" and not borrower
+            val left = sched.shareFree(v, live, scCfg)
+            assert(sched.counted(live, scCfg) + left <= scCfg.budget, s"step $step: job $id took the share")
+            normal += 1
+          jobs = jobs.filter(x -> x.id != id)
+          noms = noms.filter(n -> n.id != id)
+        Preempt(id, _) ->
+          assert(running.exists(r -> r.job.id == id and r.borrower), s"step $step: job $id is no borrower")
+          live = live.map(r -> if r.job.id == id then sched.stopped(r) else r)
+          preempted += 1
+        Nominate(id, memory) -> noms = noms.filter(n -> n.id != id) ++ [Nomination(id, memory)]
+        sched.Unnominate(id) -> noms = noms.filter(n -> n.id != id)
+        _ -> assert(false, s"step $step: $a")
+    running = live
+    assert(noms.length <= 2, s"step $step: ${noms.length} nominations stand")
+    // a job the share takes starts at once, or once jobs that are stopping have gone: every job here
+    // started inside the window, and none was stopped three times
+    val left = taken.filter(id -> jobs.exists(j -> j.id == id))
+    assert(left.isEmpty or running.exists(r -> r.stopping), s"step $step: ${left.mkString(", ")} wait in the share")
+    // the room nominated for another owner's job leaves the share free once the jobs stopping have gone
+    for n in noms
+      if jobs.exists(j -> j.id == n.id and j.owner != "rel")
+        val rest = running.filter(r -> not r.stopping)
+        val needs = sched.counted(rest, scCfg) + n.memory + sched.shareFree(v, rest, scCfg)
+        assert(needs <= scCfg.budget, s"step $step: job ${n.id} is nominated room of the share")
+  assert(normal > 200, s"only $normal normal starts")
+  assert(preempted > 50, s"only $preempted preemptions")
+
+@test("reserve share WHY: the room kept is named, and a job larger than the rest says what it waits for")
+rsWhy()
+  val j = rsJob(2, Normal, 12, "a")
+  val runs = [scRun(rsJob(9, Normal, 14, "x"), 10)]
+  val why = daemon.whyOf(
+    j, "queued", None, false, scCalm(), runs, [], None, scCfg, None, None, kept = 12 * scG, keptFor = "rel"
+  )
+  assertEq(why, "blocked (needs 12G, 6.0G free; 12G kept for rel)")
+  assertEq(daemon.whyKind(why), "memory")
+  val machine = daemon.whyOf(
+    j, "queued", None, false, scCalm(30), [], [], None, scCfg, None, None, kept = 18 * scG, keptFor = "rel"
+  )
+  assertEq(machine, "blocked (machine: 12G free; 18G kept for rel)")
+  val past = daemon.whyOf(
+    rsJob(3, Normal, 24, "a"), "queued", None, false, scCalm(), runs, [], None, scCfg, None, None, past = rsShare(12)
+  )
+  assertEq(past, "cannot fit beside the 12G reserved for rel (needs 24G); borrows what rel leaves unused")
+  assertEq(daemon.whyKind(past), "cannot fit")
+  assertEq(marshal.reservedText("rel", 12 * scG), "12G reserved for rel")
+  assertEq(marshal.reservedText("rel", 0), "reserved for rel")

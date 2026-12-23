@@ -200,7 +200,8 @@ rbBoundBeside()
   assertEq(rbDecide([head, rbJob(5, Normal, 3, "", since = 90, stops = 3)], [before, running], None), [Start(5, false)])
   assertEq(rbDecide([head, rbJob(5, Normal, 4, "", since = 90, stops = 1)], [before, running], None), [])
   assertEq(rbDecide([head, rbJob(2, Normal, 3, "", since = 90, stops = 2)], [before], None), [Start(2, true)])
-  // under a reservation another owner's job stopped three times sits it out beside a waiting owner's job
+  // under a reservation another owner's job stopped three times, which would not be stopped for the
+  // owner's, starts only once it fits beside the owner's waiting job
   val owner = rbJob(5, Urgent, 26, "rel", since = 80)
   val beforeX = scRun(rbJob(9, Normal, 10, "x"), 10)
   assertEq(rbDecide([owner, rbJob(2, Normal, 3, "dev", since = 90, stops = 3)], [beforeX]), [])
@@ -238,24 +239,51 @@ rbPreemptedAgain()
   assert(sched.preemptibleUnder(again, owner, rbRel))
   assertEq(rbDecide([owner], [again], now = 120), [Preempt(2, 5), Nominate(5, 30 * scG)])
 
-@test("reborrow: after MaxStops stops a job sits out the reservation, holding nothing back")
+@test("reborrow: after MaxStops stops a job starts under a reservation where none of the owner's waits, never to be stopped")
 rbBound()
   assertEq(sched.MaxStops, 3)
-  // stopped twice it borrows again; three times, it waits for the window to end
+  // stopped twice it borrows again; three times, it starts too, but not as a borrower
   assertEq(rbDecide([rbJob(2, Normal, 4, "dev", since = 90, stops = 2)], []), [Start(2, true)])
   val done = rbJob(2, Normal, 4, "dev", since = 90, stops = 3)
-  assertEq(rbDecide([done], []), [])
-  assert(sched.sitsOut(done, rbRel))
-  assert(not sched.sitsOut(done, None))
-  assert(not sched.sitsOut(rbJob(2, Normal, 4, "rel", stops = 3), rbRel))
-  assert(not sched.sitsOut(rbJob(2, Normal, 4, "dev", stops = 2), rbRel))
-  // it holds nothing back: a job stopped before, after it, still borrows
-  assertEq(rbDecide([done, rbJob(3, Low, 4, "dev", since = 95, stops = 1)], []), [Start(3, true)])
-  // nor does it preempt a borrower behind it in the order that started after it waited
-  val later = scRun(rbJob(4, Low, 30, "web"), 95, borrower = true)
-  assertEq(rbDecide([done], [later]), [])
-  // once the window ends it starts as a non-borrower
+  assertEq(rbDecide([done], []), [Start(2, false)])
   assertEq(rbDecide([done], [], None), [Start(2, false)])
+  // the owner's next job does not stop it, and waits for it
+  val owner = rbJob(5, Critical, 30, "rel", since = 110)
+  assertEq(rbDecide([owner], [scRun(done, 100)], now = 110), [])
+  // while that job waits, no other job like it starts in its way: 4G beside its 30G is over the 32G
+  assertEq(rbDecide([owner, rbJob(3, Urgent, 4, "dev", since = 90, stops = 3)], [scRun(done, 100)], now = 120), [])
+  // so once the first has ended the owner's job starts
+  assertEq(rbDecide([owner, rbJob(3, Urgent, 4, "dev", since = 90, stops = 3)], [], now = 130), [Start(5, false)])
+
+@test("reborrow: a job stopped MaxStops times needs the room of all the owner's waiting jobs, and holds nothing back meanwhile")
+rbBoundOwnerWaits()
+  // the owner's normal jobs wait for cores alone; an urgent job does not wait for cores
+  val cfg = Config(32 * scG, cpuLimit = 100)
+  val busy = Running(rbJob(9, Normal, 4, "x"), 10, 0, false, cores = 100)
+  val o1 = rbJob(5, Normal, 12, "rel", since = 80)
+  val o2 = rbJob(6, Normal, 12, "rel", since = 81)
+  // 4 + 12 + 12 leaves 4G: a job of 4G starts, one of 5G waits, though it fits beside either alone
+  assertEq(rbDecide([o1, o2, rbJob(2, Urgent, 4, "dev", since = 90, stops = 3)], [busy], cfg = cfg), [Start(2, false)])
+  val big = rbJob(2, Urgent, 5, "dev", since = 90, stops = 3)
+  assertEq(rbDecide([o1, o2, big], [busy], cfg = cfg), [])
+  assertEq(rbDecide([o1, big], [busy], cfg = cfg), [Start(2, false)])
+  // meanwhile it holds nothing back: a job behind it borrows the room
+  assertEq(rbDecide([o1, o2, big, rbJob(3, Urgent, 5, "dev", since = 95)], [busy], cfg = cfg), [Start(3, true)])
+  // a held job of the owner, and one that could never fit, need no room
+  val held = Job(o2.id, o2.seq, o2.level, o2.resv, 80, held = true, owner = "rel")
+  assertEq(rbDecide([o1, held, big], [busy], cfg = cfg), [Start(2, false)])
+  assertEq(rbDecide([o1, rbJob(6, Normal, 60, "rel", since = 81), big], [busy], cfg = cfg), [Start(2, false)])
+
+@test("reborrow: a job stopped MaxStops times that does not fit takes its turn as any other job of its owner does")
+rbBoundTakesItsTurn()
+  // none of the owner's jobs waits: it preempts a borrower behind it that started after it waited
+  val done = rbJob(2, Normal, 4, "dev", since = 90, stops = 3)
+  val later = scRun(rbJob(4, Low, 30, "web"), 95, borrower = true)
+  assertEq(rbDecide([done], [later]), [Preempt(4, 2), Nominate(2, 4 * scG)])
+  // while one of the owner's that needs its room waits, it preempts nothing and holds no room
+  val owner = rbJob(5, Normal, 30, "rel", since = 80)
+  val before = scRun(rbJob(9, Normal, 10, "x"), 10)
+  assertEq(rbDecide([owner, done], [before, scRun(rbJob(4, Low, 20, "web"), 95, borrower = true)]), [])
 
 @test("reborrow WHY: a job stopped before names the job that could preempt it, and the bound")
 rbWhy()
@@ -292,7 +320,7 @@ rbWhy()
     daemon.whyOf(back, "queued", None, false, scCalm(), full, [], None, scCfg, None, rel),
     "blocked (needs 4.0G, 2.0G free)"
   )
-  // stopped as often as a borrower may be, it says it sits out the reservation
+  // stopped as often as a borrower may be, it says which jobs of the owner it must fit beside
   val done = rbJob(2, Normal, 4, "dev", since = 90, stops = 3)
   val sits = daemon.whyOf(
     done,
@@ -308,9 +336,12 @@ rbWhy()
     rel,
     false,
     "",
-    "preempted 3 times"
+    "preempted 3 times",
+    0,
+    daemon.ownerWaitsText("rel0201", 2, 31 * scG)
   )
-  assertEq(sits, "preempted 3 times; reserved for rel0201")
+  assertEq(sits, "preempted 3 times; starts once it fits beside rel0201's 2 waiting jobs (31G)")
+  assertEq(daemon.ownerWaitsText("rel", 1, 4 * scG), "starts once it fits beside rel's waiting job (4.0G)")
   assertEq(daemon.whyKind(sits), "preempted")
   // a fresh job behind the same blocker is told what it waits for as before
   assertEq(

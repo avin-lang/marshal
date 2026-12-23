@@ -777,6 +777,21 @@ private scAheadOf(a: Job, b: Job, reservation: Option[sched.Reservation] = None)
   Some(v) ->
     if (a.owner == v.owner) != (b.owner == v.owner) then a.owner == v.owner else sched.ahead(a, b)
 
+// Whether `x`, stopped `MaxStops` times, waits for the reserving owner's jobs as the pass reaches it:
+// `cur` holds the jobs running and those the pass `started`, of which only those ahead of `x` count.
+private scAwaitsOwner(
+    x: Job,
+    eligible: Vector[Job],
+    started: Vector[long],
+    cur: Vector[Running],
+    reading: Reading,
+    reservation: Option[sched.Reservation]
+) -> bool
+  if x.stops < sched.MaxStops or reservation.forall(v -> v.owner == x.owner) then return false
+  val atX = cur.filter(r -> not started.contains(r.job.id) or scAheadOf(r.job, x, reservation))
+  val waiting = eligible.filter(j -> not started.contains(j.id) and reservation.exists(v -> v.owner == j.owner))
+  sched.waitsForOwner(x, waiting, atX, reading, scCfg, reservation)
+
 private scPick(rng: Random, n: int) -> int = rng.nextInt(n)
 
 // Checks one pass's actions against the state it was given, failing with `step` in the message.
@@ -798,10 +813,12 @@ private scCheckPass(
   val victims = Buffer[long]()
   var stateAtPreempt = running
   var nomsAtPreempt = noms
+  val awaits = (x: Job) -> scAwaitsOwner(x, eligible, started.toVector, cur, reading, reservation)
   for a in actions
     a match
       Start(id, borrower) ->
         val j = jobs.find(x -> x.id == id).get
+        assert(not awaits(j), s"step $step: job $id, never stopped again, started in room the owner's jobs need")
         // I1 and I2
         assert(not evicting, s"step $step: job $id started in an eviction pass")
         assert(scFits(j, cur, [], curNoms, reading), s"step $step: job $id started without fitting")
@@ -816,7 +833,7 @@ private scCheckPass(
         // stopped before waits and fits
         for x in eligible
           if x.noBorrow and sched.rank(x.level) > sched.rank(j.level) and scAheadOf(x, j, reservation)
-            if not started.contains(x.id) and not sched.sitsOut(x, reservation)
+            if not started.contains(x.id) and not awaits(x)
               assert(
                 not scFits(x, cur, [], curNoms, reading),
                 s"step $step: job $id started while job ${x.id}, stopped before, waited and fitted"
@@ -830,7 +847,7 @@ private scCheckPass(
           var most: long = 0
           var waits = false
           for x in eligible
-            val could = not sched.sitsOut(x, reservation) and sched.nearFit(x, running, reading, scCfg)
+            val could = not awaits(x) and sched.nearFit(x, running, reading, scCfg)
             if x.id != id and scAheadOf(x, j, reservation) and could and not started.contains(x.id)
               waits = true
               val asks = if x.exclusive then scCfg.budget else x.resv
@@ -844,7 +861,7 @@ private scCheckPass(
             s"step $step: job $id borrowed again in room a waiting job needs"
           )
         started += id
-        cur = cur ++ [Running(j, 0, 0, borrower)]
+        cur = cur ++ [Running(j, reservation.map(v -> v.since).getOrElse(0), 0, borrower)]
         curNoms = curNoms.filter(n -> n.id != id)
       Preempt(id, forJob) ->
         if victims.isEmpty
@@ -887,13 +904,14 @@ private scCheckPass(
   // I3: the first eligible job not started, if its borrowers' removal would make it fit, preempts
   // (or its victims are already stopping)
   if not evicting and reading.pressure != PressureWarn
-    val waiting = sched.passOrder(eligible, reservation).filter(
-      j -> not started.contains(j.id) and not sched.sitsOut(j, reservation) and sched.couldFit(j, running, reading, scCfg)
+    val order = sched.passOrder(eligible, sched.takenFirst(eligible, running, reading, scCfg, reservation))
+    val waiting = order.filter(
+      j -> not started.contains(j.id) and not awaits(j) and sched.couldFit(j, running, reading, scCfg)
     )
     // behind a job within `fitSlack` of fitting a job starts only as a borrower, so one stopped before
     // that may not borrow again (I7) waits rather than preempt for room it could not take
-    val nearAheadOf = (j: Job) -> sched.passOrder(eligible, reservation).exists(
-      x -> scAheadOf(x, j, reservation) and not started.contains(x.id) and not sched.sitsOut(x, reservation) and
+    val nearAheadOf = (j: Job) -> order.exists(
+      x -> scAheadOf(x, j, reservation) and not started.contains(x.id) and not awaits(x) and
         sched.nearFit(x, running, reading, scCfg) and not sched.couldFit(x, running, reading, scCfg)
     )
     if waiting.nonEmpty and not (waiting(0).noBorrow and nearAheadOf(waiting(0)))

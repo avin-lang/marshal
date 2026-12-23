@@ -1,0 +1,205 @@
+module dev.avinlang.marshal.sched
+
+// What an owner reservation (`Reservation`) means for a pass of the scheduler (design 3.4).
+//
+// - It is for the whole machine (`wholeMachine`), or for a share of the budget. Under one for the whole
+//   machine the owner's jobs are taken first and every other owner's job starts as a borrower.
+// - A share is kept for the owner, and the rest of the budget is scheduled as though there were no
+//   reservation. The owner's jobs that fit in what its running jobs leave of the share are taken first
+//   (`takenFirst`) and stop the borrowers in their way. Every other job, the owner's further ones among
+//   them, competes by the plain rules for the rest, what the share still keeps being charged to other
+//   owners' jobs (`keptFrom`). One of another owner that does not fit in the rest starts in what the
+//   share leaves unused, as a borrower. One larger than the whole rest (`pastRest`) can start only so,
+//   and until it does it holds nothing back.
+// - A job of another owner stopped `MaxStops` times is not stopped again, so the owner's jobs wait for it
+//   where it is in their way. It starts under the reservation once it fits with the room every waiting
+//   job of the owner needs still free (`waitsForOwner`). So with none waiting it starts wherever it
+//   fits; and as none starts in the way of a job of the owner that waits, that job waits at most until
+//   those running when it came have ended, side by side: no longer than one such job takes.
+
+// The id the room a share keeps is nominated under (`roomFor`): no job has it.
+val ShareId: long = 0
+
+// Whether reservation `v` is for the whole machine: it names no share, or one of the whole budget.
+wholeMachine(v: Reservation, cfg: Config) -> bool = v.mem <= 0 or v.mem >= cfg.budget
+
+// `reservation` where it is for a share of the budget.
+shareOf(reservation: Option[Reservation], cfg: Config) -> Option[Reservation] =
+  reservation.filter(v -> not wholeMachine(v, cfg))
+
+// `reservation` where it is for the whole machine.
+wholeOf(reservation: Option[Reservation], cfg: Config) -> Option[Reservation] =
+  reservation.filter(v -> wholeMachine(v, cfg))
+
+// What the owner's running jobs leave of share `v`: all of it less what they are counted at, never
+// below 0. One being ended counts as gone.
+shareFree(v: Reservation, running: Vector[Running], cfg: Config) -> long
+  val free = v.mem - counted(running.filter(r -> r.job.owner == v.owner and not r.stopping), cfg)
+  if free > 0 then free else 0
+
+// The limits another owner's job is scheduled under beside share `v`: the budget and the machine's
+// memory without it.
+besideShare(v: Reservation, cfg: Config) -> Config =
+  Config(cfg.budget - v.mem, cfg.memFloor + v.mem, cfg.killFloor, cfg.cpuLimit, cfg.poolPercent, cfg.spareWait)
+
+// The ids of the `jobs` a reservation takes before all others: under one for the whole machine every
+// job of its owner; under a share, those of the owner's in the order that fit together in what is left
+// of it (`shareFree`). One that would fit in the share but not in what is left ends the list, so no
+// later one takes its turn; so does one larger than the share that the rest of the budget cannot
+// hold either, as it needs the share to empty. Any other larger than the share competes for the rest.
+takenFirst(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    reading: Reading,
+    cfg: Config,
+    reservation: Option[Reservation]
+) -> Vector[long]
+  val v = reservation match
+    Some(x) -> x
+    None -> return []
+  val own = jobs.filter(j -> j.owner == v.owner and eligible(j))
+  if wholeMachine(v, cfg) then return own.map(j -> j.id)
+  val free = shareFree(v, running, cfg)
+  val out = Buffer[long]()
+  var taken: long = 0
+  for j in inOrder(own.filter(j -> not j.outside and nearFit(j, running, reading, cfg)))
+    val asks = charge(j, cfg)
+    if asks > v.mem
+      if asks > cfg.budget - v.mem then break
+      continue
+    if taken + asks > free then break
+    out += j.id
+    taken += asks
+  out.toVector
+
+// Whether job `j` of another owner is larger than all that share `v` leaves (`besideShare`), so that it
+// can start only as a borrower of it. Only memory is asked: an exclusive job, which borrows the share
+// too, keeps its place in the order, as it could never start behind jobs that keep coming.
+pastRest(j: Job, v: Reservation, running: Vector[Running], reading: Reading, cfg: Config) -> bool =
+  not j.exclusive and not nearFit(j, running, reading, besideShare(v, cfg))
+
+// The room share `v` keeps from job `j`, which is not taken first, beside the rooms `nominated`: from
+// another owner's, all that is left of the share; where it would borrow (`borrowing`), and from the
+// owner's own, only what the owner's jobs `waiting` to start in the share need (`owedTo`).
+keptFrom(
+    j: Job,
+    v: Reservation,
+    borrowing: bool,
+    waiting: Vector[Job],
+    nominated: Vector[Nomination],
+    running: Vector[Running],
+    reading: Reading,
+    cfg: Config
+) -> long
+  val owed = owedTo(waiting, nominated, running, reading, cfg)
+  if borrowing or j.owner == v.owner then return owed
+  val promised = nominated.filter(n -> waiting.exists(w -> w.id == n.id)).map(n -> n.memory).sum
+  val left = shareFree(v, running, cfg) - promised
+  if left > owed then left else owed
+
+// `nominated` with `kept` bytes kept for a reservation as well.
+roomFor(nominated: Vector[Nomination], kept: long) -> Vector[Nomination] =
+  if kept <= 0 then nominated else nominated ++ [Nomination(ShareId, kept)]
+
+// The room the `first` jobs still waiting need that is not nominated for them: what each is charged,
+// but for one that could not fit with marshal's work gone, which needs none now.
+owedTo(
+    first: Vector[Job],
+    nominated: Vector[Nomination],
+    running: Vector[Running],
+    reading: Reading,
+    cfg: Config
+) -> long =
+  first.filter(
+    j -> not nominated.exists(n -> n.id == j.id) and nearFit(j, running, reading, cfg)
+  ).map(j -> charge(j, cfg)).sum
+
+// Whether job `j`, stopped `MaxStops` times, waits for the owner that has the whole machine: it would
+// not be stopped for the owner's jobs, so it starts only where it fits with the room that all of them
+// `waiting` need still free, once the borrowers they may stop have gone. With none waiting it waits for
+// nothing here.
+waitsForOwner(
+    j: Job,
+    waiting: Vector[Job],
+    running: Vector[Running],
+    reading: Reading,
+    cfg: Config,
+    reservation: Option[Reservation]
+) -> bool = wholeOf(reservation, cfg) match
+  None -> false
+  Some(v) ->
+    if not j.noBorrow or j.stops < MaxStops or j.owner == v.owner then return false
+    val needs = owedTo(waiting, [], running, reading, cfg)
+    if needs <= 0 then return false
+    val gone = running.filter(r -> r.stopping or borrowsFrom(r, v)).map(r -> r.job.id)
+    not fits(j, running, gone, roomFor([], needs), reading, cfg)
+
+// The terms waiting job `j` is judged on: `room`, what it must leave free (the rooms nominated for other
+// jobs, and `kept` bytes a share keeps from it); `limits`, what it could ever fit in; `borrows`, whether
+// it starts as a borrower though no job waits ahead of it; `past`, whether it is larger than all a share
+// leaves (`pastRest`); `claim`, the reservation it may stop other owners' borrowers by; and `beside`, the
+// reservation for a share that it is another owner's job beside.
+data Terms(
+    room: Vector[Nomination],
+    kept: long,
+    limits: Config,
+    borrows: bool,
+    past: bool,
+    claim: Option[Reservation],
+    beside: Option[Reservation] = None
+)
+
+// The terms of `j` in a pass that takes the jobs `first` first (`takenFirst`), of which those `waiting`
+// have not started. Beside a share, another owner's job has all that is left of the share kept from it,
+// unless it fits only in what the share leaves unused: then it borrows that. One larger than the whole
+// rest, and an exclusive one, has no other room to wait for.
+termsOf(
+    j: Job,
+    first: Vector[long],
+    waiting: Vector[Job],
+    running: Vector[Running],
+    nominated: Vector[Nomination],
+    reading: Reading,
+    cfg: Config,
+    reservation: Option[Reservation]
+) -> Terms = shareOf(reservation, cfg) match
+  Some(v) if not first.contains(j.id) ->
+    val room = (borrowing: bool) -> keptFrom(j, v, borrowing, waiting, nominated, running, reading, cfg)
+    val goes = (kept: long) -> fits(j, running, [], roomFor(nominated, kept), reading, cfg)
+    if j.owner == v.owner then return Terms(roomFor(nominated, room(false)), room(false), cfg, false, false, None)
+    val past = pastRest(j, v, running, reading, cfg)
+    val onlyLent = past or j.exclusive
+    val lent = onlyLent or (not goes(room(false)) and goes(room(true)))
+    val kept = room(lent)
+    Terms(roomFor(nominated, kept), kept, if onlyLent then cfg else besideShare(v, cfg), lent, past, None, Some(v))
+  _ -> Terms(nominated, 0, cfg, reservation.exists(v -> j.owner != v.owner), false, reservation)
+
+// The jobs to stop so that `j` fits on its `terms` (`minimalVictims`). Beside a share, stopping one of
+// the owner's own borrowers gives the share back its room, which is then kept from `j`: where `j` would
+// not fit without that room, none of the owner's jobs is stopped for it.
+victimsOn(
+    terms: Terms,
+    j: Job,
+    waiting: Vector[Job],
+    running: Vector[Running],
+    nominated: Vector[Nomination],
+    reading: Reading,
+    cfg: Config,
+    now: long,
+    startedNow: Vector[long]
+) -> Vector[Running]
+  val found = minimalVictims(j, running, terms.room, reading, cfg, now, terms.claim, startedNow)
+  val v = terms.beside match
+    Some(x) if found.exists(r -> r.job.owner == x.owner) -> x
+    _ -> return found
+  val gone = running.filter(r -> r.stopping).map(r -> r.job.id) ++ found.map(r -> r.job.id)
+  val left = running.filter(r -> not gone.contains(r.job.id))
+  val kept = keptFrom(j, v, false, waiting, nominated, left, reading, cfg)
+  if fits(j, running, gone, roomFor(nominated, kept), reading, cfg) then return found
+  val own = running.filter(r -> r.job.owner == v.owner).map(r -> r.job.id)
+  minimalVictims(j, running, terms.room, reading, cfg, now, terms.claim, startedNow ++ own)
+
+// Whether running job `r` is a borrower that any job of the owner of `v` may stop: another owner's,
+// started inside the window.
+borrowsFrom(r: Running, v: Reservation) -> bool =
+  r.job.owner != v.owner and r.borrower and not r.job.quick and r.startedAt >= v.since
