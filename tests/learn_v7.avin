@@ -84,7 +84,9 @@ lvPercentile() -> unit
   val sub = lvRuns(lvEmpty, "o/k/a", [1, 1, 1, 1, 20, 1, 1, 1, 1, 1])
   assertEq(learn.reservation(sub, "o/k/b", lvS), learn.Reservation(25 * lvG, learn.FromFamily))
 
-@test("learning v7: a run counts when it exits after 10s at any status; a short or signalled run teaches nothing")
+@test(
+  "learning v7: a run counts when it exits after 10s at any status; a short or signalled run does not"
+)
 lvCounts() -> unit
   val failed = learn.recorded(lvEmpty, "o/k", lvExit(4, 1), lvS)
   assertEq(failed("o/k").peaks, [4 * lvG])
@@ -95,11 +97,138 @@ lvCounts() -> unit
   assertEq(ok("o/k").durations, [long(10000)])
   assertEq(ok("o/k").cores, [long(150)])
   val short = learn.recorded(lvEmpty, "o/k", lvExit(4, 0, 9999), lvS)
-  assertEq(short.get("o/k").getOrElse(learn.NoRecord), learn.NoRecord)
-  val signalled = learn.recorded(lvEmpty, "o/k", learn.Ending(learn.Signalled, 0, 60000, 30 * lvG), lvS)
+  assertEq(short("o/k"), learn.KeyRecord(shorts = [4 * lvG]))
+  val signalled = learn.recorded(
+    lvEmpty,
+    "o/k",
+    learn.Ending(learn.Signalled, 0, 60000, 30 * lvG),
+    lvS,
+  )
   assertEq(signalled.get("o/k").getOrElse(learn.NoRecord), learn.NoRecord)
 
-@test("learning v7: an overrun raises the next reservation, a stopped run's peak counting only above the reservation")
+// `learned` with a run of `key` for each of `peaksM`: one that exited 0 after 100ms, measured at that
+// many megabytes, 0 for not at all.
+private lvShorts(learned: learn.Learned, key: string, peaksM: Vector[long]) -> learn.Learned
+  var out = learned
+  for p in peaksM do out = learn.recorded(
+    out,
+    key,
+    learn.Ending(learn.Exited, 0, 100, p * lvM),
+    lvS,
+  )
+  out
+
+@test(
+  "learning v7: five short runs never measured reserve 1G, and until then the default or the family's high end"
+)
+lvShortUnmeasured() -> unit
+  val four = lvShorts(lvEmpty, "o/fmt", [0, 0, 0, 0])
+  assertEq(learn.reservation(four, "o/fmt", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
+  val five = lvShorts(four, "o/fmt", [0])
+  assertEq(learn.reservation(five, "o/fmt", lvS), learn.Reservation(lvG, learn.FromOwn))
+  // they are not counted runs: no duration, no well-known kind, no booking
+  assertEq(five("o/fmt"), learn.KeyRecord(shorts = [0, 0, 0, 0, 0]))
+  assert(not learn.wellKnown(lvShorts(five, "o/fmt", [0, 0, 0]), "o/fmt"))
+  assertEq(learn.booking(five, "o/fmt", lvS), long(0))
+  // no other key learns from them, and a default or a budget under 1G is not exceeded
+  assertEq(learn.reservation(five, "o/fmt/new", lvS), learn.Reservation(8 * lvG, learn.FromDefault))
+  assertEq(learn.reservation(five, "o/fmt", learn.Settings(512 * lvM, 64 * lvG)).bytes, 512 * lvM)
+  assertEq(learn.reservation(five, "o/fmt", learn.Settings(8 * lvG, 768 * lvM)).bytes, 768 * lvM)
+  // a subcategory starts from its family's high end, then goes by its own short runs
+  val family = lvRuns(lvEmpty, "o/k", [4])
+  assertEq(
+    learn.reservation(lvShorts(family, "o/k/s", [0, 0, 0, 0]), "o/k/s", lvS).from,
+    learn.FromFamily,
+  )
+  val sub = lvShorts(family, "o/k/s", [0, 0, 0, 0, 0])
+  assertEq(learn.reservation(sub, "o/k/s", lvS), learn.Reservation(lvG, learn.FromOwn))
+  // at most the last 20 are kept
+  assertEq(lvShorts(lvEmpty, "o/k", (1..30).map(_ -> long(0)).toVector)("o/k").shorts.length, 20)
+
+@test(
+  "learning v7: a measured short run raises the reservation, a huge one at once, until ten more have passed"
+)
+lvShortMeasured() -> unit
+  // small peaks stay under the 1G
+  assertEq(lvResv(lvShorts(lvEmpty, "o/k", [30, 0, 40, 0, 0]), "o/k"), lvG)
+  // 3G x 1.25 = 3.75G
+  assertEq(lvResv(lvShorts(lvEmpty, "o/k", [0, 0, 3072, 0, 0]), "o/k"), 3840 * lvM)
+  // before five, one under the default leaves it, one over it raises it
+  assertEq(lvResv(lvShorts(lvEmpty, "o/k", [3072]), "o/k"), 8 * lvG)
+  val huge = lvShorts(lvEmpty, "o/k", [20480])
+  assertEq(learn.reservation(huge, "o/k", lvS), learn.Reservation(25 * lvG, learn.FromOwn))
+  assertEq(lvResv(lvShorts(huge, "o/k", [0, 0, 0, 0, 0, 0, 0, 0, 0]), "o/k"), 25 * lvG)
+  assertEq(lvResv(lvShorts(huge, "o/k", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), "o/k"), lvG)
+  // after five unmeasured ones too
+  assertEq(lvResv(lvShorts(lvEmpty, "o/k", [0, 0, 0, 0, 0, 0, 20480]), "o/k"), 25 * lvG)
+
+@test(
+  "learning v7: a short run that failed or could not be measured teaches nothing, a stopped one only its lower bound"
+)
+lvShortOther() -> unit
+  val nothing = [
+    learn.Ending(learn.Exited, 1, 100, 0),
+    learn.Ending(learn.Exited, 1, 5000, 20 * lvG),
+    learn.Ending(learn.Signalled, 9, 100, 20 * lvG),
+    learn.Ending(learn.Killed, 0, 100, 0),
+    learn.Ending(learn.Preempted, 0, 100, 0),
+    learn.Ending(learn.Exited, 0, learn.UnseenMs, 0),
+  ]
+  for end in nothing
+    assertEq(learn.recorded(lvEmpty, "o/k", end, lvS)("o/k"), learn.NoRecord)
+  // the last moment a run may end unmeasured, and one measured later than that
+  assertEq(
+    learn.recorded(
+      lvEmpty,
+      "o/k",
+      learn.Ending(learn.Exited, 0, learn.UnseenMs - 1, 0),
+      lvS,
+    )("o/k").shorts,
+    [long(0)],
+  )
+  assertEq(
+    learn.recorded(lvEmpty, "o/k", learn.Ending(learn.Exited, 0, 5000, lvG), lvS)("o/k").shorts,
+    [lvG],
+  )
+  // a stopped run under the 1G leaves the short runs; one above it is a peak, and replaces them
+  val five = lvShorts(lvEmpty, "o/k", [0, 0, 0, 0, 0])
+  assertEq(
+    learn.recorded(five, "o/k", learn.Ending(learn.Killed, 0, 5000, lvG), lvS)("o/k"),
+    five("o/k"),
+  )
+  val above = learn.recorded(five, "o/k", learn.Ending(learn.Killed, 0, 5000, 2 * lvG), lvS)
+  assertEq(above("o/k"), learn.KeyRecord(peaks = [2 * lvG]))
+
+@test("learning v7: one counted run outweighs any number of short ones, before it or after")
+lvShortMixed() -> unit
+  val many = lvShorts(lvEmpty, "o/k", [0, 0, 0, 0, 0, 0, 0, 0])
+  val long1 = learn.recorded(many, "o/k", lvExit(20), lvS)
+  assertEq(long1("o/k").shorts, Vector[long]())
+  assertEq(lvResv(long1, "o/k"), 30 * lvG)
+  val after = lvShorts(long1, "o/k", [0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  assertEq(after, long1, "short runs change nothing of it")
+  // one above the reservation is a peak from then on
+  assertEq(lvShorts(long1, "o/k", [40960])("o/k").peaks, [20 * lvG, 40 * lvG])
+  // a short run measured higher than the first counted one is not forgotten with the rest
+  val high = learn.recorded(lvShorts(lvEmpty, "o/k", [0, 20480, 0]), "o/k", lvExit(2), lvS)
+  assertEq(high("o/k").peaks, [20 * lvG, 2 * lvG])
+  assertEq(lvResv(high, "o/k"), 30 * lvG)
+  // a counted run that was never measured says nothing of the memory, and leaves them
+  val blind = learn.recorded(many, "o/k", learn.Ending(learn.Exited, 0, 60000, 0), lvS)
+  assertEq((blind("o/k").runs, blind("o/k").shorts.length, lvResv(blind, "o/k")), (long(1), 8, lvG))
+
+@test("learning v7: short runs survive the file, and a file from before them reads as having none")
+lvShortFile() -> unit
+  val l = lvRuns(lvShorts(lvEmpty, "o/fmt", [0, 0, 700, 0, 0]), "o/k", [2])
+  assertEq(learn.decodeLearned(learn.encodeLearned(l)).learned, Ok(l))
+  val old = "{\"version\":7,\"keys\":{\"o/k\":{\"peaks\":[],\"cores\":[],\"durations\":[],\"runs\":0,\"overrun_ms\":0}}}"
+  assertEq(learn.decodeLearned(old).learned, Ok(Map(("o/k", learn.NoRecord))))
+  val bad = old.replace("\"runs\"", "\"shorts\":[-1],\"runs\"")
+  assertEq(learn.decodeLearned(bad).learned, Err("the short runs of `o/k` are not sizes"))
+
+@test(
+  "learning v7: an overrun raises the next reservation, a stopped run's peak counting only above the reservation"
+)
 lvOverrun() -> unit
   val l = lvRuns(lvEmpty, "o/k", [4, 4, 4])
   assertEq(lvResv(l, "o/k"), 5 * lvG)

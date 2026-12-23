@@ -907,10 +907,30 @@ At most 20 entries are kept per key. A run counts if it ended by exiting, at any
 at least 10s. A run that was killed, preempted, evicted or timed out gives only a lower bound: its
 peak is recorded only when it is above the current reservation.
 
+**Short runs (2026-12-23).** The daemon measures every 2s, and a run under 10s did not count, so a kind
+whose runs all end in a moment (`avin fmt`, about 100ms) learned nothing and reserved `default_mem` for
+ever. A run that exited 0 in under 10s is now a short run. While its key has no peak, its measured peak
+is kept, 0 for a run that ended within 4s (two measuring intervals) unmeasured; a longer run without a
+measurement is one marshal could not measure, and teaches nothing. A short run that failed teaches
+nothing either.
+
+- **5 short runs reserve 1G**, or `default_mem` where that is less. Five is what makes a kind well
+  known: one unmeasured run is weak evidence. 1G is what a single measured run of next to nothing
+  reserves (max + 1G) and the least a settled job holds, so it claims no more than a measurement would.
+- **A measured short run raises that**: of the last 10, the highest × 1.25 and at least 512M more, from
+  the first such run where it is above what the key would reserve.
+- **One measured run outweighs them.** The first counted peak (or a stopped run's above the reservation)
+  replaces the short runs, keeping before it the highest of them if that is higher. From then on a
+  short run is recorded only as a peak above the reservation, so a kind that is sometimes long is never
+  sized down by its short runs. Until that first peak, a long run over its 1G is charged what it
+  measures (3.5).
+- **Better, and not possible yet:** the resident high-water mark `wait4` reports for a reaped child
+  (`ru_maxrss`). avin's `process.waitPidCpu` calls `wait4` but answers with the CPU time only.
+
 **Reservation.** For `n` usable peaks among the last 10:
 
 ```
-n = 0      : default_mem (8G)                     // never borrowed from another key
+n = 0      : default_mem (8G)                     // never borrowed from another key; or from short runs, above
 n in 1..2  : max(peaks) × 1.5, at least max + 1G
 n in 3..4  : max(peaks) × 1.25, at least max + 512M
 n ≥ 5      : p90(peaks) × 1.25, at least p90 + 512M

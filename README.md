@@ -113,7 +113,16 @@ then      : rounded up to 256M, capped at the budget; --mem replaces it for this
 
 So one big run among ten adds a tenth of its excess (nine 1G runs and one 20G reserve 3.75G, not
 25G), and a spike is forgotten after 10 runs. A peak above the reservation raises the next run's
-reservation at once. `--external` jobs reserve exactly `--mem` and are never learned. What is
+reservation at once.
+
+**Runs too short to count.** marshal measures every 2s, so a run of a formatter or a linter may end
+before it is measured at all. A run that exited 0 in under 10s is a short run. Until its key has a peak
+to go by, 5 short runs or more make it reserve 1G instead of `default_mem`, or, where one of the last 10
+was measured using more, that peak × 1.25 and at least 512M more. `marshal kinds` shows such runs as
+`6 short` and names a kind none of whose recent short runs was measured. The first run that counts
+replaces them. After that a short run teaches only a peak above the reservation.
+
+`--external` jobs reserve exactly `--mem` and are never learned. What is
 learned is kept in `memory.v7.json`.
 
 **What a running job holds.** A job holds its reservation (its `--mem`, learned, or `default_mem`)
