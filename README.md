@@ -183,7 +183,7 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `pause`, `resume` | holds the whole queue (running jobs go on), and releases it |
 | `reserve --owner o --for t`, `unreserve` | [a reservation](#reservations) for one owner's work, at most 24h |
 | `amend <id> [options]` | changes a job in place ([Amending and rerunning](#amending-and-rerunning)) |
-| `rerun <id>` | submits an ended job again; prints the new id |
+| `rerun <id> [--quick-anyway]` | submits an ended job again; prints the new id |
 | `tail <id> [-f] [-n lines]`, `grep <id> <pattern> [options]` | read a job's log ([Reading logs](#reading-logs)) |
 | `history`, `stats`, `kinds` | what ran, and what is learned ([Records](#records-history-stats-kinds)) |
 | `events [--follow] [--since t] [<filter>]` | the event log as JSON lines |
@@ -202,6 +202,8 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `--kind <k>` | the type of work; with the owner, what marshal learns from |
 | `--description <text>` | a note for people about this run: one line, at most 80 characters |
 | `--mem <size>` | the most it holds (`20G`, `512M`): held until its memory settles, or, for a well-known kind, booked below it ([how](#how-marshal-learns)); still learned from |
+| `--quick` | for a job that ends within 2 minutes: it goes ahead of the other waiting jobs of its level and is stopped at 2m ([Quick jobs](#quick-jobs)) |
+| `--quick-anyway` | `--quick`, though marshal has learned that the kind runs longer |
 | `--exclusive` | reserves the whole budget: starts once nothing runs, and nothing starts beside it (benchmarks) |
 | `--quiet-load auto\|<n>` | with `--exclusive`: once it would start, waits for the 1-minute load average to stay under `n` for 30s, and records the run's load (see Benchmarks) |
 | `--quiet-wait <t>` | the longest `--quiet-load` waits (default `10m`); then it starts, marked noisy |
@@ -277,6 +279,31 @@ one pass never starts a burst of jobs nobody has measured. Urgent and critical j
 and it never stops a running job. It holds every normal and low job alike, so the order is kept: the
 first of them starts first once cores free up. Its WHY reads `blocked (cpu: 19.2 of 18 cores busy)`.
 
+## Quick jobs
+
+A job that ends within two minutes, such as one test file or a small build, is submitted with
+`--quick`:
+
+```
+marshal run --quick --owner sysl --kind filtered-test -- sysl test compiler --file tests/lexer.sysl
+```
+
+- It goes ahead of the other waiting jobs of its level, and may start beside a large job that waits.
+- Its memory counts like any other job's: it never starts where it does not fit.
+- It is stopped at two minutes, whatever it is doing, exits 124, and says so: `job 12 after 2m was
+  stopped at the 2m limit of a quick job; submit it again without --quick`. A longer `--deadline` is
+  refused, as is `--exclusive`.
+- It is never preempted. In danger it is evicted as any job is.
+- It delays a waiting job by at most those two minutes. Once only quick jobs stand in the way of the
+  first waiting job, of any level from theirs up, its room is held for it and no further quick job
+  takes it.
+- A kind that marshal knows runs longer (its last run was stopped at two minutes or later, or it
+  typically takes longer over three clean runs or more) is refused; `--quick-anyway` insists.
+
+`marshal amend <id> --quick` makes a job that has not started a quick one. `ls` shows a quick job's
+LEVEL as `normal quick`, `top` its STATE as `quick`; `stats` and `audit` give how long quick jobs
+waited.
+
 ## Benchmarks
 
 `--exclusive` keeps marshal's other jobs away, but not a bare build, an IDE or Spotlight. Add
@@ -317,6 +344,7 @@ why it has not started:
 | `behind #12` | a job ahead of it waits and holds it back |
 | `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
 | `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
+| `nominated (after quick #32, at most 2m)` | room is held for it until those [quick jobs](#quick-jobs) end; no other takes it |
 | `preempted 3 times; reserved for sysl` | it has been stopped as often as a borrower may be, and waits for another owner's reservation to end |
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
 | `evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)` | it was evicted to protect the machine, and waits until its whole reservation fits; what blocks it now follows the colon |
@@ -394,7 +422,8 @@ pattern that begins with `-`.
   PEAK, ENDED and DESCRIPTION. `--failed` keeps the jobs that did not exit 0; `--limit n` (20).
 - `marshal stats` has one row per learning key, `owner/kind` or the command for a job without a
   kind: RUNS, OK (the share that exited 0), P50, P90 and MAX of the run times, TIMEOUTS, and PEAK
-  P50 and PEAK MAX.
+  P50 and PEAK MAX; where any had [quick jobs](#quick-jobs), also QUICK (how many) and QUICK WAIT
+  P50 and MAX.
 - Both take `--owner`, `--kind`, `--level`, `--description <text>` (contained), `--since <t>` (`90m`,
   `2h`, `3d`, `1w`, or a local date `2026-11-07`, `2026-11-07T14:30`) and `--json`.
 - `marshal kinds` lists what is learned ([How marshal learns](#how-marshal-learns)).
@@ -446,7 +475,8 @@ marshal: job 4991 amended:
 | Option | Not started | Running |
 | --- | --- | --- |
 | `--level <l>` | yes, in its place by arrival | yes: it changes whom it is preempted before; critical is evicted last |
-| `--deadline <t>`, `--deadline +<t>` | yes | yes, if still ahead of it |
+| `--deadline <t>`, `--deadline +<t>` | yes | yes, if still ahead of it (a quick job's: at most 2m) |
+| `--quick`, `--quick-anyway` | yes | refused |
 | `--description <text>` | yes | yes |
 | `--mem <size>` | yes | refused: it was admitted on it |
 | `--after`, `--after-ok`, `--after-any <ids>` | yes (`none` for none; not while held) | refused |

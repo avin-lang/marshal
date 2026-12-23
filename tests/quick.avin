@@ -1,0 +1,202 @@
+module tests
+
+// Quick jobs without a daemon: their place in the order, that they fit like any job, that no steady
+// stream of them keeps a waiting job from its room for more than one quick limit, that they are not
+// preempted and cause no preemption, and which jobs may be quick.
+import dev.avinlang.marshal.audit
+import dev.avinlang.marshal.cli
+import dev.avinlang.marshal.deadlines.{Deadline, QuickLimitMs, quickDeadline, quickRefusal, quickUnfit}
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Action, Level, Nomination}
+import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Unnominate, Evict, AwaitQuiet}
+import dev.avinlang.marshal.sched.{Low, Normal, Urgent, Critical, PressureNormal, PressureCritical}
+
+private val qkG: long = 1073741824
+
+private val qkCfg: Config = Config(56 * qkG)
+
+private qkJob(id: long, resvG: long, level: Level = Normal, exclusive: bool = false, gate: bool = false) -> Job =
+  Job(id, id, level, resvG * qkG, 0, exclusive = exclusive, quietGate = gate)
+
+private qkQuick(id: long, resvG: long, level: Level = Normal) -> Job =
+  Job(id, id, level, resvG * qkG, 0, quick = true)
+
+// `j` running since `at`, using all it holds.
+private qkRun(j: Job, at: long = 0, borrower: bool = false) -> Running = Running(j, at, j.resv, borrower, peak = j.resv)
+
+private qkFree(availG: long) -> Reading = Reading(PressureNormal, availG * qkG)
+
+private qkPass(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    noms: Vector[Nomination] = [],
+    free: long = 100,
+    cfg: Config = qkCfg
+) -> Vector[Action] = sched.decide(jobs, running, noms, qkFree(free), cfg, 1000)
+
+@test("quick: it goes ahead of the other waiting jobs of its level, behind a higher level")
+qkOrder()
+  val jobs = [qkJob(1, 4), qkQuick(2, 4), qkJob(3, 4, Urgent), qkQuick(4, 4), qkQuick(5, 4, Low)]
+  assertEq(sched.passOrder(jobs, None).map(j -> j.id), [3, 2, 4, 1, 5])
+  // room for one more: the quick job takes it
+  assertEq(qkPass([qkJob(1, 4), qkQuick(2, 4)], [qkRun(qkJob(9, 50))]).filter(isStart), [Start(2, false)])
+
+private isStart(a: Action) -> bool = a match
+  Start(_, _) -> true
+  _ -> false
+
+@test("quick: a job whose room is nominated, and a take-slot waiter, have the quick jobs after them")
+qkOrderAfterNominated()
+  val jobs = [qkJob(1, 4), qkJob(2, 4), qkQuick(3, 4), qkJob(4, 4)]
+  assertEq(sched.passOrder(jobs, None, [Nomination(2, qkG)]).map(j -> j.id), [1, 2, 3, 4])
+  val outside = Job(-7, 2, Normal, qkG, 0, outside = true)
+  assertEq(sched.passOrder([qkJob(4, 4), qkQuick(5, 4), outside], None).map(j -> j.id), [-7, 5, 4])
+
+@test("quick: its memory counts: it never starts where it does not fit")
+qkFits()
+  assertEq(qkPass([qkQuick(2, 8)], [qkRun(qkJob(9, 50))]), [])
+  assertEq(qkPass([qkQuick(2, 8)], [], free = 9), [])
+
+@test("quick: beside a large job that waits for others it starts, and is no borrower")
+qkBesideWaiting()
+  assertEq(qkPass([qkJob(1, 40), qkQuick(2, 8)], [qkRun(qkJob(9, 30))]), [Start(2, false)])
+  // beside an urgent one too
+  assertEq(qkPass([qkJob(1, 40, Urgent), qkQuick(2, 8)], [qkRun(qkJob(9, 30))]), [Start(2, false)])
+
+@test("quick: once only quick jobs stand in a waiting job's way, its room is kept from further ones")
+qkRoomKept()
+  for level in [Normal, Urgent, Critical]
+    val big = qkJob(1, 52, level)
+    val first = qkPass([big, qkQuick(3, 3)], [qkRun(qkQuick(2, 8), 500)])
+    assert(first.contains(Nominate(1, 52 * qkG)), first.toString())
+    val next = qkPass([big, qkQuick(3, 3)], [qkRun(qkQuick(2, 8), 500)], [Nomination(1, 52 * qkG)])
+    assertEq(next, [], "no quick job starts in the nominated room, and the nomination stands")
+
+@test("quick: a waiting line of quick jobs too large for the room leaves the next job its turn to preempt")
+qkLineLeavesTurn()
+  val borrower = Running(Job(9, 90, Normal, 30 * qkG, 0), 100, 0, true)
+  val big = qkJob(1, 40)
+  val line = [Job(2, 2, Normal, 30 * qkG, 500, quick = true), Job(3, 3, Normal, 30 * qkG, 500, quick = true)]
+  val acts = qkPass([big] ++ line, [borrower])
+  assert(acts.contains(Preempt(9, 1)) and acts.contains(Nominate(1, 40 * qkG)), acts.toString())
+
+@test("quick: it is never preempted, and no borrower is preempted for a job that waits only for quick ones")
+qkNoPreemption()
+  val quick = qkRun(qkQuick(2, 20), 500, true)
+  assert(not sched.preemptible(quick, qkJob(1, 50, Critical)), "even were it a borrower")
+  // 40 of 56 held: were the quick job gone, the 20G job would fit beside the borrower
+  val acts = qkPass([qkJob(1, 20)], [qkRun(qkQuick(2, 20), 500), qkRun(qkJob(5, 20), 500, true)])
+  assertEq(acts, [Nominate(1, 20 * qkG)])
+
+@test("quick: in danger it is evicted like any job")
+qkEvicted()
+  val danger = Reading(PressureCritical, qkG / 2)
+  assertEq(sched.decide([], [qkRun(qkQuick(2, 8), 500)], [], danger, qkCfg, 1000), [Evict(2)])
+
+@test("quick: an exclusive job at its quiet gate keeps the room quick jobs held from it")
+qkQuietGate()
+  val bench = qkJob(1, 4, exclusive = true, gate = true)
+  assertEq(qkPass([bench, qkQuick(3, 3)], [qkRun(qkQuick(2, 3), 500)]).contains(Nominate(1, 56 * qkG)), true)
+  assertEq(qkPass([bench, qkQuick(3, 3)], [], [Nomination(1, 56 * qkG)]), [AwaitQuiet(1)])
+
+@test("quick: the CPU check holds it as any job, and a job held only by quick jobs' cores goes next")
+qkCpu()
+  val cfg = Config(56 * qkG, cpuLimit = 1000)
+  val busy = Running(qkQuick(2, 3), 500, qkG, false, cores = 1000)
+  assertEq(qkPass([qkJob(1, 4), qkQuick(3, 3)], [busy], cfg = cfg), [Nominate(1, 4 * qkG)])
+  val freed = qkPass([qkJob(1, 4), qkQuick(3, 3)], [], [Nomination(1, 4 * qkG)], cfg = cfg)
+  assertEq(freed, [Start(1, false)], "it starts first; not measured yet, it counts as the whole limit")
+
+// Steps the scheduler a second at a time for `seconds`: `held` runs until second `heldEnds`, `big`
+// waits from the start, a quick job of `quickG` arrives every `every` seconds and each runs its whole
+// limit. The second `big` started at, -1 for never, and how many quick jobs started.
+private qkStream(big: Job, held: Job, heldEnds: int, quickG: long, every: int, seconds: int) -> (int, int)
+  var waiting: Vector[Job] = [big]
+  var running: Vector[Running] = [qkRun(held)]
+  var noms: Vector[Nomination] = []
+  var quickStarts = 0
+  for s in 1..seconds
+    val now = long(s) * 1000
+    running = running.filter(
+      r -> if r.job.quick then now - r.startedAt < QuickLimitMs else s < heldEnds
+    )
+    if s rem every == 0
+      waiting = waiting ++ [Job(1000 + long(s), 1000 + long(s), Normal, quickG * qkG, now, quick = true)]
+    val used = running.map(r -> r.measured).sum
+    val reading = Reading(PressureNormal, 60 * qkG - used)
+    for a in sched.decide(waiting, running, noms, reading, qkCfg, now)
+      a match
+        Start(id, borrower) ->
+          if id == big.id then return (s, quickStarts)
+          quickStarts += 1
+          val j = waiting.find(x -> x.id == id).get
+          waiting = waiting.filter(x -> x.id != id)
+          noms = noms.filter(n -> n.id != id)
+          running = running ++ [qkRun(j, now, borrower)]
+        Nominate(id, m) -> noms = noms.filter(n -> n.id != id) ++ [Nomination(id, m)]
+        Unnominate(id) -> noms = noms.filter(n -> n.id != id)
+        _ -> ()
+  (-1, quickStarts)
+
+@test("quick: however many keep coming, a large job starts within one quick limit of when it could")
+qkBounded()
+  for level in [Normal, Urgent]
+    for every in [1, 7, 40, 119]
+      for quickG in [2, 6, 15]
+        val (at, quick) = qkStream(qkJob(1, 40, level), qkJob(2, 30), 600, long(quickG), every, 1500)
+        val shown = s"$level, a ${quickG}G quick job every ${every}s: started at $at after $quick quick jobs"
+        assert(at >= 600 and at <= 600 + 121, shown)
+        assert(quick > 0, "quick jobs ran while it waited for the other")
+
+@test("quick: the live reading alone holds a large job back, and it still starts within the limit")
+qkBoundedLive()
+  // the machine has less than the budget, so what counts is the reading, not the books
+  val big = qkJob(1, 54)
+  val (at, _) = qkStream(big, qkJob(2, 30), 600, 10, 5, 1500)
+  assert(at >= 600 and at <= 721, at.toString())
+
+@test("quick: a deadline over two minutes and --exclusive are refused; its deadline is the limit")
+qkRefusal()
+  assertEq(quickRefusal(0, false), None)
+  assertEq(quickRefusal(120000, false), None)
+  assert(quickRefusal(120001, false).get.contains("give --deadline 2m or less"))
+  assert(quickRefusal(0, true).get.contains("not both"))
+  assertEq(quickDeadline(0), Deadline(120000, "quick"))
+  assertEq(quickDeadline(30000), Deadline(30000, "given"))
+
+@test("quick: --quick and --quick-anyway on the command line, for submit and amend")
+qkOptions()
+  val parsed = (args: Vector[string]) -> cli.parseSubmission(args ++ ["--", "true"], "/w", Map())
+  val s = parsed(["--quick"]).ok.get
+  assertEq((s.quick, s.quickAnyway), (true, false))
+  val anyway = parsed(["--quick-anyway", "--deadline", "90s"]).ok.get
+  assertEq((anyway.quick, anyway.quickAnyway, anyway.deadlineMs), (true, true, 90000))
+  assert(not parsed([]).ok.get.quick)
+  assert(parsed(["--quick", "--deadline", "3m"]).err.get.contains("stopped at 2m"))
+  assert(parsed(["--quick", "--exclusive"]).err.get.contains("not both"))
+  assert(cli.parseAmend(4, ["--quick", "--level", "urgent"]).isOk)
+  assert(cli.parseAmend(4, ["--level", "urgent", "--quick-anyway"]).isOk)
+
+@test("quick: audit gives quick jobs' waits, and calls one that goes ahead of its level by design")
+qkAudit()
+  val ev = (ts: int, name: string, id: int, state: string, quick: bool) ->
+    s"{\"ts\":$ts,\"event\":\"$name\",\"id\":$id,\"state\":\"$state\",\"level\":\"normal\",\"resv\":1,\"submittedAt\":1000,\"quick\":$quick}"
+  val a = audit.Audit(100, 0)
+  a.add(ev(1000, "submitted", 1, "queued", false))
+  a.add(ev(1000, "submitted", 2, "queued", true))
+  a.add(ev(4000, "started", 2, "running", true))
+  val text = audit.text(a)
+  assert(text.contains("quick 1,") and text.contains("unexplained 0"), text)
+  assert(text.contains("quick: 1 of them p50 3s"), text)
+
+@test("quick: a kind known to run over two minutes is unfit; one little known, or judged by its family, is not")
+qkUnfit()
+  val unfit = (xs: Vector[long], over: long, family: bool) -> quickUnfit(learn.Durations(xs, over, family))
+  assertEq(unfit([], 0, false), None)
+  assert(unfit([], 120000, false).get.contains("was stopped at"))
+  assertEq(unfit([], 90000, false), None, "stopped by a shorter deadline of its own")
+  assert(unfit([10000, 300000, 300000], 0, false).get.contains("typically runs"))
+  assertEq(unfit([10000, 20000, 300000], 0, false), None)
+  assertEq(unfit([300000, 300000], 0, false), None)
+  assertEq(unfit([300000, 300000, 300000], 0, true), None)

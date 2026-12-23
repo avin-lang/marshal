@@ -64,7 +64,8 @@ private countedOf(ev: Json) -> long
 // that one; empty where the start listed none, as an older log's).
 data Inversion(starter: long, waiting: long, fit: string, because: string = "", kind: string = "")
 
-// A start that passed a job of its own level which came first: `reason` is `borrowing`,
+// A start that passed a job of its own level which came first: `reason` is `borrowing`, `quick` (one
+// of the two is a quick job, which goes ahead of its level and may start beside a job that waits),
 // `dependency` or `held` where the earlier job could not be started, or the daemon's own WHY kind of
 // the earlier job where that kind is one of `ByDesignJumps`, else `unexplained`; `kind` as for an
 // `Inversion`.
@@ -79,7 +80,7 @@ val ByDesignJumps: Set[string] = {"cannot fit", "preempted", "machine"}
 // How long a job waited from submit to its first start (at `at`), and its last WHY before it started: empty
 // where the log did not say. `kept` is the room the live check kept at that start for what running
 // jobs held and had not touched (`Facts`), -1 where the log did not say.
-data Wait(id: long, level: string, ms: long, why: string, at: long = 0, kept: long = -1)
+data Wait(id: long, level: string, ms: long, why: string, at: long = 0, kept: long = -1, quick: bool = false)
 
 // What a `started` event says the scheduler judged that start against: the budget in force, what
 // running jobs were `counted` at against it (`sched.counted`; their whole holds in a log from before the
@@ -125,6 +126,7 @@ class Track(val id: long)
   var resv: long = 0
   var borrower = false
   var exclusive = false
+  var quick = false
   var external = false
   var submittedAt: long = 0
   var started = false
@@ -214,6 +216,7 @@ class Audit(val budget: long, val since: long)
     j.resv = num(ev, "resv")
     j.borrower = flag(ev, "borrower")
     j.exclusive = flag(ev, "exclusive")
+    j.quick = flag(ev, "quick")
     j.external = flag(ev, "external")
     j.submittedAt = num(ev, "submittedAt")
     if str(ev, "why").nonEmpty then j.lastWhy = str(ev, "why")
@@ -323,7 +326,9 @@ class Audit(val budget: long, val since: long)
       elif q.state == "queued" and earlier
         val (f, _) = fit(q, held, n, facts)
         val kind = passedKind(passed, q.id)
-        val reason = if j.borrower and f != "fitted" then "borrowing" else if ByDesignJumps.contains(kind) then kind else "unexplained"
+        // a quick job goes ahead of its level, and may pass or be passed by one that does not fit yet
+        val byQuick = (j.quick and not q.quick) or ((j.quick or q.quick) and f != "fitted")
+        val reason = if byQuick then "quick" elif j.borrower and f != "fitted" then "borrowing" else if ByDesignJumps.contains(kind) then kind else "unexplained"
         if counted then jumps += Jump(j.id, q.id, reason, kind)
       elif earlier and q.state == "waiting"
         if counted then jumps += Jump(j.id, q.id, "dependency")
@@ -335,7 +340,7 @@ class Audit(val budget: long, val since: long)
       val why = if ev.get("why_before").isDefined then str(ev, "why_before") else j.lastWhy
       if ev.get("why_before").isEmpty and j.lastWhy.isEmpty then whyMissing += 1
       // (an older log's start gives no `kept`, and its cause is told from the sample alone)
-      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why, ts, said(ev, "kept"))
+      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why, ts, said(ev, "kept"), j.quick)
 
   // Job `j` ends: how, its reservation against its peak, and a disruption it was.
   private ended(j: Track, ev: Json, ts: long, counted: bool)
@@ -597,7 +602,7 @@ text(a: Audit) -> string
   out += "order"
   out += s"  higher level queued at a start: ${a.inversions.length} (fitted ${count(a.inversions.toVector, "fitted")}, not fitted ${count(a.inversions.toVector, "not fitted")}${notFittedWhy(a)}, unknown ${count(a.inversions.toVector, "unknown")})"
   val js = a.jumps.toVector
-  out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, cannot fit ${countJumps(js, "cannot fit")}, preempted ${countJumps(js, "preempted")}, machine ${countJumps(js, "machine")}, unexplained ${countJumps(js, "unexplained")})"
+  out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, quick ${countJumps(js, "quick")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, cannot fit ${countJumps(js, "cannot fit")}, preempted ${countJumps(js, "preempted")}, machine ${countJumps(js, "machine")}, unexplained ${countJumps(js, "unexplained")})"
   for i in a.inversions.filter(i -> i.fit == "fitted")
     out += s"  PROBLEM job ${i.starter} started while higher job ${i.waiting} waited and fitted${passedText(i.kind)}"
   for x in a.jumps.filter(x -> x.reason == "unexplained")
@@ -608,6 +613,9 @@ text(a: Audit) -> string
     val w = a.waitsOf(level)
     if w.nonEmpty
       out += s"  $level: ${w.length} p50 ${dur(pct(w, 50))} p90 ${dur(pct(w, 90))} max ${dur(maxOf(w))}"
+  val quickWaits = a.waits.filter(w -> w.quick).map(w -> w.ms).toVector
+  if quickWaits.nonEmpty
+    out += s"  quick: ${quickWaits.length} of them p50 ${dur(pct(quickWaits, 50))} p90 ${dur(pct(quickWaits, 90))} max ${dur(maxOf(quickWaits))}"
   if a.waits.isEmpty then out += "  no job started"
   val kinds = waitKinds(a)
   if kinds.nonEmpty then out += "  waited on: " + kinds.map(k -> s"${k.0} ${k.1}").mkString(", ")
@@ -750,6 +758,7 @@ toJson(a: Audit) -> Json = Json.obj(
         w -> Json.obj(
           ("id", Json.num(w.id)),
           ("level", Json.str(w.level)),
+          ("quick", Json.Bool(w.quick)),
           ("ms", Json.num(w.ms)),
           ("why", Json.str(w.why))
         )

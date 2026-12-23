@@ -147,7 +147,8 @@ schedJob(j: Job, held: bool, gateShut: bool = false, cores: long = -1) -> sched.
     false,
     gateShut,
     cores,
-    j.preemptions + j.evictions
+    j.preemptions + j.evictions,
+    j.spec.quick
   )
 
 // Whether job `j` waits at its quiet gate: a `--quiet-load` job not started that a pass found would
@@ -380,7 +381,8 @@ viewOf(j: Job, typicalMs: long = 0) -> JobView =
     elapsed,
     coresShown(j),
     etaOf(j.state, typicalMs, elapsed),
-    loadViewOf(j)
+    loadViewOf(j),
+    j.spec.quick
   )
 
 // A job's time left by its kind's typical duration: for a running job, `typicalMs` less `elapsedMs`
@@ -514,7 +516,10 @@ whyOf(
   if not reading.diskOk then return "disk low"
   if j.level == sched.Critical and not reading.landingFree then return "land.lock held by take-slot"
   for n in nomination.toList
-    return if n.victims.isEmpty then "nominated" else s"nominated (preempting ${n.victims.map(v -> s"#$v").mkString(", ")})"
+    val quick = running.filter(r -> r.job.quick).map(r -> s"#${r.job.id}")
+    return if n.victims.nonEmpty then s"nominated (preempting ${n.victims.map(v -> s"#$v").mkString(", ")})"
+    elif quick.nonEmpty then s"nominated (after quick ${quick.mkString(", ")}, at most 2m)"
+    else "nominated"
   // more than marshal could free even with all its own jobs gone, and not near it (`sched.nearFit`):
   // it waits, holding nothing back; what take-slot's runs hold and polite mode's share are named, as
   // they are among the reasons
@@ -531,7 +536,7 @@ whyOf(
     return if outside == 0 then s"exclusive: $mine running" else s"exclusive: $mine running, $outside of take-slot"
   for b in blocker.toList
     if b < 0 then return s"behind take-slot (pid ${-b})"
-  val borrows = blocker.isDefined or reservedFor.exists(o -> o != j.owner)
+  val borrows = not j.quick and (blocker.isDefined or reservedFor.exists(o -> o != j.owner))
   if j.noBorrow and borrows
     val was = if stopped.nonEmpty then stopped else stopsPhrase(j.stops, 0)
     // stopped as often as a borrower may be, it waits another owner's reservation out (`sched.sitsOut`)

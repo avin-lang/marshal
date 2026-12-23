@@ -74,12 +74,13 @@ clock, and the e2e ones against a real daemon.
   borrower has run and how long J has waited are facts, not guesses, and the choice of victims rests
   on them (I6); no start does, and no guess of how long a job has left is made. (The quiet gate's settle
   period and longest wait, 3.4, are the daemon's clock; `decide` sees only whether a job's gate is
-  shut.)
+  shut.) A quick job (3.3c) is one whose limit marshal enforces, not one expected to be short.
 - **I6 Preemption is minimal, and loses the least work.** Preempting for J kills only borrowers of J,
   only when their removal makes J fit, and never a victim whose survival would still let J fit. A lower
   level goes before a higher one; within a level the victims are those that lose the least work
   (`stopLoss`, 3.2). A borrower that has run at least 5 minutes is spared until J has been eligible for
-  30 (`spared`); a critical J spares none, nor does the reserving owner's J another owner's borrower. "Makes J fit" counts for the
+  30 (`spared`); a critical J spares none, nor does the reserving owner's J another owner's borrower.
+  "Makes J fit" counts for the
   live check only what a kill returns to the machine, `returned(measured) = measured / 4`, never the
   victims' whole measured footprint: a footprint counts compressed pages at their whole size and
   memory the machine does not hand back to `available`, and on the owner's machine available rose
@@ -170,7 +171,8 @@ clock, and the e2e ones against a real daemon.
 - *Aging that reorders classes.* `drain_after` and `low_promote_after` turned waiting time into
   priority, so the order depended on a clock rather than the levels.
 - *A second priority system.* The quick lane, and 0.5's `reserve --owner` (which stopped every other job), each bypassed the order by their
-  own rule; the quick lane admitted by a guessed duration outside the budget.
+  own rule; the quick lane admitted by a guessed duration outside the budget. Quick jobs came back
+  inside the budget and with an enforced limit (3.3c).
 - *Pause as a way to make room.* SIGSTOP frees processors, not memory, and stopped the deadline's
   clock, so a paused job held its reservation indefinitely.
 
@@ -473,6 +475,36 @@ waited as `blocked (needs 2.8G, 0 free)`. So the budget counts holds as the live
   the WHYs `blocked (needs …)` and `polite: blocked …`, `status` and `top`, and the `counted` that a
   `started` or `waiting` event records, by which `marshal audit` judges a fit. In an older log the
   audit uses `holds`.
+
+### 3.3c Quick jobs (proposed, 2026-12-22)
+
+`--quick` marks a job marshal stops at two minutes (`deadlines.QuickLimitMs`). A longer `--deadline`,
+and `--exclusive`, are refused with it. The limit is kept, not guessed, so it bounds what the job can
+delay, as an enforced time limit does for backfill (section 2).
+
+- **It fits like any job.** Its memory and cores count, the live check and pressure apply, and in
+  danger it is evicted as any job is.
+- **It goes ahead of the other waiting jobs of its level** (`sched.inOrder`), and may start beside a
+  waiting job of its level or a higher one. It never starts as a borrower and is never preempted: it
+  ends by itself. This bends I3 and I4 by at most the limit and the kill grace.
+- **The bound.** Each pass asks what would start or preempt were no quick job there, running or waiting
+  (`sched.goesWithoutQuick`). Where the first blocked job would, its room is nominated for it. It then
+  goes ahead of the quick jobs of its level (`sched.passOrder`) and none can take its room, so it waits
+  only for the quick jobs already running. While it waits for others, quick jobs pass freely, as they
+  delay nothing. Streams of 2G to 15G quick jobs, one every 1 to 119 seconds, are tested to delay a
+  40G job by no more than one limit.
+- **Against higher levels** the same holds: a quick normal job delays an urgent or critical one by at
+  most its limit, once, and no further quick job starts in its room. A quick job never goes ahead of a
+  higher level in the order.
+- **No borrower is killed for a job that waits only for quick jobs**: they end sooner than the work
+  a kill throws away could be done again. A quick job that waits may itself preempt a borrower that
+  started after it, as any job may, and leaves the first other job of its level its own turn, so there
+  may be a nomination for each of the two (I3a).
+- **What is not bounded.** Only the first blocked job is promised its room. A job that could merely
+  borrow behind a blocked one has no such promise, and quick jobs may take that room first.
+- **A kind known to run longer is refused** at submit, amend and rerun (`deadlines.quickUnfit`): a run
+  of it was stopped at a deadline of the limit or longer with no clean run since, or at least three
+  clean runs have a median over the limit. `--quick-anyway` insists.
 
 ### 3.4 Cases
 
@@ -1040,7 +1072,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `--critical` | **new** | the top level (merge trains, patch releases) |
 | `--urgent`, `--low` | keep, as levels | `--low` no longer ages into normal |
 | `--landing` | drop: unknown option (section 9) | replaced by `--critical`; the CLAUDE.md lines are updated with the release |
-| `--quick`, `--quick-anyway` | drop: unknown option (section 9) | a short job fits by memory like any other; the lane admitted by guessed duration outside the budget |
+| `--quick`, `--quick-anyway` | **new form** (after 0.6.18) | 0.5's lane admitted by a guessed duration outside the budget, so 0.6.0 dropped it. The new form counts a quick job's memory as any job's, stops it at 2 minutes, and bounds what a stream of them can delay (3.3c) |
 | `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
 | `--quiet-load`, `--quiet-wait` | **new form** (after 0.6.4), with `--exclusive` only | 0.5's open-ended wait on outside load blocked every job behind it for a reason marshal cannot control, so 0.6.0 dropped it. The new form bounds that wait (`--quiet-wait`, 10m) and then starts the job marked noisy, and it records the run's load so a benchmark says whether it can be trusted (3.4, I3, I4) |
 | `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
@@ -1143,12 +1175,13 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
   in `learn.avin` (`rebuilt`, `openLearned`'s v6 handling) is deleted with item 7.
 - **Events.** 0.6 writes a new `events.jsonl` under a new name. The 0.5 log is left on disk,
   unread.
-- **CLI.** A removed option or command (`--landing`, `--quick`, `--quick-anyway`, `--units`,
+- **CLI.** A removed option or command (`--landing`, `--units`,
   `--units-exact`, `--exclusive`'s lane, `--retries`, `train`, `run-type`, the job types) is an
   ordinary unknown option or command: exit 2 and a pointer to `marshal --help`. There
   are no aliases, no accepted-and-ignored flags, and no removal messages. Where a 0.5 option kept
   its name with a new meaning (`--kind`), only the new meaning exists. `--quiet-load` came back after
-  0.6.4 in a new, bounded form (3.4), and 0.5's form of it is not accepted.
+  0.6.4 in a new, bounded form (3.4), and 0.5's form of it is not accepted. So did `--quick` and
+  `--quick-anyway` after 0.6.18 (3.3c).
 - **Config.** An unknown key in `config.json` is an error naming the key, as any bad config is.
 - **Code and tests.** The old daemon and every module only it used are deleted when the new daemon
   lands, with their tests. Kept modules (logs, `grep`, `tail`, `top`'s rendering, the remote API,
