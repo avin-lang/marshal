@@ -140,6 +140,25 @@ clock, and the e2e ones against a real daemon.
   - `marshal restart` waits for its connection to end, which the exec does, and succeeds only where
     the daemon that then answers has the pid it asked; otherwise it says which one answers, or that
     the daemon did not restart.
+  - A request is carried out once. A client whose connection ends before its reply comes asks again,
+    so the daemon restarts, or stops, only once every reply it owes is written or its client is gone.
+    From the moment it agrees to, it carries out no further request and starts no job: a request that
+    comes is left for the next image, whose answer its client gets by asking again (or for this one,
+    where it cannot become the new program). A `wait`, `stop --wait` or `restart --wait` whose moment
+    has not come is owed nothing yet, so it holds nothing up and is asked again of the next image. A
+    client that does not take its reply holds a restart up for 5 seconds, looked at every tick, and
+    is then cut off: it takes a reply cut short for none, and asks again.
+  - A reply is sent only once what it tells of is in `state.v7.json`, so a daemon killed after it has
+    answered has the job it answered with. For one killed between the two, `submit`, `rerun` and
+    `amend` carry a key the client made (process and time), which is saved with the job: asked again
+    with the same key, the daemon answers with that job and changes nothing. A request without a key,
+    from an older client, is carried out each time it is asked; an older daemon skips the key. The
+    other requests need none: asked again, `hold`, `pause`, `resume`, `polite` and `unreserve` set
+    what is set already, `reserve` sets the same reservation from a moment later, and `kill` and
+    `release` find their job ended or released and say so.
+  - A job's exit status survives a restart: only the daemon's own thread reaps, when the system says
+    a child has ended (`SIGCHLD`) and at every tick, and it records the end at once. A child not
+    reaped when the daemon restarts is still the next image's child, which reads its status.
   - Job ids never go back: at start `nextId` is above the state's, the highest id in
     `events.v7.jsonl` and the highest `jobs/<id>.log`, so no job's log is ever overwritten.
 - **I14 A hold tracks real use, and falls only once.** A running job that is not `--external` or

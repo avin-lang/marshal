@@ -424,7 +424,7 @@ submit(args: Vector[string], andWait: bool) -> int
   if not fs.isDir(spec.dir) then return complain(s"marshal: ${spec.dir} is not a directory")
   if spec.kind.isEmpty and not spec.external then spec = withPlace(spec, learn.placeHere(spec.dir))
   if not spec.external and marshal.looksExternal(spec.argv) then eprintln(marshal.ExternalWarning)
-  val job = askDaemon(Request.Submit(spec)) match
+  val job = askDaemon(Request.Submit(spec, protocol.newKey())) match
     Ok(Submitted(j, note)) ->
       if note.nonEmpty then eprintln(note)
       j
@@ -796,9 +796,7 @@ stop(args: Vector[string]) -> int
     Err(_) ->
       println("marshal: no daemon is running")
       return 0
-  val reply = ask(conn, Request.Stop(force, wait))
-  val _ = conn.close()
-  reply match
+  askStop(conn, force, wait) match
     Ok(Done(said)) ->
       // gone once its socket is
       val until = time.monotonic() + millis(10000)
@@ -808,6 +806,18 @@ stop(args: Vector[string]) -> int
     Ok(Failed(e)) -> complain(e)
     Ok(other) -> complain(s"marshal: unexpected reply $other")
     Err(e) -> complain(e)
+
+// The reply of the daemon on `first`, which this closes, to a `Stop`. Where the daemon restarts before
+// it answers, its next image is asked; where it is gone, it has stopped, and none is started.
+askStop(first: UnixStream, force: bool, wait: bool) -> Result[Reply, string]
+  var conn = first
+  loop
+    val reply = exchange(conn, Request.Stop(force, wait))
+    val _ = conn.close()
+    for r in reply?.toList do return Ok(r)
+    connect(false) match
+      Ok(c) -> conn = c
+      Err(_) -> return Ok(Done("marshal: the daemon has stopped"))
 
 restart(args: Vector[string]) -> int
   val (force, wait) = args match
@@ -872,9 +882,7 @@ restartWhenIdle(conn: UnixStream, why: string) -> int
   eprintln(
     s"marshal: this marshal (${protocol.Version}) cannot read the running daemon's state ($why); it waits for the running jobs to end, then stops the daemon and starts this version"
   )
-  val reply = ask(conn, Request.Stop(false, true))
-  val _ = conn.close()
-  reply match
+  askStop(conn, false, true) match
     Ok(Done(_)) ->
       val until = time.monotonic() + millis(10000)
       while fs.exists(home() + "/sock") and time.monotonic() < until do threads.sleep(millis(50))
@@ -950,19 +958,28 @@ ask(conn: UnixStream, request: Request) -> Result[Reply, string] = exchange(conn
 exchange(conn: UnixStream, request: Request) -> Result[Option[Reply], string]
   if conn.writeText(protocol.requestLine(request) + "\n").isErr then return Ok(None)
   conn.readLine() match
-    Ok(Some(line)) -> protocol.replyOf(line).map(r -> Some(r)).mapErr(
-      e -> s"marshal: the daemon's reply is not one: $e"
-    )
+    Ok(Some(line)) -> protocol.replyOf(line) match
+      Ok(r) -> Ok(Some(r))
+      // a reply the connection ended within is none
+      Err(e) -> if atEnd(conn) then Ok(None) else Err(s"marshal: the daemon's reply is not one: $e")
     _ -> Ok(None)
+
+// Whether `conn`, which nothing is owed on, has ended.
+private atEnd(conn: UnixStream) -> bool
+  val _ = conn.setTimeout(millis(1000))
+  conn.readLine() match
+    Ok(Some(_)) | Err(IoError(ErrorKind.TimedOut, _, _)) -> false
+    _ -> true
 
 // How long a command goes on trying to reach a daemon whose connection closed: long enough for it
 // to restart.
 val Reconnecting: time.Duration = millis(30000)
 
 // One request of the daemon, starting one when none listens. A connection that closes before the
-// reply comes is opened again and the request asked again, for up to `Reconnecting`: a daemon writes
-// every reply it gives before it restarts, so a request left unanswered was not carried out, and a
-// `wait` goes on waiting across a restart.
+// reply comes is opened again and the request asked again, for up to `Reconnecting`, so a `wait` goes
+// on waiting across a restart. A daemon writes the replies it owes before it restarts, so a request
+// left unanswered was not carried out; where the daemon was killed in between, the request's key says
+// so (protocol, "Asking again").
 askDaemon(request: Request) -> Result[Reply, string]
   var conn = connect(true)?
   loop

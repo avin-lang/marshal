@@ -58,10 +58,12 @@ import dev.avinlang.marshal.protocol.{HolderView, TakeSlotView}
 
 // What the daemon's thread reads.
 data Message
-  FromClient(request: Request, reply: Channel[Reply])
-  // job `id`'s process `pid` ended; an error for one that was not this process's child, watched
-  // until it was gone; `cpuMs` the processor time it and its reaped descendants used, -1 unknown
-  Exit(id: long, pid: long, status: Result[ExitStatus, IoError], cpuMs: long)
+  // a request, and where its reply goes; `tells` says a `Written` follows once that is written
+  FromClient(request: Request, reply: Channel[Reply], tells: bool = true)
+  // a child of this process has ended, one or more, and is not reaped yet (`Daemon.reapEnded`)
+  ChildEnded
+  // job `id`'s process `pid`, not a child of this process, is gone
+  Gone(id: long, pid: long)
   Tick
   // what a measurement found at `atMs`: memory, processor samples and process groups by job id, the
   // machine's memory, and the least free disk (-1 unknown)
@@ -80,9 +82,15 @@ data Message
     // the machine's processor ticks at this measurement (None where the kernel will not say)
     ticks: Option[marshal.CpuTicks] = None
   )
-  // a connection has written a reply
+  // a connection has written a reply, or found its client gone
   Written
   Terminate
+
+// Who a request's reply goes to. `send` puts it in `outbox`, which the daemon empties once what the
+// request changed is saved (`Daemon.deliver`), so no client hears of what a crash could still undo.
+class Asker(val back: Channel[Reply], val tells: bool, private val outbox: Buffer[(Asker, Reply)])
+  send(reply: Reply)
+    outbox += (self, reply)
 
 // How often the daemon looks at the time and measures, in milliseconds (the design's 2s).
 val TickMs: long = 2000
@@ -97,6 +105,10 @@ val ListedEndedMs: long = 3600000
 
 // The longest reservation.
 val MaxReserveMs: long = 24 * 3600000
+
+// How long a daemon about to restart or stop waits for clients to take the replies it owes them,
+// looked at every tick: less than `marshal restart` waits for the daemon.
+private val OwedLimit: time.Duration = millis(5000)
 
 // The process `$MARSHAL_TEST_WATCH_PID` names, if it does. A daemon the tests start stops itself, as
 // a TERM would, once that process is gone, so a test run that is killed leaves none behind.
@@ -126,7 +138,15 @@ private val MiB: long = 1024 * 1024
 
 class Daemon(val home: string, val config: Config, val events: Channel[Message])
   val jobs: MutableMap[long, Job] = MutableMap[long, Job]()
-  val waiters: MutableMap[long, Buffer[Channel[Reply]]] = MutableMap[long, Buffer[Channel[Reply]]]()
+  val waiters: MutableMap[long, Buffer[Asker]] = MutableMap[long, Buffer[Asker]]()
+  // the replies made and not handed to their connections yet, and how many were handed over and are
+  // not written yet
+  val outbox: Buffer[(Asker, Reply)] = Buffer[(Asker, Reply)]()
+  var owed: int = 0
+  // while the daemon is about to restart or stop: when it stops waiting for the replies it owes, and
+  // the requests that came meanwhile, which it does not carry out
+  var owedUntil: Option[time.Duration] = None
+  val leftAlone: Buffer[Message] = Buffer[Message]()
   var nextId: long = 1
   var paused: bool = false
   var reservation: Option[SavedReservation] = None
@@ -144,7 +164,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   val bootedAt: long = now()
   var measuring: bool = false
   var dirty: bool = true
-  // set once the daemon is to end: after the reply it owes is written
+  // set once the daemon is to end: after the replies it owes are written
   var leaving: bool = false
   var finished: bool = false
   // how the daemon is ending, for its `daemon_stopped` event
@@ -162,7 +182,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   val eventsLimit: long = process.env(
     "MARSHAL_TEST_EVENTS_LIMIT"
   ).flatMap(t -> t.toLongOption).filter(n -> n >= 1).getOrElse(RotateBytes)
-  // the program a restart becomes, once its reply is written
+  // the program a restart becomes, once the replies the daemon owes are written
   var execAfter: Option[string] = None
   // the descriptor this daemon's lock on its home is held by; the socket it listens on, by its file's
   // identity; and whether it could not bind that again
@@ -170,8 +190,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   var bound: Option[(long, long)] = None
   var unreachable: bool = false
   // a `stop --wait` or `restart --wait` waiting for its moment, with the reply it owes
-  var stopWhenIdle: Option[Channel[Reply]] = None
-  var restartWhenClear: Option[(string, Channel[Reply])] = None
+  var stopWhenIdle: Option[Asker] = None
+  var restartWhenClear: Option[(string, Asker)] = None
   // polite mode as the user last set it by hand (amend.avin)
   var polite: Option[marshal.PoliteSetting] = None
   // the remote API while it serves (remote/server.avin)
@@ -222,23 +242,57 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         Some(x) -> x
         None -> break
       handle(m)
+      deliver()
       if finished then break
       pass()
       save()
+      deliver()
+      settle()
+      if finished then break
+
+  // Saves what the replies made tell of, and hands each to its connection to write.
+  deliver()
+    if outbox.isEmpty then return
+    save()
+    for (asker, reply) in outbox
+      if asker.tells then owed += 1
+      asker.back.send(reply)
+    outbox.clear()
+
+  // Whether the daemon has agreed to restart or stop, and does so once the replies it owes are written.
+  // It carries out no request and starts no job from then on.
+  ending() -> bool = leaving or execAfter.isDefined
+
+  // Restarts or stops the daemon where it has agreed to and owes no reply: a reply lost with it would
+  // have its client ask again for what is already done. A client that does not take its reply holds
+  // this up until `owedUntil` at the most.
+  settle()
+    if not ending() then return
+    val until = owedUntil.getOrElse(time.monotonic() + OwedLimit)
+    owedUntil = Some(until)
+    if owed > 0 and time.monotonic() < until then return
+    owedUntil = None
+    if leaving then return leave()
+    for program in execAfter.toList do become(program)
+    // it could not become the program: what it left for the next image is its own again
+    for m in leftAlone do events.send(m)
+    leftAlone.clear()
 
   handle(m: Message) = m match
-    FromClient(request, reply) -> answer(request, reply)
-    Exit(id, pid, status, cpuMs) -> exited(id, pid, status, cpuMs)
-    Tick -> tick()
+    FromClient(_, _, _) if ending() -> leftAlone += m
+    FromClient(request, reply, tells) -> answer(request, Asker(reply, tells, outbox))
+    ChildEnded -> reapEnded()
+    Gone(id, pid) -> exited(id, pid, None)
+    Tick ->
+      reapEnded()
+      tick()
     Measured(at, sizes, cpu, groups, r, disk, outside, load, ticks) ->
       measured(at, sizes, cpu, groups, r, disk)
       machine = machine.sampled(ticks)
       measuredLoad(at, load)
       measuredOutside(at, outside)
       tidyProcesses()
-    Written ->
-      for program in execAfter.toList do become(program)
-      if leaving then leave()
+    Written -> owed -= 1
     Terminate ->
       // a TERM, or the tests' watched process gone: nothing of marshal's is left running
       stopHow = "terminated"
@@ -251,8 +305,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   // ---- requests ----
 
-  answer(request: Request, reply: Channel[Reply]) -> unit = request match
-    Submit(spec) -> reply.send(submit(spec))
+  answer(request: Request, reply: Asker) -> unit = request match
+    Submit(spec, key) -> reply.send(madeBy(key).getOrElse(submit(spec, key)))
     Wait(id) -> jobs.get(id) match
       None -> reply.send(Failed(s"no job $id"))
       Some(j) ->
@@ -260,7 +314,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         else waiters.get(id) match
           Some(b) -> b += reply
           None ->
-            val b = Buffer[Channel[Reply]]()
+            val b = Buffer[Asker]()
             b += reply
             waiters(id) = b
     Find(id) -> reply.send(jobs.get(id).map(j -> Found(view(j))).getOrElse(Failed(s"no job $id")))
@@ -366,10 +420,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           )
         )
     Hello -> reply.send(Hi(reportedVersion(), process.pid()))
-    Amend(id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway) -> reply.send(
-      amendJob(self, id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway)
+    Amend(id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway, key) -> reply.send(
+      amendJob(self, id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway, key)
     )
-    Rerun(id, anyway) -> reply.send(rerunJob(self, id, anyway))
+    Rerun(id, anyway, key) -> reply.send(madeBy(key).getOrElse(rerunJob(self, id, anyway, key)))
     Polite(fraction) -> reply.send(setPolite(self, fraction))
     Kinds(owner) -> reply.send(Done(ledger.kindsText(learned, owner, settings())))
 
@@ -443,7 +497,13 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   // ---- submission ----
 
-  submit(spec: Spec) -> Reply
+  // The answer to a request to make a job whose key is `key`, where it was carried out before: the
+  // client asked again, not having had its reply. None for a new request, or one without a key.
+  madeBy(key: string) -> Option[Reply] =
+    if key.isEmpty then None else jobs.values.find(j -> j.asks.contains(key)).map(j -> Submitted(view(j)))
+
+  // Queues a job for `spec`, asked for by the request whose key is `ask` ("" for one without).
+  submit(spec: Spec, ask: string = "") -> Reply
     if spec.argv.isEmpty then return Failed("give the command after --")
     if not protocol.Levels.contains(spec.level) then return Failed(s"no level `${spec.level}`")
     if not fs.isDir(spec.dir) then return Failed(s"${spec.dir} is not a directory")
@@ -487,6 +547,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val j = Job(id, spec, log, t, spec.level, owner, description, key, resv.bytes, resv.from, dl.ms, dl.from)
     j.state = if spec.after.isEmpty then "queued" else "waiting"
     j.eligibleSince = t
+    j.asks = if ask.isEmpty then [] else [ask]
     // a job of a well-known kind is booked below its reservation (design 3.6a; `booked` asks the rest)
     j.book = bookingOf(learned, key, resv.bytes, resv.from, settings())
     jobs(id) = j
@@ -574,7 +635,6 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           slots.get.landed(j.pid)
           landingPid = j.pid
         record("started", j, facts)
-        awaitExit(j.id, j.pid)
       Err(e) ->
         if takesLanding then slots.get.releaseLanding(0)
         val _ = fs.appendText(j.log, s"marshal: could not start `${argv(0)}` in ${j.spec.dir}: ${e.message}\n")
@@ -584,16 +644,21 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // Why a job that runs again stopped last.
   lastStop(j: Job) -> string = if j.evictions > 0 and j.preemptions == 0 then "evicted" else "preempted"
 
-  // A thread that waits for job `id`'s process `pid`. A process that is not this one's child (taken
-  // over after a crash) is watched until it is gone.
-  awaitExit(id: long, pid: long)
+  // Reaps every job's process that has ended, and records each end. Only the daemon's thread does this,
+  // the thread that saves the state and restarts the daemon, so an exit status is never read and then
+  // lost to a restart: one not read yet is still there for the next image, which has the same children.
+  reapEnded()
+    for j in jobs.values.toVector
+      if alive(j.state) and j.pid > 0
+        for status in process.tryWaitPid(j.pid).ok.flatten.toList do exited(j.id, j.pid, Some(status))
+
+  // A thread that watches job `id`'s process `pid`, which is not this one's child (taken over after a
+  // crash), until it is gone.
+  awaitGone(id: long, pid: long)
     val events = self.events
     spawn(() ->
-      process.waitPidCpu(pid) match
-        Ok((status, cpu)) -> events.send(Exit(id, pid, Ok(status), cpu.total.toMillis))
-        Err(e) ->
-          while takeslot.alive(pid) do threads.sleep(millis(1000))
-          events.send(Exit(id, pid, Err(e), -1)))
+      while takeslot.alive(pid) do threads.sleep(millis(1000))
+      events.send(Gone(id, pid)))
 
   // Ends running job `j` for `why` (`preempted`, `evicted`, `killed`): SIGTERM to its whole tree, and
   // SIGKILL to what is left after `graceMs`. Its process's end is what moves it on (`exited`).
@@ -658,17 +723,18 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       j.stopWhy = if j.stopWhy == learn.Preempted or j.stopWhy == learn.Evicted then learn.Killed else j.stopWhy
       if j.stopWhy == learn.Killed then markKill(j, cause, byPid)
 
-  exited(id: long, pid: long, status: Result[ExitStatus, IoError], cpuMs: long)
+  // Records that job `id`'s process `pid` ended with `status`, None where it cannot be known.
+  exited(id: long, pid: long, status: Option[ExitStatus])
     val j = jobs.get(id) match
       Some(x) if x.pid == pid and alive(x.state) -> x
       _ -> return
     val ranMs = now() - j.startedAt
     if j.measured > 0 then returning = returning ++ [(now(), j.measured)]
     val (how, code) = status match
-      Err(_) -> ("lost", long(0))
-      Ok(ExitStatus.Exited(c)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Exited, long(c))
-      Ok(ExitStatus.Signalled(s)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Signalled, long(s))
-      Ok(ExitStatus.TimedOut) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Signalled, long(0))
+      None -> ("lost", long(0))
+      Some(ExitStatus.Exited(c)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Exited, long(c))
+      Some(ExitStatus.Signalled(s)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Signalled, long(s))
+      Some(ExitStatus.TimedOut) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Signalled, long(0))
     teach(j, how, code, ranMs)
     if how == learn.Preempted
       j.preemptions += 1
@@ -972,7 +1038,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
             changed = true
           None -> ()
 
-  holdsAll() -> bool = paused or stopWhenIdle.isDefined or restartWhenClear.isDefined
+  holdsAll() -> bool = paused or stopWhenIdle.isDefined or restartWhenClear.isDefined or ending()
 
   // The running jobs as the scheduler sees them, take-slot's live runs among them.
   schedRunningAll() -> Vector[sched.Running]
@@ -1220,13 +1286,16 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           blockerOwner = sj.owner
 
   // A `stop --wait` once nothing runs, and a `restart --wait` once no critical or exclusive job runs.
+  // One at a time: the other's client asks the next image, or finds the daemon stopped.
   checkMoments()
+    if ending() then return
     for reply in stopWhenIdle.toList
       if not jobs.values.exists(j -> alive(j.state))
         stopWhenIdle = None
         reply.send(Done("marshal: the daemon has stopped"))
         stopHow = "stop --wait"
         leaving = true
+        return
     for (program, reply) in restartWhenClear.toList
       if not jobs.values.exists(j -> alive(j.state) and (j.level == "critical" or j.spec.exclusive))
         restartWhenClear = None
@@ -1383,7 +1452,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       if j.pid <= 0 or (not mine and not takeslot.alive(j.pid))
         finish(j, "lost", 0)
         continue
-      awaitExit(j.id, j.pid)
+      process.tryWaitPid(j.pid) match
+        Ok(None) -> ()
+        Ok(ended) ->
+          exited(j.id, j.pid, ended)
+          continue
+        Err(_) -> awaitGone(j.id, j.pid)
       // a stop under way when the daemon went is carried through again
       if j.state == "stopping"
         val why = j.stopWhy
@@ -1450,8 +1524,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 // The daemon's reply to `request`, asked as a client asks it; None where the daemon has stopped.
 asked(events: Channel[Message], request: Request) -> Option[Reply]
   val back = Channel[Reply](1)
-  events.send(FromClient(request, back))
+  events.send(FromClient(request, back, false))
   back.receive()
+
+// For the tests: `$MARSHAL_TEST_REPLY_DELAY_MS` holds back the writing of a submission's reply that long.
+private delayReply(reply: Reply) = reply match
+  Submitted(_, _) ->
+    for ms in process.env("MARSHAL_TEST_REPLY_DELAY_MS").flatMap(t -> t.toLongOption).toList
+      threads.sleep(millis(ms))
+  _ -> ()
 
 // Serves one client: each request line is handed to the daemon's thread and its reply written back.
 // A client that goes away only ends this thread.
@@ -1467,6 +1548,7 @@ connection(conn: UnixStream, events: Channel[Message])
         events.send(FromClient(r, back))
         back.receive().getOrElse(Failed("the daemon has stopped"))
       Err(e) -> Failed(s"not a request: $e")
+    delayReply(reply)
     val wrote = conn.writeText(protocol.replyLine(reply) + "\n")
     if request.isOk then events.send(Written)
     if wrote.isErr then break
@@ -1552,6 +1634,14 @@ run(home: string, resumed: bool = false) -> int
       term.wait()
       events.send(Terminate))
     Err(e) -> eprintln(s"marshal: cannot watch TERM: ${e.message}")
+  // a child that ended before this is watched for is found at the first tick
+  signal.watch(signal.Child) match
+    Ok(ended) -> spawn(() ->
+      loop
+        ended.wait()
+        events.send(ChildEnded)
+      ())
+    Err(e) -> eprintln(s"marshal: cannot watch for ended jobs, and looks every ${TickMs}ms: ${e.message}")
   spawn(() ->
     loop
       threads.sleep(millis(TickMs))

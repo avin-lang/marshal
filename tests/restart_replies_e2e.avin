@@ -1,0 +1,202 @@
+module tests
+
+// A request is carried out once, whatever happens to its reply (design I13), end to end: a daemon
+// becomes its new image, or stops, only once the replies it owes are written; a client that does not
+// read its reply holds that up for a moment only, and one that waits for a job not at all; and a
+// submission repeated after a crash is answered with the job it made. A daemon started with
+// `$MARSHAL_TEST_REPLY_DELAY_MS` takes that long to write the reply to a submission.
+import avin.fs
+import avin.net.UnixStream
+import avin.process
+import avin.threads
+import avin.threads.{Atomic, spawn}
+import avin.time
+import avin.time.millis
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{Reply, Request, Spec}
+
+private val SlowReplies: Vector[(string, string)] = [("MARSHAL_TEST_REPLY_DELAY_MS", "1500")]
+
+// The ids of the jobs of `home` ever submitted with `description`.
+private idsOf(home: string, description: string) -> Vector[long] =
+  named(home, "submitted").filter(
+    e -> e.get("description").flatMap(v -> v.asString) == Some(description)
+  ).map(e -> e("id").asLong.get)
+
+@test("replies: a submission whose reply is not written yet when the daemon restarts makes one job")
+restartWritesWhatItOwes()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(mWith(home, SlowReplies, "pause").code, 0)
+  val asked = spawn(() -> m(home, "submit", "--mem", "1G", "--description", "once", "--", "true"))
+  assert(within(10000, () -> idsOf(home, "once").nonEmpty), "it is submitted")
+  val r = m(home, "restart")
+  assert(r.code == 0, r.out)
+  val said = asked.join()
+  assert(said.code == 0, said.out)
+  assertEq(idsOf(home, "once"), [idIn(said.out)])
+
+@test("replies: through repeated restarts under many clients each submission makes one job, which ends as it exits")
+restartsUnderSubmissions()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "ls").code, 0)
+  val over: Atomic[bool] = Atomic(false)
+  val clients = (0 ..< 8).toVector.map(n -> spawn(() ->
+    var made: Vector[(string, Ran)] = []
+    while not over.load()
+      val name = s"client $n job ${made.length}"
+      made = made :+ (name, m(home, "submit", "--mem", "10M", "--description", name, "--", "sh", "-c", "exit 3"))
+    made))
+  for _ in 0 ..< 12
+    val r = m(home, "restart")
+    assert(r.code == 0, r.out)
+  over.store(true)
+  val made = clients.flatMap(c -> c.join())
+  for (name, r) in made do assert(r.code == 0, s"$name: ${r.out}")
+  val submissions = named(home, "submitted").map(e -> (e("description").asString.get, e("id").asLong.get))
+  assertEq(submissions.sorted, made.map(p -> (p.0, idIn(p.1.out))).sorted)
+  // once the last has ended, no job is left
+  assert(within(20000, () -> overview(home).running + overview(home).queued == 0), m(home, "ls").out)
+  assertEq(named(home, "lost").length, 0)
+  val ends = named(home, "finished")
+  assertEq(ends.length, made.length)
+  assertEq(ends.filter(e -> e("code").asLong != Some(long(3))), [])
+
+// A connection to `home`'s daemon.
+private connected(home: string) -> UnixStream = UnixStream.connect(home + "/sock").ok.get
+
+// The reply of `home`'s daemon to `request`, on a connection of its own.
+private replyTo(home: string, request: Request) -> Reply
+  val c = connected(home)
+  c.writeText(protocol.requestLine(request) + "\n").ok.get
+  val reply = protocol.replyOf(c.readLine().ok.flatten.get).ok.get
+  val _ = c.close()
+  reply
+
+// The id of the job `reply` says was made.
+private madeId(reply: Reply) -> long = reply match
+  Reply.Submitted(j, _) -> j.id
+  other -> fail(s"not submitted: $other")
+
+@test("replies: a submission whose reply is not written yet when the daemon stops makes one job")
+stopWritesWhatItOwes()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(mWith(home, SlowReplies, "ls").code, 0)
+  val asked = spawn(() -> m(home, "submit", "--low", "--mem", "9G", "--description", "once", "--", "true"))
+  assert(within(10000, () -> idsOf(home, "once").nonEmpty), "it is submitted")
+  assert(within(10000, () -> named(home, "finished").nonEmpty), "it ends")
+  val r = m(home, "stop")
+  assert(r.code == 0, r.out)
+  val said = asked.join()
+  assert(said.code == 0, said.out)
+  assertEq(idsOf(home, "once"), [idIn(said.out)])
+
+@test("replies: a client that does not read its reply holds a restart up for seconds, and is then cut off")
+unreadReplyIsBounded()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "pause").code, 0)
+  // a listing larger than a socket holds
+  for _ in 0 ..< 20 do submitted(home, "--mem", "1G", "--", "echo", "x" repeat 20000)
+  val c = connected(home)
+  c.writeText(protocol.requestLine(Request.Ls) + "\n").ok.get
+  threads.sleep(millis(500))
+  val began = time.monotonic()
+  val r = m(home, "restart")
+  val took = (time.monotonic() - began).toMillis
+  assert(r.code == 0, r.out)
+  assert(4000 <= took <= 14000, s"it took ${took}ms")
+  assert(protocol.replyOf(c.readLine().ok.flatten.getOrElse("")).isErr, "its reply was cut")
+  assertEq(m(home, "ls").code, 0)
+
+@test("replies: a client slow to read a long reply gets it whole through a restart")
+slowReaderGetsItsReply()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "pause").code, 0)
+  for _ in 0 ..< 20 do submitted(home, "--mem", "1G", "--", "echo", "x" repeat 20000)
+  val c = connected(home)
+  c.writeText(protocol.requestLine(Request.Ls) + "\n").ok.get
+  threads.sleep(millis(500))
+  val restarted = spawn(() -> m(home, "restart"))
+  threads.sleep(millis(1000))
+  protocol.replyOf(c.readLine().ok.flatten.getOrElse("")).ok match
+    Some(Reply.Listing(jobs, _)) -> assertEq(jobs.length, 20)
+    other -> fail(s"not a listing: $other")
+  assertEq(restarted.join().code, 0)
+
+@test("replies: wait and stop --wait hold no restart up, and go on across it")
+longRequestsHoldNothingUp()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "1G", "--", "sh", "-c", s"while [ ! -f $home/go ]; do sleep 0.1; done; exit 7")
+  assert(reaches(home, id, "running"), "the job runs")
+  val waiting = spawn(() -> m(home, "wait", id.toString))
+  val stopping = spawn(() -> m(home, "stop", "--wait"))
+  threads.sleep(millis(1000))
+  val began = time.monotonic()
+  val r = m(home, "restart")
+  assert(r.code == 0, r.out)
+  assert((time.monotonic() - began).toMillis < 4000, "no reply was waited for")
+  fs.writeText(home + "/go", "").ok.get
+  val stopped = stopping.join()
+  assert(stopped.code == 0, stopped.out)
+  assert(stopped.out.contains("the daemon has stopped"), stopped.out)
+  // its reply came before the daemon stopped, or from the daemon it started then
+  assertEq(waiting.join().code, 7)
+  assertEq(idsOf(home, view(home, id).description), [id])
+
+@test("replies: requests that come while a restart waits for a reply are answered if the restart then fails")
+failedRestartAnswersThem()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(mWith(home, SlowReplies, "pause").code, 0)
+  val first = spawn(() -> m(home, "submit", "--mem", "1G", "--description", "first", "--", "true"))
+  assert(within(10000, () -> idsOf(home, "first").nonEmpty), "it is submitted")
+  replyTo(home, Request.Restart(home + "/no-such-program")) match
+    Reply.Done(_) -> ()
+    other -> fail(s"it does not agree: $other")
+  val second = madeId(replyTo(home, Request.Submit(Spec(["true"], home, description = "second"))))
+  assertEq(first.join().code, 0)
+  assertEq(idsOf(home, "second"), [second])
+  assertEq(named(home, "daemon_started").length, 1)
+
+@test("replies: a job made just before the daemon is killed is answered with, not made again")
+askedAgainAfterCrash()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(mWith(home, SlowReplies, "pause").code, 0)
+  val pid = fs.readText(home + "/daemon.pid").ok.get.trim.toLong
+  val asked = spawn(() -> m(home, "submit", "--mem", "1G", "--description", "once", "--", "true"))
+  assert(within(10000, () -> fs.readText(home + "/state.v7.json").getOrElse("").contains("\"once\"")), "it is saved")
+  assert(process.signal(pid, 9).isOk)
+  val said = asked.join()
+  assert(said.code == 0, said.out)
+  assertEq(idsOf(home, "once"), [idIn(said.out)])
+
+@test("replies: a submission, rerun or amendment asked again by its key is carried out once; without a key, each time")
+keysAnswerOnce()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "pause").code, 0)
+  val spec = Spec(["true"], home, mem = 1000000)
+  val id = madeId(replyTo(home, Request.Submit(spec, "k1")))
+  assertEq(madeId(replyTo(home, Request.Submit(spec, "k1"))), id)
+  assert(madeId(replyTo(home, Request.Submit(spec, "k2"))) != id, "another key, another job")
+  assert(madeId(replyTo(home, Request.Submit(spec))) != madeId(replyTo(home, Request.Submit(spec))), "no key")
+  val before = view(home, id).deadlineMs
+  val more = Request.Amend(id, deadlineMs = 60000, deadlineAdd = true, key = "k3")
+  for _ in 0 ..< 2 do replyTo(home, more) match
+    Reply.Done(_) -> ()
+    other -> fail(s"not amended: $other")
+  assertEq(view(home, id).deadlineMs, before + 60000)
+  assertEq(m(home, "restart").code, 0)
+  val _ = replyTo(home, more)
+  assertEq(view(home, id).deadlineMs, before + 60000)
+  assertEq(madeId(replyTo(home, Request.Submit(spec, "k1"))), id)
+  assertEq(m(home, "kill", id.toString).code, 0)
+  val again = madeId(replyTo(home, Request.Rerun(id, key = "k4")))
+  assert(again != id, "a new job")
+  assertEq(madeId(replyTo(home, Request.Rerun(id, key = "k4"))), again)
