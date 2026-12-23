@@ -426,7 +426,8 @@ file directly, on a running or an ended job, with no daemon needed.
 | `--last <n>` | search only the last `n` lines |
 
 `grep` exits 0 when a line matched, 1 when none did, 2 on an error. `--` ends the options, for a
-pattern that begins with `-`.
+pattern that begins with `-`. Patterns are extended: write `a|b`, not `a\|b`. A search that finds
+nothing with an operator escaped that way says so in one line on standard error.
 
 ## Records: history, stats, kinds
 
@@ -532,7 +533,10 @@ passes; `--follow` goes on until killed. `--since` looks back from a job id, a t
 `marshal top` is the live view for people: meters for the memory counted, reserved and available on
 the machine, the jobs, and the selected job's log. `h` lists its keys: the arrows, PgUp/PgDn and
 Home/End select a job; Enter or `l` opens its log; `k` kills it (after asking); `p` holds or
-releases it; `f` and `o` filter by state and owner; `q` quits. Every action has a plain-letter key,
+releases it; `+` adds 30 minutes to its deadline, and `d` asks how much to add (`45` or `45m`, `2h`,
+`90s`); `f` and `o` filter by state and owner; `q` quits. The DEADLINE column is the time a running
+job has left. While the highlight is hidden, `+` only shows it, so press it again. A job already
+being stopped at its deadline takes no more time, and marshal says so. Every action has a letter key,
 so it works over ssh and inside tmux: the arrows are read in both the CSI and the SS3 form, a lone
 Esc is taken after 50ms (tmux's `escape-time`), a resize redraws at the new size, and Ctrl-C,
 SIGTERM and a dropped ssh session (SIGHUP) all put the terminal back.
