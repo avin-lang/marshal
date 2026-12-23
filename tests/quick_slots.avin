@@ -1,0 +1,318 @@
+module tests
+
+// The quick slots (sched/slots.avin) without a daemon: at most two quick jobs run at once, one beyond
+// waits as if it were not there, the owners take turns after one whose room is nominated, and what the
+// WHY, `status`, config.json and the audit make of it.
+import avin.random.Random
+import dev.avinlang.marshal
+import dev.avinlang.marshal.audit
+import dev.avinlang.marshal.cli
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.protocol.StatusView
+import dev.avinlang.marshal.sched
+
+import dev.avinlang.marshal.sched.{
+  Job, Running, Reading, Config, Action, Level, Nomination, Reservation
+}
+
+import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Unnominate}
+import dev.avinlang.marshal.sched.{Low, Normal, Urgent, Critical, PressureNormal}
+
+private val qsG: long = 1073741824
+
+private val qsCfg: Config = Config(56 * qsG)
+
+private qsJob(
+    id: long,
+    resvG: long,
+    level: Level = Normal,
+    owner: string = "",
+    since: long = 0,
+) -> Job =
+  Job(id, id, level, resvG * qsG, since, owner = owner)
+
+private qsQuick(
+    id: long,
+    resvG: long = 1,
+    level: Level = Normal,
+    owner: string = "",
+    since: long = 0,
+) -> Job =
+  Job(id, id, level, resvG * qsG, since, owner = owner, quick = true)
+
+private qsRun(
+    j: Job,
+    at: long = 0,
+    borrower: bool = false,
+) -> Running = Running(j, at, j.resv, borrower, peak = j.resv)
+
+private qsPass(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    noms: Vector[Nomination] = [],
+    cfg: Config = qsCfg,
+    reservation: Option[Reservation] = None,
+) -> Vector[Action] =
+  sched.decide(jobs, running, noms, Reading(PressureNormal, 100 * qsG), cfg, 1000, 0, reservation)
+
+@test("quick slots: two run at once, over all owners and levels; the rest wait")
+qsTwo()
+  val line = [
+    qsQuick(1, owner = "a"),
+    qsQuick(2, owner = "b"),
+    qsQuick(3, level = Urgent, owner = "c"),
+  ]
+  assertEq(qsPass(line, []), [Start(3, false), Start(1, false)])
+  assertEq(qsPass(line, [qsRun(qsQuick(8, level = Low))]), [Start(3, false)])
+  assertEq(qsPass(line, [qsRun(qsQuick(8)), qsRun(qsQuick(9))]), [])
+  // one being stopped still runs
+  val stopping = Running(qsQuick(9), 0, qsG, false, stopping = true)
+  assertEq(qsPass(line, [qsRun(qsQuick(8)), stopping]), [])
+
+@test("quick slots: the limit is the config's")
+qsLimit()
+  val line = (1..5).map(i -> qsQuick(long(i))).toVector
+  for n in 1..5 do assertEq(
+    qsPass(line, [], cfg = Config(56 * qsG, quickSlots = long(n))).length,
+    n,
+  )
+
+@test(
+  "quick slots: with more running than there are slots, none starts until fewer than the limit run"
+)
+qsOver()
+  val running = [qsRun(qsQuick(7)), qsRun(qsQuick(8)), qsRun(qsQuick(9))]
+  assertEq(qsPass([qsQuick(10)], running), [])
+  assertEq(qsPass([qsQuick(10)], running.take(2)), [])
+  assertEq(qsPass([qsQuick(10)], running.take(1)), [Start(10, false)])
+
+@test(
+  "quick slots: a quick job waiting for one holds nothing back, and the jobs after it are no borrowers"
+)
+qsHoldsNothing()
+  val full = [qsRun(qsQuick(8)), qsRun(qsQuick(9))]
+  val jobs = [qsQuick(1, 50, Critical), qsJob(2, 20), qsJob(3, 20, Low)]
+  assertEq(qsPass(jobs, full), [Start(2, false), Start(3, false)])
+  // so too where the last slot goes in this pass
+  val filling = [qsQuick(1), qsQuick(2, 40), qsJob(3, 50, Low)]
+  assertEq(qsPass(filling, [qsRun(qsQuick(9))]), [Start(1, false), Start(3, false)])
+
+@test("quick slots: a quick job waiting for one preempts nothing, and a room it had goes at once")
+qsNoPreemption()
+  val borrower = qsRun(qsJob(5, 50), 500, true)
+  val big = qsQuick(1, 30)
+  // with a slot free it would stop the borrower
+  assert(qsPass([big], [borrower, qsRun(qsQuick(8))]) contains Preempt(5, 1), "it may with a slot")
+  val full = [borrower, qsRun(qsQuick(8)), qsRun(qsQuick(9))]
+  assertEq(qsPass([big], full), [])
+  // the room it had nominated goes, and the job after it takes it in the same pass
+  val acts = qsPass(
+    [big, qsJob(2, 40)],
+    [qsRun(qsQuick(8)), qsRun(qsQuick(9))],
+    [Nomination(1, 30 * qsG)],
+  )
+  assertEq(acts, [Unnominate(1), Start(2, false)])
+
+@test(
+  "quick slots: one that borrowers stop for goes first, though its owner has one running and another's waits"
+)
+qsNominatedFirst()
+  val quick = qsQuick(1, 30, owner = "a")
+  val others = [qsQuick(2, owner = "b"), qsQuick(3, owner = "a")]
+  val busy = qsRun(qsQuick(8, owner = "a"))
+  val stopping = Running(qsJob(5, 50), 500, 50 * qsG, true, stopping = true)
+  val noms = [Nomination(1, 30 * qsG)]
+  // its room is kept from the others while they stop, and then it takes the slot
+  assertEq(qsPass([quick] ++ others, [stopping, busy], noms), [])
+  assertEq(qsPass([quick] ++ others, [busy], noms), [Start(1, false)])
+  // without the room nominated, the other owner has its turn
+  assertEq(qsPass([quick] ++ others, [busy]), [Start(2, false)])
+
+@test(
+  "quick slots: owners take turns: a freed slot goes to one with none running, and a level still comes first"
+)
+qsTurns()
+  val many = [qsQuick(1, owner = "a"), qsQuick(2, owner = "a"), qsQuick(3, owner = "a")]
+  val order = (jobs: Vector[Job], running: Vector[Running]) ->
+    sched.passOrder(jobs, [], [], running).map(j -> j.id)
+  val line = many ++ [qsQuick(4, owner = "b"), qsQuick(5, owner = "b")]
+  assertEq(order(line, []), [1, 4, 2, 5, 3])
+  assertEq(qsPass(line, []), [Start(1, false), Start(4, false)])
+  assertEq(order(line, [qsRun(qsQuick(9, owner = "a"))]), [4, 1, 5, 2, 3])
+  assertEq(qsPass(line, [qsRun(qsQuick(9, owner = "a"))]), [Start(4, false)])
+  assertEq(
+    order(many ++ [qsQuick(4, level = Low, owner = "b")], [qsRun(qsQuick(9, owner = "a"))]),
+    [1, 2, 3, 4],
+  )
+  // running jobs that are not quick count for nothing
+  assertEq(order(line, [qsRun(qsJob(9, 1, owner = "a"))]), [1, 4, 2, 5, 3])
+
+@test("quick slots: a reservation keeps no room for its owner's quick jobs that wait for a slot")
+qsReservation()
+  val full = [qsRun(qsQuick(8)), qsRun(qsQuick(9))]
+  val jobs = [qsQuick(1, 30, owner = "rel"), qsJob(2, 45, owner = "dev")]
+  val whole = Some(Reservation("rel", 0))
+  assertEq(qsPass(jobs, full, reservation = whole), [Start(2, true)])
+  // it borrows a share the owner's waiting quick job does not use
+  assertEq(
+    qsPass(jobs, full, reservation = Some(Reservation("rel", 0, 30 * qsG))),
+    [Start(2, true)],
+  )
+  // with a slot free the owner's quick job is first, and the other waits only for it to end
+  assertEq(
+    qsPass(jobs, full.take(1), reservation = whole),
+    [Start(1, false), Nominate(2, 45 * qsG)],
+  )
+
+@test(
+  "quick slots: whatever waits and runs, no more than the limit start, and with none free a pass goes as if no quick job waited"
+)
+qsProperty()
+  val r = Random(20261223)
+  for step in 1..3000
+    val level = () -> [Low, Normal, Urgent, Critical](r.nextInt(4))
+    val owner = () -> ["a", "b", "rel"](r.nextInt(3))
+    val some = (id: long) ->
+      if r.nextInt(2) == 0 then qsQuick(
+        id,
+        long(1 + r.nextInt(20)),
+        level(),
+        owner(),
+        long(r.nextInt(900)),
+      )
+      else qsJob(id, long(1 + r.nextInt(50)), level(), owner(), long(r.nextInt(900)))
+    val waiting = (1..(1 + r.nextInt(7))).map(i -> some(long(i))).toVector
+    val running = (11..(11 + r.nextInt(5))).map(i ->
+      val j = some(long(i))
+      qsRun(j, long(r.nextInt(900)), not j.quick and r.nextInt(2) == 0)).toVector
+    val noms = waiting.take(r.nextInt(3)).map(j -> Nomination(j.id, j.resv))
+    val slots = 1 + r.nextInt(3)
+    val cfg = Config(56 * qsG, quickSlots = long(slots))
+    val reservation = if r.nextInt(3) > 0 then None
+    else Some(Reservation("rel", long(r.nextInt(900)), long(r.nextInt(30)) * qsG))
+    val acts = qsPass(waiting, running, noms, cfg, reservation)
+    val quick = waiting.filter(j -> j.quick).map(j -> j.id)
+    val busy = running.count(x -> x.job.quick)
+    val started = acts.count(a -> a match
+      Start(id, _) -> quick contains id
+      _ -> false)
+    val shown = s"step $step: $slots slots, $busy busy, $waiting beside $running: $acts"
+    assert(started == 0 or busy + started <= slots, shown)
+    if busy >= slots
+      val rest = acts.filter(a -> a match
+        Unnominate(id) -> not (quick contains id)
+        _ -> true)
+      val without = qsPass(
+        waiting.filter(j -> not j.quick),
+        running,
+        noms.filter(n -> not (quick contains n.id)),
+        cfg,
+        reservation,
+      )
+      assertEq(rest, without, shown)
+
+@test("quick slots: the WHY says the slots are taken, by their number, and is a kind of its own")
+qsWhy()
+  val runs = [qsRun(qsQuick(7)), qsRun(qsQuick(8)), qsRun(qsQuick(9))]
+  val why = (n: int, slots: long) ->
+    daemon.slotWhy(runs.take(n), Config(56 * qsG, quickSlots = slots))
+  assertEq(why(2, 2), "both quick slots are taken")
+  assertEq(why(3, 2), "both quick slots are taken")
+  assertEq(why(1, 1), "the quick slot is taken")
+  assertEq(why(3, 3), "all 3 quick slots are taken")
+  assertEq(why(1, 2), "")
+  for w in [why(2, 2), why(1, 1), why(3, 3)] do assertEq(daemon.whyKind(w), "quick slots")
+  assertEq(daemon.whyKind("nominated (after quick #32, at most 2m)"), "nominated")
+  // it is said before what else would hold it, and after a hold of its own
+  val full = why(2, 2)
+  val said = (state: string) -> daemon.whyOf(
+    qsQuick(1, 55),
+    state,
+    None,
+    false,
+    Reading(PressureNormal, 0),
+    runs.take(2),
+    [],
+    None,
+    qsCfg,
+    None,
+    None,
+    slots = full,
+  )
+  assertEq(said("queued"), full)
+  assertEq(said("held"), "held")
+
+@test("quick slots: quick_slots in config.json is a whole number of at least 1, by default 2")
+qsConfig()
+  assertEq(marshal.readConfig("{}", 0).ok.get.quickSlots, 2)
+  assertEq(marshal.readConfig("{\"quick_slots\": 1}", 0).ok.get.quickSlots, 1)
+  assertEq(marshal.readConfig("{\"quick_slots\": 5}", 0).ok.get.quickSlots, 5)
+  for bad in ["0", "-1", "1.5", "\"2\"", "null", "true"]
+    assertEq(
+      marshal.readConfig(s"{\"quick_slots\": $bad}", 0).err,
+      Some("config.json: `quick_slots` is a whole number of quick jobs, at least 1"),
+      bad,
+    )
+
+@test(
+  "quick slots: status gives those taken and the quick jobs waiting, and nothing where there are none"
+)
+qsStatus()
+  val shown = (running: int, slots: long, waiting: int) -> cli.statusText(
+    StatusView(
+      "0.6.0",
+      1,
+      10 * qsG,
+      0,
+      0,
+      0,
+      0,
+      "normal",
+      18 * qsG,
+      0,
+      "process-group",
+      false,
+      None,
+      [],
+      running,
+      waiting,
+      quickRunning = running,
+      quickSlots = slots,
+      quickWaiting = waiting,
+    )
+  )
+  assert(shown(2, 2, 5).lines.toVector contains "quick: 2 of 2, 5 waiting", shown(2, 2, 5))
+  assert(not (shown(0, 2, 0) contains "quick:"), "no quick jobs")
+  assert(not (shown(0, 0, 0) contains "quick:"), "a daemon that says nothing of slots")
+
+@test(
+  "quick slots: audit explains a start past a quick job that waited for a slot, and owners taking turns"
+)
+qsAudit()
+  val quick = (owner: string) -> s",\"quick\":true,\"owner\":\"$owner\""
+  val start = (id: long, level: string, free: int, extra: string) ->
+    facted(1002, id, level, 1, 10, 0, 100, extra = s",\"quick_free\":$free$extra")
+  val higher = (free: int) -> auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "urgent", 1, quick("a")),
+      au(1000, "submitted", 2, "queued", "normal", 1),
+      start(2, "normal", free, ""),
+    ]
+  )
+  assertEq(
+    higher(0).inversions.toVector.map(i -> (i.fit, i.because)),
+    [("not fitted", "quick slots")],
+  )
+  assert(audit.text(higher(-1)) contains "quick slots 1", audit.text(higher(-1)))
+  assertEq(higher(1).orderProblems(), 1, "with a slot free it is a problem")
+  // of one level
+  val same = (free: int, extra: string) -> auditOf(
+    [
+      au(1000, "submitted", 1, "queued", "normal", 1, quick("a")),
+      au(1000, "submitted", 2, "queued", "normal", 1, extra),
+      start(2, "normal", free, extra),
+    ]
+  ).jumps.toVector.map(x -> x.reason)
+  assertEq(same(0, ""), ["quick"])
+  assertEq(same(1, quick("b")), ["quick"])
+  assertEq(same(1, quick("a")), ["unexplained"])

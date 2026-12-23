@@ -31,9 +31,13 @@ module dev.avinlang.marshal.learn
 // - runs: how many counted runs it has had;
 // - overrunMs: the deadline the latest timeout hit since the last success, 0 for none;
 // - avgs: each counted run's average use (its measured memory over its run time), where measured,
-//   which with the peaks books a job of a well-known kind (`booking`).
+//   which with the peaks books a job of a well-known kind (`booking`);
+// - shorts: while the key has no peaks, each short run's measured peak, 0 for one that ended before
+//   it could be measured. `ShortRuns` of them teach a reservation (`reservation`).
 //
-// A run counts when it ended by exiting, at any status, after at least `CountedMs`.
+// A run counts when it ended by exiting, at any status, after at least `CountedMs`. One that exited 0
+// sooner is a short run (`short`): it teaches its memory and nothing else, and only until the key has
+// a peak. From then on it teaches only a peak above the reservation.
 //
 // The record is kept in a file of version 7 (`encodeLearned`), under its own name, so no file of an
 // earlier marshal is ever read: without one, learning starts empty (`openLearned`).
@@ -58,6 +62,20 @@ val Window: int = 10
 // How long a run that exits must have run to count.
 val CountedMs: long = 10000
 
+// How long a run may last without a measurement and still be taken to have ended before the first
+// one: two of the daemon's measuring intervals. A longer run nobody measured is one marshal could
+// not measure, which says nothing of its size.
+val UnseenMs: long = 4000
+
+// The recent short runs that teach a key without peaks a reservation: as many as make a kind well
+// known (`KnownRuns`), since one that ended unmeasured says little on its own.
+val ShortRuns: int = 5
+
+// What a key reserves whose short runs were never measured using more: what one measured run of next
+// to nothing teaches (`fromPeaks`), and the least a settled job holds. A later run that does grow is
+// charged what it measures, and its peak replaces this.
+val ShortBytes: long = Gibi
+
 // The step reservations are rounded up to.
 val ReservationStep: long = 256 * Mebi
 
@@ -72,7 +90,8 @@ data KeyRecord(
     durations: Vector[long] = [],
     runs: long = 0,
     overrunMs: long = 0,
-    avgs: Vector[long] = []
+    avgs: Vector[long] = [],
+    shorts: Vector[long] = [],
 )
 
 val NoRecord: KeyRecord = KeyRecord()
@@ -194,6 +213,13 @@ data Ending(how: string, code: long, ranMs: long, peak: long, cores: long = -1, 
 // Whether `end` counts: it exited, at any status, after at least `CountedMs`.
 counts(end: Ending) -> bool = end.how == Exited and end.ranMs >= CountedMs
 
+// Whether `end` is a short run: it exited 0 too soon to count, and was measured or ended before it
+// could be.
+short(end: Ending) -> bool =
+  end.how == Exited and end.code == 0 and end.ranMs < CountedMs and (
+    end.peak > 0 or end.ranMs < UnseenMs
+  )
+
 // `learned` with the run that ended as `end` recorded under `key`, and under no other key.
 recorded(learned: Learned, key: string, end: Ending, s: Settings) -> Learned =
   learned.updated(key, taught(learned, key, end, s))
@@ -204,24 +230,46 @@ private taught(learned: Learned, key: string, end: Ending, s: Settings) -> KeyRe
   if counts(end)
     val ok = end.code == 0
     return KeyRecord(
-      if end.peak > 0 then kept(r.peaks :+ end.peak) else r.peaks,
+      if end.peak > 0 then peaksWith(r, end.peak) else r.peaks,
       if end.cores >= 0 then kept(r.cores :+ end.cores) else r.cores,
       if ok then kept(r.durations :+ end.ranMs) else r.durations,
       r.runs + 1,
       if ok then 0 else r.overrunMs,
-      if end.avg > 0 then kept(r.avgs :+ end.avg) else r.avgs
+      if end.avg > 0 then kept(r.avgs :+ end.avg) else r.avgs,
+      if end.peak > 0 then [] else r.shorts,
+    )
+  val above = end.peak > 0 and end.peak > reservation(learned, key, s).bytes
+  if short(end)
+    val first = r.peaks.isEmpty
+    return KeyRecord(
+      if above and not first then peaksWith(r, end.peak) else r.peaks,
+      r.cores,
+      r.durations,
+      r.runs,
+      r.overrunMs,
+      r.avgs,
+      if first then kept(r.shorts :+ end.peak) else r.shorts,
     )
   if not LowerBoundEndings.contains(end.how) then return r
-  val above = end.peak > 0 and end.peak > reservation(learned, key, s).bytes
   val hit = if end.deadlineMs > 0 then end.deadlineMs else end.ranMs
   KeyRecord(
-    if above then kept(r.peaks :+ end.peak) else r.peaks,
+    if above then peaksWith(r, end.peak) else r.peaks,
     r.cores,
     r.durations,
     r.runs,
     if end.how == TimedOut and hit > r.overrunMs then hit else r.overrunMs,
-    r.avgs
+    r.avgs,
+    if above then [] else r.shorts,
   )
+
+// The peaks of `r` with `peak` added. The first peak of a key replaces its short runs, but not a
+// recent one measured using more: that one stays, as a peak before it.
+private peaksWith(r: KeyRecord, peak: long) -> Vector[long]
+  val high = highestShort(r)
+  kept(if high > peak then r.peaks ++ [high, peak] else r.peaks :+ peak)
+
+// The highest measured peak of `r`'s recent short runs, 0 where none was measured.
+private highestShort(r: KeyRecord) -> long = if r.shorts.isEmpty then 0 else recent(r.shorts).max
 
 private kept(xs: Vector[long]) -> Vector[long] = xs.takeRight(Kept)
 
@@ -235,14 +283,29 @@ val FromDefault: string = "default"
 // A key's reservation in bytes, and where it came from (`FromOwn`, `FromFamily`, `FromDefault`).
 data Reservation(bytes: long, from: string)
 
-// What a job of `key` reserves: from the key's own recent peaks (`fromPeaks`); for a kind with none
-// of its own, from the highest recent peak of its family (`familyOf`) with the margin of a trusted
-// high end (`fromHigh`); otherwise `defaultMem`. Rounded up to `ReservationStep` and capped at the
-// budget. A given `--mem` replaces it, which is the caller's to apply.
+// What a job of `key` reserves: from the key's own recent peaks (`fromPeaks`); for a key with none,
+// from `ShortRuns` or more short runs, `ShortBytes` (never more than `defaultMem`); for a kind with
+// neither, from the highest recent peak of its family (`familyOf`) with the margin of a trusted high
+// end (`fromHigh`); otherwise `defaultMem`. A recent short run measured using much raises any of the
+// last three, however few there are. Rounded up to `ReservationStep` and capped at the budget. A
+// given `--mem` replaces it, which is the caller's to apply.
 reservation(learned: Learned, key: string, s: Settings) -> Reservation
-  val own = recent(learned.get(key).getOrElse(NoRecord).peaks)
+  val r = learned.get(key).getOrElse(NoRecord)
+  val own = recent(r.peaks)
   if own.nonEmpty then return Reservation(sized(fromPeaks(own), s), FromOwn)
-  val family = familyOf(learned, key).flatMap(r -> recent(r.peaks))
+  val start = withoutPeaks(learned, key, r, s)
+  val high = highestShort(r)
+  val raised = if high > 0 then sized(fromHigh(high), s) else 0
+  if raised > start.bytes then Reservation(raised, FromOwn) else start
+
+// What `key`, whose record `r` has no peaks, reserves before a measured short run raises it.
+private withoutPeaks(learned: Learned, key: string, r: KeyRecord, s: Settings) -> Reservation
+  if r.shorts.length >= ShortRuns
+    return Reservation(
+      sized(if s.defaultMem < ShortBytes then s.defaultMem else ShortBytes, s),
+      FromOwn,
+    )
+  val family = familyOf(learned, key).flatMap(x -> recent(x.peaks))
   if family.nonEmpty then return Reservation(sized(fromHigh(family.max), s), FromFamily)
   Reservation(sized(s.defaultMem, s), FromDefault)
 
@@ -360,14 +423,17 @@ val SpreadGap: long = 2 * Gibi
 
 // One key as `marshal kinds` and the new-kind line show it: its reservation, its typical duration
 // (the median of its recent successful durations, 0 for none), its counted runs, its spread when
-// wide, and the keys of its subcategories.
+// wide, the keys of its subcategories, the short runs it goes by (at most `Kept`), and whether it
+// reserves `ShortBytes` for recent short runs none of which was measured.
 data KeySummary(
     key: string,
     reservation: long,
     typicalMs: long,
     runs: long,
     spread: Option[Spread],
-    subcategories: Vector[string]
+    subcategories: Vector[string],
+    shorts: int = 0,
+    unmeasured: bool = false,
 )
 
 // The median of `key`'s own recent successful durations, 0 for none.
@@ -390,7 +456,11 @@ summary(learned: Learned, key: string, s: Settings) -> KeySummary
     ownTypicalMs(learned, key),
     r.runs,
     spread(r.peaks),
-    if isCommandKey(key) then [] else learned.keys.toVector.filter(k -> parentKey(k) == Some(key)).sorted
+    if isCommandKey(key) then [] else learned.keys.toVector.filter(
+      k -> parentKey(k) == Some(key)
+    ).sorted,
+    r.shorts.length,
+    r.shorts.length >= ShortRuns and highestShort(r) == 0,
   )
 
 // The summaries of `owner`'s kinds, by name, a subcategory listed in its parent's `subcategories`
@@ -409,8 +479,8 @@ val LearnedVersion: long = 7
 val LearnedFileName: string = "memory.v7.json"
 
 //   {"version": 7, "keys": {"<key>": {"peaks": [bytes...], "cores": [1.25...],
-//    "durations": [ms...], "runs": N, "overrun_ms": N, "avgs": [bytes...]}, ...}}
-// `avgs` may be absent (a file written before it was learned): it reads as none.
+//    "durations": [ms...], "runs": N, "overrun_ms": N, "avgs": [bytes...], "shorts": [bytes...]}, ...}}
+// `avgs` and `shorts` may be absent (a file written before they were learned): they read as none.
 encodeLearned(learned: Learned) -> string
   val keys = learned.keys.toVector.sorted.map(
     k ->
@@ -423,8 +493,9 @@ encodeLearned(learned: Learned) -> string
           ("durations", Json.Arr(kept(r.durations).map(d -> Json.num(d)))),
           ("runs", Json.num(r.runs)),
           ("overrun_ms", Json.num(r.overrunMs)),
-          ("avgs", Json.Arr(kept(r.avgs).map(a -> Json.num(a))))
-        )
+          ("avgs", Json.Arr(kept(r.avgs).map(a -> Json.num(a)))),
+          ("shorts", Json.Arr(kept(r.shorts).map(p -> Json.num(p)))),
+        ),
       )
   )
   Json.obj(("version", Json.num(LearnedVersion)), ("keys", Json.Obj(keys))).render + "\n"
@@ -457,7 +528,10 @@ private layoutOf(j: Json) -> Result[Learned, string]
     val avgs = if v.get("avgs").isEmpty then Vector.empty[long]() else longsOf(v, "avgs", n -> n > 0).okOr(
       s"the averages of `$k` are not sizes"
     )?
-    out += (k, KeyRecord(peaks, cores, took, runs, over, avgs))
+    val shorts = if v.get("shorts").isEmpty then Vector.empty[long]() else longsOf(v, "shorts", n -> n >= 0).okOr(
+      s"the short runs of `$k` are not sizes"
+    )?
+    out += (k, KeyRecord(peaks, cores, took, runs, over, avgs, shorts))
   Ok(out.toVector.toMap)
 
 private longsOf(v: Json, name: string, good: (long) -> bool) -> Option[Vector[long]]

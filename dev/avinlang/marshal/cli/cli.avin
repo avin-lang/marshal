@@ -27,6 +27,7 @@ import dev.avinlang.marshal.protocol.{JobView, Reply, Request, Spec, StatusView}
 import dev.avinlang.marshal.protocol.TakeSlotView
 import dev.avinlang.marshal.protocol.{Submitted, Ended, Found, Listing, Status, Done, Killed, Failed, Hi}
 import dev.avinlang.marshal.remote
+import dev.avinlang.marshal.top.helpLines
 
 // Every command, with a one-line description, as `marshal --help` lists them.
 val Commands: Vector[(string, string)] = [
@@ -155,8 +156,9 @@ Options of submit and run:
   --mem <size>      the most memory it holds, such as 20G: held until its use settles, or booked
                     below it for a kind marshal knows well (default: learned; 8G until then)
   --quick           for a job that ends within 2 minutes: it goes ahead of the other waiting jobs of
-                    its level, and is stopped at 2m. Its memory counts as any job's does. Refused
-                    for a kind known to run longer
+                    its level, and is stopped at 2m. Its memory counts as any job's does. At most
+                    two run at once (quick_slots in config.json). Refused for a kind known to run
+                    longer
   --quick-anyway    --quick, though marshal has learned that it runs longer
   --exclusive       reserve the whole budget: start once nothing runs, and nothing beside it
   --quiet-load <n>  with --exclusive, for a benchmark: once it would start, wait until the 1-minute
@@ -200,6 +202,9 @@ commandHelp(name: string) -> Option[string]
     "amend" -> "\n" + AmendText
     "polite" -> "\n" + PoliteText
     "kinds" -> "\n" + KindsText
+    "top" -> "\n\nKeys, as h shows them:\n" + helpLines.map(
+      l -> if l.isEmpty then l else "  " + l
+    ).mkString("\n")
     _ -> ""
   Some("usage: marshal " + line.0 + "\n\n" + line.1 + extra)
 
@@ -616,6 +621,8 @@ statusText(s: StatusView) -> string
   )
   val paused = if s.paused then ", the queue is paused" else ""
   lines += s"jobs: ${s.running} running, ${s.queued} queued$paused"
+  if s.quickSlots > 0 and s.quickRunning + s.quickWaiting > 0
+    lines += s"quick: ${s.quickRunning} of ${s.quickSlots}, ${s.quickWaiting} waiting"
   if s.polite.nonEmpty then lines += s"${s.polite}: jobs are admitted against ${size(s.politeBudget)} of the budget"
   for n in s.nominations
     lines += s"nominated: ${size(n.memory)} for #${n.id}" + (
@@ -637,8 +644,10 @@ takeSlotLine(t: TakeSlotView) -> string
   else s"land.lock held by take-slot (pid ${t.landing})"
   s"take-slot: $runs charged ${size(t.charged)} (measured ${size(measured)}), ${t.waiting.length} waiting; $lane"
 
-// One job's state, as `status <id>` prints it.
+// One job's state, as `status <id>` prints it. A run that ended with no measurement says so, rather
+// than leave its memory to be read as none.
 jobStatus(j: JobView) -> string = j.state match
+  "ended" if j.startedAt > 0 and j.peak == 0 -> resultLine(j) + "; its memory was never measured"
   "ended" -> resultLine(j)
   "running" -> s"job ${j.id} running${if j.borrower then " (borrowing)" else ""}${runningLoad(j)}"
   "stopping" -> s"job ${j.id} stopping"

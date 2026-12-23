@@ -1,0 +1,99 @@
+module dev.avinlang.marshal.top
+
+// The dialog of `marshal top` that adds time to a job's deadline (`d`), and the words a deadline is
+// written in there and on the bottom line. What the daemon makes of the time is its own answer to
+// `amend`; nothing here changes a job.
+import dev.avinlang.marshal
+
+// What `+` adds to a deadline, in milliseconds.
+val PlusMs: long = 1800000
+
+// The most characters the dialog's field takes.
+val TimeFieldMax: int = 6
+
+// The columns inside the dialog's border at the least, so it keeps its place as the time is typed.
+val AddTimeWidth: int = 54
+
+// The times the field takes, as the dialog names them.
+val TimeForms: string = "45 or 45m, 2h, 90s"
+
+// A deadline as the bottom line and the dialog write it, with no part that is nothing: `2h`,
+// `2h30m`, `45m`, `1m30s`, `1h02m17s`.
+lengthText(ms: long) -> string
+  val h = ms / 3600000
+  val m = ms / 60000 rem 60
+  val s = ms / 1000 rem 60
+  val hours = if h > 0 then s"${h}h" else ""
+  val minutes = if m == 0 and (h == 0 or s == 0) then "" elif h > 0 then f"$m%02dm" else s"${m}m"
+  val seconds = if s == 0 and ms >= 1000 then "" elif h > 0 or m > 0 then f"$s%02ds" else s"${s}s"
+  hours + minutes + seconds
+
+// What the bottom line says once `add` milliseconds are added to `j`'s deadline:
+// `deadline of 1234: 2h → 2h30m`.
+addedText(j: JobInfo, add: long) -> string =
+  s"deadline of ${j.id}: ${lengthText(j.deadlineMs)} → ${lengthText(j.deadlineMs + add)}"
+
+// Why no time can be added to `j`'s deadline as the snapshot has it: it has ended, or has no
+// deadline, to which adding would set one. Every other refusal is the daemon's.
+noTimeFor(j: JobInfo) -> Option[string] =
+  if j.state == "ended" then Some(s"job ${j.id} has already ended")
+  elif j.deadlineMs <= 0 then Some(s"job ${j.id} has no deadline to add time to")
+  else None
+
+// Deadline `deadline` of `l`'s job, and for a running one what it leaves: `2h, 48:00 left`.
+private deadlineLeft(l: Line, since: long, deadline: long) -> string
+  val left = deadline - elapsedOf(l, since)
+  lengthText(deadline) + (
+    if l.job.state != "running" then "" elif left <= 0 then ", over" else s", ${clock(left)} left"
+  )
+
+// The dialog's rows for `l`, `since` milliseconds after the snapshot, with `typed` in its field: the
+// job's description (its command when it has none), its state with how long it has run, its deadline
+// and what that leaves, marked when it was amended, the field, and what the deadline becomes.
+addTimeRows(l: Line, since: long, typed: string) -> Vector[(string, string)]
+  val j = l.job
+  val name = if j.description.nonEmpty then ("description", j.description) else (
+    "command",
+    j.argv.map(shortPath).mkString(" "),
+  )
+  val becomes = marshal.parseDeadline(typed) match
+    Some(add) -> deadlineLeft(l, since, j.deadlineMs + add)
+    None if typed.isEmpty -> s"- (type $TimeForms)"
+    None -> s"not a time: $TimeForms"
+  [
+    name,
+    ("state", stateText(l, since)),
+    ("deadline", deadlineLeft(l, since, j.deadlineMs)
+      + (if j.deadlineFrom == "amended" then " (amended)" else "")),
+    ("add", typed),
+    ("becomes", becomes),
+  ]
+
+// The dialog for the job of `line`, which each draw may replace with the job as it stands. Enter
+// closes it with the time in `added` when the field holds one, and leaves it open otherwise; Escape
+// closes it with none. The field takes digits and the units `s`, `m` and `h`; no other key does
+// more than edit it.
+class AddTime(var line: Line)
+  var since: long = 0
+  var added: Option[long] = None
+
+  // The dialog to open.
+  dialog() -> TextDialog = TextDialog(
+    s"Add time to job ${line.job.id}'s deadline",
+    "add",
+    "",
+    typed -> addTimeRows(line, since, typed),
+    _ -> (),
+    typed -> take(typed),
+    () -> (),
+    enter = "add",
+    escape = "cancel",
+    width = AddTimeWidth,
+    takes = c -> '0' <= c <= '9' or c == 's' or c == 'm' or c == 'h',
+    most = TimeFieldMax,
+  )
+
+  // Whether `typed` is a time, which is then the one to add.
+  private take(typed: string) -> bool
+    added = marshal.parseDeadline(typed)
+    added.isDefined

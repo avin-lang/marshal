@@ -113,7 +113,16 @@ then      : rounded up to 256M, capped at the budget; --mem replaces it for this
 
 So one big run among ten adds a tenth of its excess (nine 1G runs and one 20G reserve 3.75G, not
 25G), and a spike is forgotten after 10 runs. A peak above the reservation raises the next run's
-reservation at once. `--external` jobs reserve exactly `--mem` and are never learned. What is
+reservation at once.
+
+**Runs too short to count.** marshal measures every 2s, so a run of a formatter or a linter may end
+before it is measured at all. A run that exited 0 in under 10s is a short run. Until its key has a peak
+to go by, 5 short runs or more make it reserve 1G instead of `default_mem`, or, where one of the last 10
+was measured using more, that peak × 1.25 and at least 512M more. `marshal kinds` shows such runs as
+`6 short` and names a kind none of whose recent short runs was measured. The first run that counts
+replaces them. After that a short run teaches only a peak above the reservation.
+
+`--external` jobs reserve exactly `--mem` and are never learned. What is
 learned is kept in `memory.v7.json`.
 
 **What a running job holds.** A job holds its reservation (its `--mem`, learned, or `default_mem`)
@@ -290,6 +299,9 @@ marshal run --quick --owner sysl --kind filtered-test -- sysl test compiler --fi
 
 - It goes ahead of the other waiting jobs of its level, and may start beside a large job that waits.
 - Its memory counts like any other job's: it never starts where it does not fit.
+- At most two quick jobs run at once, over all owners and levels (`quick_slots` in config.json). One
+  beyond that waits, `both quick slots are taken`; it keeps its place and holds back no other job.
+  Among those of one level the owners take turns.
 - It is stopped at two minutes, whatever it is doing, exits 124, and says so: `job 12 after 2m was
   stopped at the 2m limit of a quick job; submit it again without --quick`. A longer `--deadline` is
   refused, as is `--exclusive`.
@@ -301,8 +313,8 @@ marshal run --quick --owner sysl --kind filtered-test -- sysl test compiler --fi
   typically takes longer over three clean runs or more) is refused; `--quick-anyway` insists.
 
 `marshal amend <id> --quick` makes a job that has not started a quick one. `ls` shows a quick job's
-LEVEL as `normal quick`, `top` its STATE as `quick`; `stats` and `audit` give how long quick jobs
-waited.
+LEVEL as `normal quick`, `top` its STATE as `quick`; `status` counts them
+(`quick: 2 of 2, 5 waiting`); `stats` and `audit` give how long quick jobs waited.
 
 ## Benchmarks
 
@@ -358,6 +370,7 @@ why it has not started:
 | `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
 | `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
 | `nominated (after quick #32, at most 2m)` | room is held for it until those [quick jobs](#quick-jobs) end; no other takes it |
+| `both quick slots are taken` | a [quick job](#quick-jobs): as many quick jobs run as may at once; it holds back no other job (`all 3 quick slots are taken` where `quick_slots` is 3) |
 | `preempted 3 times; starts once it fits beside sysl's 2 waiting jobs (31G)` | the machine is reserved for sysl; this job will not be stopped again, so it starts only once those jobs' room stays free beside it |
 | `blocked (needs 12G, 6.0G free; 20G kept for sysl)` | the free room leaves out what a [reservation](#reservations) of 20G still keeps for sysl |
 | `cannot fit beside the 20G reserved for sysl (needs 40G); borrows what sysl leaves unused` | it is larger than all the reservation leaves; it starts when sysl uses little enough of its share |
@@ -426,7 +439,8 @@ file directly, on a running or an ended job, with no daemon needed.
 | `--last <n>` | search only the last `n` lines |
 
 `grep` exits 0 when a line matched, 1 when none did, 2 on an error. `--` ends the options, for a
-pattern that begins with `-`.
+pattern that begins with `-`. Patterns are extended: write `a|b`, not `a\|b`. A search that finds
+nothing with an operator escaped that way says so in one line on standard error.
 
 ## Records: history, stats, kinds
 
@@ -532,10 +546,21 @@ passes; `--follow` goes on until killed. `--since` looks back from a job id, a t
 `marshal top` is the live view for people: meters for the memory counted, reserved and available on
 the machine, the jobs, and the selected job's log. `h` lists its keys: the arrows, PgUp/PgDn and
 Home/End select a job; Enter or `l` opens its log; `k` kills it (after asking); `p` holds or
-releases it; `f` and `o` filter by state and owner; `q` quits. Every action has a plain-letter key,
-so it works over ssh and inside tmux: the arrows are read in both the CSI and the SS3 form, a lone
-Esc is taken after 50ms (tmux's `escape-time`), a resize redraws at the new size, and Ctrl-C,
-SIGTERM and a dropped ssh session (SIGHUP) all put the terminal back.
+releases it; `+` adds 30 minutes to its deadline, and `d` asks how much to add (`45` or `45m`, `2h`,
+`90s`); `f` and `o` filter by state and owner; `/` takes a filter one types; `q` quits. The DEADLINE
+column is the time a running job has left. While the highlight is hidden, `+` only shows it, so press
+it again. A job already being stopped at its deadline takes no more time, and marshal says so. Every
+action has a plain key, so it works over ssh and inside tmux: the arrows are read in both the CSI
+and the SS3 form, a lone Esc is taken after 50ms (tmux's `escape-time`), a resize redraws at the new
+size, and Ctrl-C, SIGTERM and a dropped ssh session (SIGHUP) all put the terminal back.
+
+`/` (or F4) opens a dialog for the filter, and the table narrows as you type. A job matches when
+every word is found, upper and lower case alike, in its number, owner, kind, level, state,
+description or command: `train marshal` lists the jobs that have both. Enter keeps the filter (an
+empty one shows every job again); Esc puts back the one before. While it is in force the header says
+so, `filter: train  3 of 12 jobs`, on top of what `f` and `o` choose, and with the dialog and the log
+closed Esc drops it. PgDn on the last job goes on to the earlier jobs that match, looking through at
+most 2,000 of them for the next match at each press; End looks through them all.
 
 The listings (`ls`, `status`, `kinds`, `history`, `stats`, `events`) never write an escape sequence.
 Piped, they print whole rows; on a terminal, a row wider than it is cut at its width with `…`. The
@@ -566,6 +591,7 @@ marshal 0.5 left.
 | `disk_min` | `"20G"` | the least free disk new jobs start beside; `"0"` for no guard |
 | `quiet_settle` | `"30s"` | how long the load must stay under a `--quiet-load` job's threshold before it starts |
 | `cpu_limit` | the logical cores | the CPU check: normal and low jobs wait while marshal's running jobs use this many cores (`18`, `17.5`); `"off"` for no check |
+| `quick_slots` | `2` | how many [quick jobs](#quick-jobs) run at once, at least 1 |
 | `projects` | `"~/dev"` | the directory whose first level names a job's default owner |
 | `nofile` | the hard limit | the soft limit on open files every job inherits |
 | `polite_schedule` | none | windows of the week in which marshal is polite |

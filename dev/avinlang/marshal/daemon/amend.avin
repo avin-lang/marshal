@@ -103,6 +103,11 @@ private reaches(d: Daemon, from: long, target: long) -> bool
     for j in d.jobs.get(id).toList do for a in j.spec.after do todo += a
   false
 
+// Whether stopping job `j` goes back in the queue once it has stopped: it is preempted, or evicted
+// and not yet as often as ends it.
+private runsAgain(j: Job) -> bool =
+  j.stopWhy == learn.Preempted or (j.stopWhy == learn.Evicted and evictedRequeues(j.evictions))
+
 // Changes job `id` in place (protocol `Amend`). A job that has not started takes a new level,
 // memory, deadline, description and jobs to wait for, and keeps its place; a running one only a new level
 // (which changes whom it is preempted and evicted before), deadline and description, and
@@ -140,6 +145,13 @@ amendJob(
     if mem > d.config.budget then return Failed(
       s"--mem ${marshal.roundSize(mem)} is more than the memory budget, ${marshal.roundSize(d.config.budget)}"
     )
+  // the signal is sent and nothing takes it back; one stopped to run again keeps the new deadline
+  if deadlineMs > 0 and j.state == "stopping" and not runsAgain(j) then return Failed(
+    s"job $id is already being stopped (${j.stopWhy}): a new deadline comes too late"
+  )
+  if deadlineAdd and deadlineMs > long.MaxValue - j.deadlineMs then return Failed(
+    "no deadline is that long"
+  )
   val newDeadline = if deadlineMs <= 0 then 0 elif deadlineAdd then j.deadlineMs + deadlineMs else deadlineMs
   val toQuick = quick and not j.spec.quick
   if toQuick

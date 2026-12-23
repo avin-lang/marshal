@@ -3,6 +3,7 @@ module dev.avinlang.marshal.top
 // What `marshal top` shows and how its keys change it, with no terminal: the screen is drawn into a
 // tui grid from a daemon's snapshot, and every key is an event handed to `App.handle`. The loop
 // that reads the terminal and asks the daemon is the command line's (`cli/top.avin`).
+import avin.Nfc
 import avin.time
 import dev.avinlang.marshal
 import dev.avinlang.marshal.ledger
@@ -10,9 +11,10 @@ import dev.avinlang.marshal.protocol
 import dev.avinlang.marshal.protocol.{Request, StatusView}
 
 import dev.avinlang.tui.{
-  Blue, Bold, Char, Cluster, Color, Column, Confirm, Ctrl, Cyan, Dim, Down, End, Enter, Escape, Event, Fill, Fixed,
-  Green, Grid, Home, Key, KeyPress, Magenta, Modal, ModalStack, PageDown, PageUp, Rect, Red, Reverse, Rgb, Rounded,
-  Scrollbar, ScrollView, Segment, Span, Stop, Style, Table, Up, Yellow, fitted, textWidth, wrapChars
+  Blue, Bold, Char, Cluster, Color, Column, Confirm, Ctrl, Cyan, Dim, Down, End, Enter, Escape,
+  Event, F, Fill, Fixed, Green, Grid, Home, Key, KeyPress, Magenta, Modal, ModalStack, PageDown,
+  PageUp, Rect, Red, Reverse, Rgb, Rounded, Scrollbar, ScrollView, Segment, Span, Stop, Style,
+  Table, Up, Yellow, fitted, textWidth, wrapChars
 }
 
 // Which jobs the table lists.
@@ -63,6 +65,37 @@ lines(o: Overview, f: Filter, owner: Option[string] = None) -> Vector[Line]
 
 // Whether `j` is `owner`'s, as `o` filters: every job with no owner chosen.
 ownedBy(j: JobInfo, owner: Option[string]) -> bool = owner.forall(o -> ownerText(j) == o)
+
+// `text` as the filter one types compares it: upper and lower case alike, and an accented character the
+// same however it is encoded.
+private folded(text: string) -> string = text.normalize(Nfc).toUpper
+
+// The words of the filter `text`, as `matchesWords` takes them.
+filterWords(text: string) -> Vector[string] = folded(text).words
+
+// Whether every one of `words` (`filterWords`) is somewhere in the job of `l`: in its number, owner,
+// kind, level, state (the STATE column's words, without a queued job's place), description or
+// command. Every job, with no words.
+matchesWords(l: Line, words: Vector[string]) -> bool
+  if words.isEmpty then return true
+  val j = l.job
+  val state = l.queued match
+    Some((_, why)) -> (if j.quick then "quick " else "") + whyText(why)
+    None -> stateOf(l).0
+  // a word holds no line break, so none is found across two of these
+  val text = folded(
+    [
+      j.id.toString,
+      j.owner,
+      j.kind,
+      j.level,
+      j.state,
+      state,
+      j.description,
+      j.argv.mkString(" "),
+    ].mkString("\n")
+  )
+  words.forall(w -> text.contains(w))
 
 // The owner `o` moves to from `current`, among the owners of `jobs` in order: the first after it,
 // none after the last (every job shows again), the first from none.
@@ -409,7 +442,15 @@ revealsOnly(Home) = true
 revealsOnly(End) = true
 revealsOnly(Enter) = true
 revealsOnly(Char('l')) = true
+revealsOnly(Char('+')) = true
 revealsOnly(_) = false
+
+// How many pages of earlier jobs one key looks through for a job that the filter typed matches.
+val SearchPages: int = 20
+
+// What the table was when the filter's dialog opened: the text in force, the job selected, whether the
+// selection followed the first line, and how far the table was scrolled.
+private data Behind(text: string, selected: Option[long], followsTop: bool, offset: int)
 
 // The state of the screen: the latest snapshot and when it came, the filter, the selected job (kept
 // on its job from one snapshot to the next), the log pane and how far back it is scrolled, a kill
@@ -425,8 +466,17 @@ class App(val sock: string)
   var filter: Filter = ShowAll
   // The owner whose jobs alone show (`o`), None for every owner's.
   var owner: Option[string] = None
-  // The help or the kill dialog, while one is open.
+  // The text of the filter typed with `/`, whose words every job shown holds ("" for every job), and
+  // how many jobs there are to show without it: those `filter` and `owner` let through.
+  var text = ""
+  var among = 0
+  // The dialog that asks for it, while it is open, and what Escape there puts back.
+  private var typing: Option[TextDialog] = None
+  private var behind: Behind = Behind("", None, true, 0)
+  // The help, the kill dialog, the filter's or the one that adds time, while one is open.
   val modals: ModalStack = ModalStack()
+  // The dialog that adds time to a deadline, while it is open.
+  private var adding: Option[AddTime] = None
   // The job the kill dialog asks about, the dialog, and its answer once given (None until then).
   var confirming: Option[JobInfo] = None
   private var dialog: Option[Confirm] = None
@@ -484,9 +534,12 @@ class App(val sock: string)
   // the first line selected, so it goes on showing the newest jobs as more arrive above.
   private refresh()
     val live = overview.map(o -> lines(o, filter, owner)).getOrElse([])
-    shown = if admitsHistory(filter) and older.nonEmpty then live ++ earlier(live).filter(
+    val every = if admitsHistory(filter) and older.nonEmpty then live ++ earlier(live).filter(
       l -> ownedBy(l.job, owner)
     ) else live
+    val words = filterWords(text)
+    among = every.length
+    shown = every.filter(l -> matchesWords(l, words))
     val at = selectedId match
       Some(id) -> if followsTop then 0 else shown.indexWhere(l -> l.job.id == id)
       None -> if followsTop then 0 else -1
@@ -506,29 +559,42 @@ class App(val sock: string)
   // ended jobs, and it is not known to hold no more.
   pageable() -> bool = history.isDefined and admitsHistory(filter) and olderLeft != Some(0)
 
-  // Loads the next page of earlier jobs after the oldest ended job listed; how many lines it adds.
-  // Jobs already listed are left out, and a page that adds none is followed by the next while there
-  // are more. A history that cannot be read says why on the bottom line and adds none.
-  loadPage() -> int
+  // Loads the next page of earlier jobs after the oldest ended job loaded; how many lines it adds.
+  // Jobs already loaded are left out, and a page that adds no line is followed by the next while there
+  // are more, up to `pages` of them; the bottom line says when it stopped there. A history that
+  // cannot be read says why on the bottom line and adds none.
+  loadPage(pages: int = int.MaxValue) -> int
     val source = history match
       Some(s) -> s
       None -> return 0
     val before = shown.length
-    val ended = shown.filter(l -> l.job.state == "ended")
-    var cursor = if older.nonEmpty then older.lastOption.map(j -> j.id) else ended.lastOption.map(l -> l.job.id)
+    val words = filterWords(text)
+    val snapshot = overview.map(o -> lines(o, ShowAll).map(l -> l.job)).getOrElse([])
+    var listed = (snapshot ++ older).map(j -> j.id).toSet
+    var cursor = older.lastOption.orElse(overview.flatMap(o -> o.recent.lastOption)).map(j -> j.id)
+    var read = 0
+    var looked = 0
     loop
       if olderLeft == Some(0) then break
+      if read >= pages
+        message = s"no match in ${grouped(looked)} earlier jobs; PgDn looks further"
+        break
       source(cursor, HistoryPageSize) match
         Ok(p) ->
-          val listed = (shown.map(l -> l.job.id) ++ older.map(j -> j.id)).toSet
-          older = older ++ p.jobs.filter(j -> not listed.contains(j.id))
+          val fresh = p.jobs.filter(j -> not listed.contains(j.id))
+          listed = listed ++ fresh.map(j -> j.id).toSet
+          older = older ++ fresh
           olderLeft = Some(p.left)
-          refresh()
-          if shown.length > before or p.jobs.isEmpty then break
+          read += 1
+          looked += p.jobs.length
+          if p.jobs.isEmpty or fresh.exists(
+            j -> ownedBy(j, owner) and matchesWords(Line(j, None), words)
+          ) then break
           cursor = p.jobs.lastOption.map(j -> j.id)
         Err(why) ->
           message = s"cannot read earlier jobs: $why"
           break
+    refresh()
     shown.length - before
 
   private remember()
@@ -548,13 +614,14 @@ class App(val sock: string)
   touch(now: long)
     lastKeyAt = Some(now)
 
-  // Whether the selected row is highlighted at `now`: always while the log pane, the kill dialog
-  // or the help is showing, otherwise until `hideAfter` after the last key.
+  // Whether the selected row is highlighted at `now`: always while the log pane, a dialog or the
+  // help is showing, otherwise until `hideAfter` after the last key.
   highlighted(now: long) -> bool =
-    logOf.isDefined or confirming.isDefined or helpShown() or lastKeyAt.exists(t -> now - t < hideAfter)
+    logOf.isDefined or not modals.isEmpty() or lastKeyAt.exists(t -> now - t < hideAfter)
 
   // Whether the help is showing.
-  helpShown() -> bool = confirming.isEmpty and not modals.isEmpty()
+  helpShown() -> bool =
+    confirming.isEmpty and typing.isEmpty and adding.isEmpty and not modals.isEmpty()
 
   // The highlight has hidden at `now`. A list scrolled down by then goes back to the top with the
   // first line selected and following the newest jobs, so the selection is not left on a row out of
@@ -574,7 +641,25 @@ class App(val sock: string)
       val hidden = not highlighted(now)
       lastKeyAt = Some(now)
       message = ""
-      if hidden and revealsOnly(k) then return Stay
+      if hidden and revealsOnly(k)
+        // what `+` does is not undone by another key, so it is never done to a job not shown as chosen
+        if k == Char('+')
+          for j in selected().toList
+            message = s"+ again adds ${lengthText(PlusMs)} to job ${j.id}"
+        return Stay
+    if typing.isDefined or adding.isDefined
+      // a dialog with a line of text takes every key but Ctrl-C, which ends top as a stop does; a
+      // resize redraws it
+      e match
+        Stop(_) -> return Quit
+        KeyPress(Char('c'), mods) if (mods & Ctrl) != 0 -> return Quit
+        _ -> modals.handle(e)
+      // the one that adds time has closed: Enter with a time in it adds that, Escape nothing
+      if adding is Some(d) and modals.isEmpty()
+        adding = None
+        if d.added is Some(ms) then return addTime(lineOf(d.line.job).job, ms)
+        message = "no time added"
+      return Stay
     if confirming is Some(j)
       // the dialog takes every key: y kills, n or Escape cancels, any other leaves it open; a
       // resize redraws it, and a stop ends top
@@ -605,9 +690,13 @@ class App(val sock: string)
   key(Char('o')) = cycleOwner()
   key(Char('k')) = askKill()
   key(Char('p')) = holdOrPause()
+  key(Char('+')) = addAtOnce()
+  key(Char('d')) = askTime()
   key(Char('l')) = toggleLog()
   key(Enter) = toggleLog()
-  key(Escape) = closeLog()
+  key(Escape) = if logOf.isDefined then closeLog() elif text.nonEmpty then dropText() else Stay
+  key(Char('/')) = askText()
+  key(F(4)) = askText()
   key(Char('s')) = if noDaemon then StartDaemon else Stay
   key(Up) = move(-1)
   key(Down) = if atBottom() then scrollBack() else move(1)
@@ -641,14 +730,64 @@ class App(val sock: string)
     followsTop = table.selected <= 0
     Stay
 
+  // `/`: the dialog with the filter's text. The table narrows as it is typed; Enter keeps it, an
+  // empty one letting every job through, and Escape puts the table back as it was.
+  private askText() -> Action
+    behind = Behind(text, selectedId, followsTop, table.offset)
+    val d = TextDialog(
+      "Filter jobs",
+      "filter",
+      text,
+      _ -> [("filter", ""), ("shows", s"${grouped(shown.length)} of ${jobsText(among)}")],
+      t -> narrow(t),
+      _ -> keepText(),
+      () -> backToText(),
+      enter = "keep",
+      escape = "cancel",
+      width = FilterDialogWidth,
+    )
+    typing = Some(d)
+    modals.push(d)
+    Stay
+
+  // The filter's text is `t` as it is being typed. The selection goes to the job it was on when the
+  // dialog opened where that matches, and otherwise to the first line.
+  private narrow(t: string)
+    text = t.trim
+    selectedId = behind.selected
+    table.selected = 0
+    refresh()
+
+  private keepText() -> bool
+    typing = None
+    followsTop = table.selected <= 0
+    true
+
+  private backToText()
+    typing = None
+    narrow(behind.text)
+    table.offset = behind.offset
+
+  // Escape with no dialog or log open: the filter's text is dropped, the selection staying on its job.
+  private dropText() -> Action
+    text = ""
+    followsTop = false
+    refresh()
+    followsTop = table.selected <= 0
+    Stay
+
   // Whether the selection is on the last line, or there are none.
   private atBottom() -> bool = table.selected >= shown.length - 1
 
   // Down or PgDn on the last line: the next page of earlier jobs, the selection on the first of them.
+  // With a filter typed, it looks through at most `SearchPages` pages for one that matches.
   private scrollBack() -> Action
     val first = shown.length
-    if pageable() and loadPage() > 0 then return moveTo(first)
-    if history.isDefined and admitsHistory(filter) and message.isEmpty then message = "no earlier jobs"
+    if pageable() and loadPage(
+      if text.isEmpty then int.MaxValue else SearchPages
+    ) > 0 then return moveTo(first)
+    if history.isDefined and admitsHistory(filter) and message.isEmpty
+      message = if text.isEmpty then "no earlier jobs" else "no earlier job matches"
     moveTo(shown.length - 1)
 
   // End: the oldest job, every page of earlier jobs loaded first.
@@ -684,8 +823,34 @@ class App(val sock: string)
     dialog = Some(d)
     modals.push(d)
 
-  // `j`'s line as the table lists it now, or as a running job's where it is not listed.
-  private lineOf(j: JobInfo) -> Line = shown.find(l -> l.job.id == j.id).getOrElse(Line(j, None))
+  // `j`'s line as the latest snapshot has it, whatever the filter; as `j` was where it is in none.
+  private lineOf(j: JobInfo) -> Line =
+    overview.map(
+      o -> lines(o, ShowAll)
+    ).getOrElse(shown).find(l -> l.job.id == j.id).getOrElse(Line(j, None))
+
+  // The selected job when time may be added to its deadline; otherwise the bottom line says why not.
+  private forTime() -> Option[JobInfo]
+    val j = selected()
+    message = j match
+      Some(j) -> noTimeFor(j).getOrElse("")
+      None -> "no job selected"
+    if message.isEmpty then j else None
+
+  // `+`: half an hour more for the selected job at once.
+  private addAtOnce() -> Action = forTime().map(j -> addTime(j, PlusMs)).getOrElse(Stay)
+
+  // `d`: the dialog that asks how much time to add to the selected job's deadline.
+  private askTime() -> Action
+    for j in forTime().toList
+      val d = AddTime(lineOf(j))
+      adding = Some(d)
+      modals.push(d.dialog())
+    Stay
+
+  // Asks the daemon to add `ms` to `j`'s deadline. Its refusal, if it gives one, is the bottom line.
+  private addTime(j: JobInfo, ms: long) -> Action =
+    Ask(Request.Amend(j.id, deadlineMs = ms, deadlineAdd = true), addedText(j, ms))
 
   // The kill dialog's answer: true to kill.
   private answer(yes: bool)
@@ -756,7 +921,8 @@ class App(val sock: string)
     if overview is Some(o)
       // the header, the body, and the bottom line; with the log open, the table takes half the
       // body (at least two rows) and the pane the rest
-      val head = drawHeader(g, o, since, filter, owner, daemonVersion)
+      val typed = if text.isEmpty then None else Some(TypedFilter(text, shown.length, among))
+      val head = drawHeader(g, o, since, filter, owner, daemonVersion, typed)
       val screen = g.area().rows([Fixed(head), Fill(), Fixed(1)])
       val body = screen(1)
       val parts = body.rows([Fixed(if logOf.isDefined then maxInt(body.h / 2, 2) else body.h), Fill()])
@@ -791,6 +957,15 @@ class App(val sock: string)
         val i = drawing.offset + k
         if i < shown.length and overdue(shown(i)) then tintRow(g, area.x, area.y + 1 + k, bodyWidth, OverdueStyle)
       remember()
+      if shown.isEmpty and text.nonEmpty and area.h > 1
+        val more = if pageable() then "; PgDn looks through earlier ones" else ""
+        g.text(
+          area.x,
+          area.y + 1,
+          fitted(noMatchText(filter, owner, text) + more, area.w),
+          Style.fg(Yellow),
+          area,
+        )
       position = positionOf(area.h - 1)
       for j in logOf.toList
         drawLog(g, parts(1), j)
@@ -802,17 +977,23 @@ class App(val sock: string)
     for j in confirming.toList
       for d in dialog.toList
         d.details = killDetails(lineOf(j), since)
-    modals.draw(g, g.area())
+    for d in adding.toList
+      d.line = lineOf(d.line.job)
+      d.since = since
+    // the filter's dialog stands just above the bottom line, clear of the first jobs it leaves
+    val h = minInt(FilterDialogHeight, maxInt(g.height - 1, 0))
+    modals.draw(g, if typing.isDefined then Rect(0, g.height - 1 - h, g.width, h) else g.area())
 
   // What the bottom line says of the table's scroll with `visible` rows for lines: which lines show,
-  // of how many, while they do not all fit or earlier jobs may be loaded; "" otherwise.
+  // of how many, while they do not all fit or earlier jobs may be loaded; "" otherwise. With a filter
+  // typed, the count is of the jobs that match, since how many of the earlier ones do is not known.
   positionOf(visible: int) -> string
     val count = shown.length
     if count == 0 or (count <= visible and not pageable()) then return ""
     val first = table.offset + 1
     val last = minInt(table.offset + maxInt(visible, 1), count)
-    val more = pageable() and olderLeft.isEmpty
-    val total = count + (if pageable() then olderLeft.getOrElse(0) else 0)
+    val more = pageable() and (olderLeft.isEmpty or text.nonEmpty)
+    val total = count + (if pageable() and text.isEmpty then olderLeft.getOrElse(0) else 0)
     positionText(first, last, total, more)
 
   // The log pane: a box titled with the job, its log's lines at the pane's scroll inside.
@@ -898,11 +1079,13 @@ class App(val sock: string)
     val hint = if noDaemon then "s starts one; q quits; looking again every second" else "q quits; looking again every second"
     g.text(0, 3, hint, Muted)
 
-  // The keys the bottom line names at `now`.
-  keysAt(now: long) -> Vector[(string, string)] = footerKeys
+  // The keys the bottom line names at `now` on a screen `width` columns wide.
+  keysAt(now: long, width: int) -> Vector[(string, string)] =
+    footerKeys.filter(k -> k.0 != TimeKey or width >= TimeKeyWidth)
 
   // The bottom line: the keys, the scroll position at the right end where it fits whole beside
-  // them, and the last message in the room between, cut to it.
+  // them, and the last message in the room between. A message too long for that room has the whole
+  // line until the next key, so what the daemon answered is read to its end.
   private drawFooter(g: Grid, now: long)
     if g.height < 1 then return
     val y = g.height - 1
@@ -911,7 +1094,7 @@ class App(val sock: string)
     val x = g.keyHints(
       0,
       y,
-      keysAt(now),
+      keysAt(now, g.width),
       Style.plain().with(Bold),
       KeyStyle,
       line,
@@ -925,7 +1108,11 @@ class App(val sock: string)
     ) <= g.width then g.width - textWidth(position) else g.width
     if right < g.width then g.text(right, y, position, Muted, line)
     val room = (if right < g.width then right - 1 else g.width) - x - 1
-    if message.nonEmpty and room > 0
+    if message.isEmpty then return
+    if textWidth(message) > room
+      g.fill(0, y, g.width, 1, Style.plain())
+      g.textIn(0, y, g.width, message, Style.fg(Yellow), clip = line)
+    else
       g.textIn(x + 1, y, room, message, Style.fg(Yellow), 1, line)
 
 // The kill dialog's rows for `l`, `since` milliseconds after the snapshot: its description, when it has
@@ -934,11 +1121,17 @@ class App(val sock: string)
 // (`running for 25:00`, `borrowing for 3:00`).
 killDetails(l: Line, since: long) -> Vector[(string, string)]
   val j = l.job
+  val description: Vector[(string, string)] = if j.description.isEmpty then [] else [
+    ("description", j.description),
+  ]
+  description ++ [("command", j.argv.map(shortPath).mkString(" ")), ("state", stateText(l, since))]
+
+// `l`'s state as a dialog says it: the STATE column's words, with how long it has run for one that
+// runs.
+stateText(l: Line, since: long) -> string
   val (state, _) = stateOf(l)
-  val runs = j.state == "running" or j.state == "stopping"
-  val stateText = if runs then s"$state for ${clock(elapsedOf(l, since))}" else state
-  val description: Vector[(string, string)] = if j.description.isEmpty then [] else [("description", j.description)]
-  description ++ [("command", j.argv.map(shortPath).mkString(" ")), ("state", stateText)]
+  val runs = l.job.state == "running" or l.job.state == "stopping"
+  if runs then s"$state for ${clock(elapsedOf(l, since))}" else state
 
 // A path of more than two parts as `…/` and its last two (`…/train/train373.zsh`); any other word as
 // it is.
@@ -988,15 +1181,21 @@ val WordGap: int = 3
 // The width of the log pane header's descriptions (`kind`, `command`) and the space after them.
 val LogHeadWidth: string = "command "
 
+// The key that asks for time to add to a deadline, and the narrowest screen whose bottom line names it.
+val TimeKey: string = "d"
+val TimeKeyWidth: int = 100
+
 // The keys the bottom line names, each with its word.
 val footerKeys: Vector[(string, string)] = [
   ("h", "Help "),
   ("Enter", "Log "),
   ("k", "Kill "),
   ("p", "Hold "),
+  (TimeKey, "Time "),
   ("f", "Filter "),
   ("o", "Owner "),
-  ("q", "Quit ")
+  ("/", "Match "),
+  ("q", "Quit "),
 ]
 
 // What the help shows.
@@ -1005,13 +1204,17 @@ val helpLines: Vector[string] = [
   "                (after 5 seconds without a key the highlight hides; the first",
   "                such key or Enter only shows it again, on the same job)",
   "                Down or PgDn on the last job loads earlier ones from the",
-  "                event log; End goes to the very oldest; the bottom line",
-  "                says which jobs show, `jobs 41–60 of 1,234`",
+  "                event log; End goes to the oldest; the bottom line says which",
   "Enter  l        the selected job's log, following its end",
   "                (open: PgUp PgDn Home End scroll it, Esc closes)",
   "k               kill the selected job: a dialog asks, y kills, n or Esc doesn't",
   "p               hold a queued job, or release a held one (p again undoes it)",
+  "+  d            add 30 minutes to the job's deadline; d asks how much to add",
   "f  o            all, running, queued or finished jobs; o: one owner's, then all",
+  "/  F4           type a filter: only jobs with every word of it in their",
+  "                number, owner, kind, level, state, description or command;",
+  "                Enter keeps it, Esc cancels, Esc again later drops it; PgDn",
+  "                on the last job looks through 2,000 earlier ones for a match",
   "h  ?  q         this help; q: quit",
   "",
   "LEVEL is critical, urgent, normal or low; a level goes first come, first served.",
@@ -1026,6 +1229,35 @@ val helpLines: Vector[string] = [
   "yellow then red as it nears. ETA is a running job's typical time left (~6m;",
   "+~4m once past it)."
 ]
+
+// A filter typed: its text, how many jobs match it, and how many there are without it.
+data TypedFilter(text: string, matching: int, among: int)
+
+// The most columns the text of the filter takes on the screen outside its dialog.
+val FilterTextCap: int = 30
+
+// The rows of the filter's dialog with its border, and its columns inside it.
+val FilterDialogHeight: int = 6
+val FilterDialogWidth: int = 50
+
+// `n` jobs in words: `1 job`, `1,234 jobs`.
+jobsText(n: int) -> string = s"${grouped(n)} job${if n == 1 then "" else "s"}"
+
+// What the header says of the filter `t` beside the states `f` and the `owner` shown, in `width`
+// columns: `filter: train  3 of 12 jobs`, `filter: running, train  owner: dev  1 of 5 jobs`. The text
+// is cut so that the count shows whole.
+filterText(f: Filter, owner: Option[string], t: TypedFilter, width: int) -> string
+  val before = "filter: " + (if f == ShowAll then "" else filterName(f) + ", ")
+  val after = owner.map(o -> s"  owner: $o").getOrElse("")
+    + s"  ${grouped(t.matching)} of ${jobsText(t.among)}"
+  val room = width - textWidth(before) - textWidth(after)
+  before + fitted(t.text, maxInt(minInt(FilterTextCap, room), 1)) + after
+
+// What stands in the table when no job it could list matches the filter `text`: `no job matches
+// `train``, and with a state or an owner chosen, `no running job of dev matches `train``.
+noMatchText(f: Filter, owner: Option[string], text: string) -> string
+  val state = if f == ShowAll then "" else filterName(f) + " "
+  s"no ${state}job${owner.map(o -> s" of $o").getOrElse("")} matches `${fitted(text, FilterTextCap)}`"
 
 // What follows the name: nothing before the daemon has said its version; its version alone while
 // this top is the same; and both, the top's in yellow with a hint to restart it, when they differ.
@@ -1046,13 +1278,17 @@ versionSpans(daemon: Option[string]) -> Vector[Span]
 //   mem  [||||       30G/56G] reserved 24G   measured 30G   nominated 20G for #7
 //   cpu  [|||||||  5.2+3.1/18]
 //   machine 18G available, pressure normal   disk 120G free
+//
+// With a filter `typed`, it stands where the filter does with what it leaves (`filterText`), in yellow
+// since it hides jobs; where the first line has no room for it, at the end of the blank one.
 drawHeader(
     g: Grid,
     o: Overview,
     since: long,
     f: Filter,
     owner: Option[string] = None,
-    daemon: Option[string] = None
+    daemon: Option[string] = None,
+    typed: Option[TypedFilter] = None,
 ) -> int
   val s = o.status
   val paused = if s.paused then [Span(" (paused)", Some(Style.fg(Red).with(Bold)))] else []
@@ -1063,9 +1299,18 @@ drawHeader(
     Span(s"${o.queued.length} queued", Some(Style.fg(Yellow)))
   ] ++ paused ++ reserveSpans(s)
   val left = g.spans(0, 0, fitSpans(base, [politeSpans(s), quietSpans(s)], g.width))
-  val shown = s"filter: ${filterName(f)}" + owner.map(o -> s"  owner: $o").getOrElse("")
+  val shown = typed.map(t -> filterText(f, owner, t, g.width)).getOrElse(
+    s"filter: ${filterName(f)}" + owner.map(o -> s"  owner: $o").getOrElse("")
+  )
+  val at = maxInt(g.width - textWidth(shown), 0)
   // on a narrow terminal the filter gives way to what the left says, rather than covering it
-  if g.width - textWidth(shown) >= left + 2 then g.text(g.width - textWidth(shown), 0, shown, Muted)
+  if g.width - textWidth(shown) >= left + 2 then g.text(
+    at,
+    0,
+    shown,
+    if typed.isDefined then Style.fg(Yellow) else Muted,
+  )
+  elif typed.isDefined then g.text(at, 4, shown, Style.fg(Yellow))
   val barWidth = meterWidth(g.width)
   val bracket = MeterAt + barWidth + 2
   g.text(0, 1, "mem")

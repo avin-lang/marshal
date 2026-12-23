@@ -1,0 +1,153 @@
+module dev.avinlang.marshal.top
+
+// The dialog of `marshal top` with a line of text to type in.
+import dev.avinlang.tui.{
+  Alt, Backspace, Bold, Char, Cluster, Ctrl, Delete, End, Enter, Escape, Event, Grid, Home,
+  KeyPress, Left, Modal, Paste, Rect, Reverse, Right, Style, clusters, textWidth
+}
+
+// A dialog of `rows`, a label and a value each, one of which, labelled `label`, is a line of text
+// one types in, beginning as `initial`. `rows` is asked for them at each draw with the text as typed so
+// far; the value it gives for the line itself is not looked at.
+//
+// `changed` is called with the text after each change of it. Enter calls `entered` with it, which
+// answers whether the dialog closes; Escape calls `left` and closes it. Every other key edits the text
+// or does nothing: a character goes in at the cursor, Backspace and Delete take the one before it and
+// under it, the arrows, Home and End move it, and Ctrl-U empties the line. A character is what one
+// sees as one, its accents with it. A paste goes in as if typed, its control characters blanks. Only
+// characters that `takes` admits go in, and at most `most` of them.
+//
+// Inside the border, one column in from each side: the rows, a blank one, and the two keys with the
+// words `enter` and `escape`. It is at least `width` columns wide where there is room, so it keeps its
+// place as one types; text longer than its row shows the part up to the cursor. Where there are fewer
+// rows, the blank one gives way, then those above the line of text, then those under it, and the
+// keys last.
+class TextDialog(
+    val heading: string,
+    val label: string,
+    val initial: string,
+    val rows: (string) -> Vector[(string, string)],
+    val changed: (string) -> unit,
+    val entered: (string) -> bool,
+    val left: () -> unit,
+    val enter: string,
+    val escape: string,
+    val width: int,
+    val takes: (char) -> bool = _ -> true,
+    val most: int = 200,
+): Modal
+  // The text on each side of the cursor.
+  private var before = initial
+  private var after = ""
+
+  // The text as typed so far.
+  text() -> string = before + after
+
+  override title() -> string = heading
+
+  override measure(maxWidth: int, maxHeight: int) -> (int, int)
+    val all = rows(text())
+    val values = all.foldLeft(0, (w, r) -> if r.0 == label then w else maxInt(w, textWidth(r.1)))
+    (
+      minInt(maxInt(labelWidth(all) + values + 2, width), maxWidth),
+      minInt(all.length + 2, maxHeight),
+    )
+
+  override draw(g: Grid, r: Rect)
+    val inside = r.pad(1, 0)
+    if inside.isEmpty() then return
+    val all = rows(text())
+    val room = maxInt(inside.h - 1, 1)
+    val field = all.indexWhere(p -> p.0 == label)
+    val shown = all.drop(minInt(maxInt(all.length - room, 0), maxInt(field, 0))).take(room)
+    val plain = Style.plain()
+    g.labelValues(
+      Rect(inside.x, inside.y, inside.w, shown.length),
+      shown.map(p -> if p.0 == label then (p.0, "") else p),
+      plain.with(Bold),
+      plain,
+      2,
+      inside,
+    )
+    val at = shown.indexWhere(p -> p.0 == label)
+    if at >= 0
+      val used = minInt(labelWidth(shown), inside.w - 1)
+      drawText(g, Rect(inside.x + used, inside.y + at, inside.w - used, 1))
+    if inside.h > 1
+      val y = inside.bottom() - 1
+      g.keyHints(
+        inside.x,
+        y,
+        [("Enter", enter), ("Esc", escape)],
+        KeyStyle,
+        plain,
+        Rect(inside.x, y, inside.w, 1),
+        cut = true,
+      )
+
+  // The text in the row `r`, the cursor a reversed cell; its start is left out where the cursor would
+  // be past the edge.
+  private drawText(g: Grid, r: Rect)
+    val behind = clusters(before)
+    val ahead = clusters(after)
+    val under = if ahead.isEmpty then 1 else ahead(0).width
+    var used = textWidth(before) + under
+    var from = 0
+    while from < behind.length and used > r.w
+      used -= behind(from).width
+      from += 1
+    val start = joined(behind.drop(from))
+    val at = r.x + textWidth(start)
+    g.text(r.x, r.y, start, Style.plain(), r)
+    g.text(at, r.y, if ahead.isEmpty then " " else ahead(0).text, Style.plain().with(Reverse), r)
+    g.text(at + under, r.y, joined(ahead.drop(1)), Style.plain(), r)
+
+  override handle(e: Event) -> bool
+    e match
+      KeyPress(Enter, _) -> return not entered(text())
+      KeyPress(Escape, _) ->
+        left()
+        return false
+      KeyPress(Char('u'), mods) if (mods & Ctrl) != 0 -> edit("", "")
+      KeyPress(Backspace, _) -> erase()
+      // what some terminals send for Backspace
+      KeyPress(Char('h'), mods) if (mods & Ctrl) != 0 -> erase()
+      KeyPress(Char(c), mods) if (mods & (Ctrl | Alt)) == 0 -> insert(c.toString)
+      KeyPress(Delete, _) -> edit(before, joined(clusters(after).drop(1)))
+      KeyPress(Left, _) ->
+        val cs = clusters(before)
+        put(joined(cs.dropRight(1)), joined(cs.takeRight(1)) + after)
+      KeyPress(Right, _) ->
+        val cs = clusters(after)
+        put(before + joined(cs.take(1)), joined(cs.drop(1)))
+      KeyPress(Home, _) -> put("", text())
+      KeyPress(End, _) -> put(text(), "")
+      Paste(t) -> insert(t)
+      _ -> ()
+    true
+
+  private erase() = edit(joined(clusters(before).dropRight(1)), after)
+
+  // Puts in at the cursor as much of `t` as the line takes and has room for.
+  private insert(t: string)
+    val taken = t.chars.map(c -> if c.isControl then ' ' else c).filter(c -> takes(c))
+    edit(before + taken.take(maxInt(most - text().charCount, 0)).mkString(""), after)
+
+  // The text either side of the cursor becomes `behind` and `ahead`.
+  private put(behind: string, ahead: string)
+    before = behind
+    after = ahead
+
+  // The same, with `changed` told where that is another text.
+  private edit(behind: string, ahead: string)
+    val was = text()
+    put(behind, ahead)
+    if text() != was then changed(text())
+
+private joined(cs: Vector[Cluster]) -> string = cs.map(c -> c.text).mkString("")
+
+// The columns the labels of `rows` take, with the two blank ones after them.
+private labelWidth(rows: Vector[(string, string)]) -> int = 2 + rows.foldLeft(
+  0,
+  (w, r) -> maxInt(w, textWidth(r.0)),
+)

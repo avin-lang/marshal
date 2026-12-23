@@ -7,11 +7,12 @@ module tests
 import avin.fs
 import avin.process
 import avin.process.Command
-import avin.threads.spawn
+import avin.threads.{Channel, spawn}
 import dev.avinlang.marshal
 import dev.avinlang.marshal.{CpuSample, GroupedCpu}
 import dev.avinlang.marshal.daemon
 import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.protocol.{Reply, Spec}
 import dev.avinlang.marshal.sched
 import dev.avinlang.marshal.takeslot
 
@@ -175,6 +176,37 @@ tsCore()
   // an exclusive job waits for take-slot's runs
   val ex = sched.Job(2, 2, sched.Normal, tsG, 0, true)
   assertEq(sched.decide([ex], [small], [], calm, tsCfg, 10), [])
+
+@test("take-slot: land.lock is released as its job ends, before the next pass; another job's end leaves it")
+tsReleasedAtTheEnd()
+  val home = tsDir()
+  defer fs.removeDirAll(home)
+  val holder = tsLive()
+  defer tsKill(holder)
+  val dir = takeslot.Dir(home + "/take-slot", process.pid())
+  fs.createDirAll(dir.dir).ok.get
+  val d = daemon.Daemon(home, marshal.Config(64 * tsG), Channel[daemon.Message]())
+  d.slots = Some(dir)
+  assert(dir.takeLanding())
+  dir.landed(holder)
+  d.landingPid = holder
+  val running = (id: long, level: string, pid: long) ->
+    val j = daemon.Job(id, Spec(["true"], "/tmp"), home + "/log", 0, level, "o", "d", "", tsG, "given", 0, "default")
+    j.state = "running"
+    j.pid = pid
+    d.jobs(id) = j
+    j
+  // each end is answered, and no pass has run: what the lock is now is what whoever waits finds
+  val ends = (j: daemon.Job) ->
+    val back = Channel[Reply](1)
+    d.waiters(j.id) = Buffer.from([back])
+    d.finish(j, learn.Exited, 0)
+    assert(back.receive().isDefined, "answered")
+  ends(running(1, "normal", process.pid()))
+  assertEq(dir.landing(), Some(holder))
+  ends(running(2, "critical", holder))
+  assert(not fs.exists(dir.landLock()), "land.lock outlived the job")
+  assertEq(d.landingPid, long(0))
 
 @test("take-slot: a critical job waits while someone else holds land.lock; other jobs do not")
 tsCoreLanding()

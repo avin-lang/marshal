@@ -70,6 +70,7 @@ module dev.avinlang.marshal.sched
 //   is nominated for it. That job then goes ahead of the quick jobs of its level, none takes its room,
 //   and it starts once the quick jobs already running have ended: at most one quick limit later,
 //   however many keep coming. No borrower is preempted for a job that waits only for quick ones.
+//   At most `Config.quickSlots` of them run at once; one beyond waits as if not there (slots.avin).
 // - In danger (`danger`: critical pressure, free memory below `killFloor`, or warn pressure with free
 //   memory below `memFloor`) nothing starts, and marshal's own jobs are evicted youngest first until
 //   what they are measured using covers the shortfall below `memFloor` (`protectionVictims`), critical
@@ -186,14 +187,15 @@ data Reading(
 // `cpuLimit` is the soft CPU check's limit in hundredths of a core (`cpuHeld`); 0 turns it off.
 // `poolPercent` is the share of the running jobs' untouched holds, beyond the largest, that the live
 // check and the budget keep room for (`pooled`), in percent; 100 keeps room for every job reaching its
-// hold at once.
+// hold at once. `quickSlots` is how many quick jobs run at once (`quickFree`).
 data Config(
     budget: long,
     memFloor: long = 2147483648,
     killFloor: long = 1073741824,
     cpuLimit: long = 0,
     poolPercent: long = PoolPercent,
-    spareWait: long = SpareWaitMs
+    spareWait: long = SpareWaitMs,
+    quickSlots: long = 2
 )
 
 // A borrower that has run at least `SpareRunMs` is spared by a waiting job until that job has been
@@ -377,23 +379,29 @@ roomBeside(running: Vector[Running], reading: Reading, cfg: Config, ahead: long)
 
 // `jobs` in the order a pass takes them: those a reservation takes `first` (their ids, `takenFirst`),
 // then the rest, each part in the order, but that a job with room `nominated` for it, or a waiter
-// marshal does not start (`outside`), has the quick jobs of its level after it (`quickAfter`).
-passOrder(jobs: Vector[Job], first: Vector[long], nominated: Vector[Nomination] = []) -> Vector[Job]
-  if first.isEmpty then return quickAfter(jobs, nominated)
+// marshal does not start (`outside`), has the quick jobs of its level after it (`quickAfter`), and that
+// the quick jobs of a level take turns by owner beside those `running` (`quickInTurn`).
+passOrder(
+    jobs: Vector[Job],
+    first: Vector[long],
+    nominated: Vector[Nomination] = [],
+    running: Vector[Running] = []
+) -> Vector[Job]
+  if first.isEmpty then return quickAfter(jobs, nominated, running)
   val ids = first.toSet
   val (taken, rest) = jobs.partition(j -> ids.contains(j.id))
-  quickAfter(taken, nominated) ++ quickAfter(rest, nominated)
+  quickAfter(taken, nominated, running) ++ quickAfter(rest, nominated, running)
 
-// `jobs` in the order, the quick jobs of each level moved after the last of its other jobs that has
-// room `nominated` for it or is `outside`: its turn has come, and no quick job takes it.
-private quickAfter(jobs: Vector[Job], nominated: Vector[Nomination]) -> Vector[Job]
+// `jobs` in the order, the quick jobs of each level, in their turns, moved after the last of its other
+// jobs that has room `nominated` for it or is `outside`: its turn has come, and no quick job takes it.
+private quickAfter(jobs: Vector[Job], nominated: Vector[Nomination], running: Vector[Running]) -> Vector[Job]
   if not jobs.exists(j -> j.quick) then return inOrder(jobs)
   val levels: Vector[Level] = [Critical, Urgent, Normal, Low]
   levels.flatMap(l ->
     val rest = inOrder(jobs.filter(j -> j.level == l and not j.quick))
     val last = rest.indices.filter(i -> rest(i).outside or nominated.exists(n -> n.id == rest(i).id)).toVector.lastOption
     val k = last.map(i -> i + 1).getOrElse(0)
-    rest.take(k) ++ inOrder(jobs.filter(j -> j.level == l and j.quick)) ++ rest.drop(k))
+    rest.take(k) ++ quickInTurn(jobs.filter(j -> j.level == l and j.quick), nominated, running) ++ rest.drop(k))
 
 // Whether `a` and `b` stand in the same part of a pass's order, where a quick job comes first: one
 // level, and both among the jobs a reservation takes `first` or neither.
@@ -747,7 +755,8 @@ private coverOf(ordered: Vector[Running], need: long) -> Vector[Running]
 // A quick job that does not fit has its own turn (it may preempt a borrower that started while it
 // waited) without taking the turn of the first other job of its level, so a line of waiting quick
 // jobs never keeps that one from preempting: there may then be a nomination for each. The jobs of
-// lower levels wait behind it as behind any job.
+// lower levels wait behind it as behind any job. One that waits for a quick slot (slots.avin) has no
+// turn at all: the pass goes on as if it were not there.
 decide(
     jobs: Vector[Job],
     running: Vector[Running],
@@ -759,7 +768,8 @@ decide(
     reservation: Option[Reservation] = None
 ) -> Vector[Action]
   val out = Buffer[Action]()
-  val waiting = jobs.filter(j -> eligible(j) and not j.outside).map(j -> j.id)
+  val open = withSlots(jobs, running, cfg)
+  val waiting = open.filter(j -> eligible(j) and not j.outside).map(j -> j.id)
   for n in nominated
     if not waiting.contains(n.id) then out += Unnominate(n.id)
   var noms = nominated.filter(n -> waiting.contains(n.id))
@@ -791,13 +801,13 @@ decide(
   var quickWaits: Option[Job] = None
   var quickCpu: Option[Job] = None
   // the jobs a reservation takes first, and whether it is for a share and they have had their turn
-  val eligibles = jobs.filter(eligible)
+  val eligibles = open.filter(eligible)
   val first = takenFirst(eligibles, live, reading, cfg, reservation)
   val share = shareOf(reservation, cfg)
   var pastFirst = false
   // the jobs taken first that have not started
   var waitingFirst = if first.isEmpty then [] else eligibles.filter(x -> first.contains(x.id))
-  for j in passOrder(eligibles, first, noms)
+  for j in passOrder(eligibles, first, noms, running)
     if share.isDefined and not pastFirst and not first.contains(j.id)
       // the rest of the budget is scheduled as though the share's jobs were not there: what they wait
       // for is kept from it (`keptFrom`), so they hold back none of the jobs after them
@@ -811,6 +821,13 @@ decide(
       quickCpu = None
     // a waiter marshal cannot start (take-slot's) holds back everything after it in the order
     if j.outside then break
+    // a quick job the slots have no place for waits as if not there: no room is held for it
+    if j.quick and quickFree(live, cfg) <= 0
+      if noms.exists(n -> n.id == j.id)
+        out += Unnominate(j.id)
+        noms = noms.filter(n -> n.id != j.id)
+      waitingFirst = waitingFirst.filter(x -> x.id != j.id)
+      continue
     // a waiting quick job leaves the other jobs of its level their turn, and holds back the rest
     if quickWaits.exists(q -> not peers(q, j, first)) then blockedAhead = true
     if quickCpu.exists(q -> not peers(q, j, first)) then cpuAhead = true

@@ -3,10 +3,15 @@ module tests
 // `marshal top` without a terminal: the overview made from a listing, the header's memory and
 // machine lines, the STATE cells, the keys, and paging back through the event log.
 import avin.fs
+import dev.avinlang.marshal.cli
 import dev.avinlang.marshal.protocol.{JobView, NominationView, ReservationView, StatusView, Request}
 import dev.avinlang.marshal.top
-import dev.avinlang.marshal.top.{App, Ask, KillJob, Overview, Page, Stay}
-import dev.avinlang.tui.{Char, Down, End, Grid, KeyPress}
+import dev.avinlang.marshal.top.{Action, App, Ask, KillJob, Overview, Page, Quit, Stay}
+
+import dev.avinlang.tui.{
+  Backspace, Char, Ctrl, Delete, Down, End, Enter, Escape, F, Grid, Home, Key, KeyPress, Left,
+  PageDown, Paste, Resize, Right, Stop
+}
 
 // A job of the listing: `state`, at `level`, with `extra` changes made by the caller.
 tj(id: long, state: string, level: string = "normal", outcome: string = "", why: string = "") -> JobView =
@@ -145,6 +150,231 @@ killKey()
   val _ = drawn(app)
   assertEq(app.handle(KeyPress(Char('y'), 0)), KillJob(1))
 
+// A job running for `ran` minutes of a deadline of `deadline` minutes.
+timed(id: long, ran: long, deadline: long) -> JobView =
+  tj(id, "running") with {
+    elapsedMs = ran * 60000,
+    deadlineMs = deadline * 60000,
+    description = "unit tests",
+  }
+
+// top showing `jobs`, drawn once, with the highlight on the first.
+showing(jobs: Vector[JobView]) -> App
+  val app = withOverview(top.overviewOf(jobs, st()))
+  app.touch(0)
+  val _ = drawn(app)
+  app
+
+pressed(app: App, keys: string) -> Action = keys.chars.foldLeft(
+  Stay,
+  (_, c) -> app.handle(KeyPress(Char(c), 0)),
+)
+
+// Checks that `a` asks to add `minutes` to job `id`'s deadline, and nothing else, and says `said`.
+asksFor(a: Action, id: long, minutes: long, said: string) = a match
+  Ask(Request.Amend(job, level, mem, ms, add, description, after, _, quick, _), text) ->
+    assertEq((job, ms, add, text), (id, minutes * 60000, true, said))
+    assertEq((level, mem, description, after, quick), ("", long(-1), None, None, false))
+  other -> fail(s"not a deadline amended: $other")
+
+@test(
+  "top: + adds 30 minutes to the selected job's deadline, each press another 30; - does nothing"
+)
+plusKey()
+  val app = showing([timed(1234, 72, 120)])
+  asksFor(pressed(app, "+"), 1234, 30, "deadline of 1234: 2h → 2h30m")
+  app.update(top.overviewOf([timed(1234, 72, 150)], st()))
+  asksFor(pressed(app, "+"), 1234, 30, "deadline of 1234: 2h30m → 3h")
+  assertEq(pressed(app, "-"), Stay)
+  assertEq(app.message, "")
+
+@test("top: + for a queued job, whose highlight a key has moved to")
+plusQueued()
+  val app = showing([timed(1, 1, 60), tj(2, "queued") with {deadlineMs = 2700000}])
+  val _ = app.handle(KeyPress(Down, 0))
+  asksFor(pressed(app, "+"), 2, 30, "deadline of 2: 45m → 1h15m")
+
+@test("top: + with the highlight hidden only shows it and says what a second press does")
+plusHidden()
+  val app = withOverview(top.overviewOf([timed(7, 1, 60)], st()))
+  val _ = drawn(app)
+  assertEq(pressed(app, "+"), Stay)
+  assertEq(app.message, "+ again adds 30m to job 7")
+  asksFor(pressed(app, "+"), 7, 30, "deadline of 7: 1h → 1h30m")
+
+@test("top: + and d on an ended job, a job with no deadline, and no job say why nothing is added")
+noTimeAdded()
+  for key in ["+", "d"]
+    for (jobs, why) in [
+      ([tj(5, "ended", outcome = "exit")], "job 5 has already ended"),
+      ([tj(6, "running")], "job 6 has no deadline to add time to"),
+      ([], "no job selected"),
+    ]
+      val app = showing(jobs)
+      assertEq(pressed(app, key), Stay)
+      assertEq(app.message, why)
+      assert(app.modals.isEmpty(), why)
+
+@test(
+  "top: d opens a dialog with the job, its run time, its deadline, and what it becomes as one types; Enter adds it"
+)
+timeDialog()
+  val app = showing([timed(1234, 72, 120)])
+  assertEq(pressed(app, "d"), Stay)
+  val opened = screen(drawn(app))
+  for words in [
+    "Add time to job 1234's deadline",
+    "unit tests",
+    "running for 1:12:00",
+    "2h, 48:00 left",
+  ]
+    assert(opened.contains(words), s"$words in $opened")
+  assertEq(pressed(app, "45"), Stay)
+  assert(screen(drawn(app)).contains("2h45m, 1:33:00 left"), screen(drawn(app)))
+  // the unit counts, and what was typed can be taken back
+  assertEq(pressed(app, "s"), Stay)
+  assert(screen(drawn(app)).contains("2h00m45s, 48:45 left"), screen(drawn(app)))
+  assertEq(app.handle(KeyPress(Backspace, 0)), Stay)
+  asksFor(app.handle(KeyPress(Enter, 0)), 1234, 45, "deadline of 1234: 2h → 2h45m")
+  assert(app.modals.isEmpty(), "closed")
+
+@test(
+  "top: the dialog takes 45, 45m, 2h and 90s, and a paste; other keys, q and k among them, do nothing"
+)
+timeDialogUnits()
+  for (typed, ms) in [
+    ("45", 2700000),
+    ("45m", 2700000),
+    ("2h", 7200000),
+    ("90s", 90000),
+    ("q+4k -5", 2700000),
+  ]
+    val app = showing([timed(1, 1, 60)])
+    val _ = pressed(app, "d")
+    assertEq(pressed(app, typed), Stay)
+    app.handle(KeyPress(Enter, 0)) match
+      Ask(Request.Amend(_, _, _, added, _, _, _, _, _, _), _) -> assertEq(added, long(ms))
+      other -> fail(s"$typed: $other")
+  val app = showing([timed(1, 1, 60)])
+  val _ = pressed(app, "d")
+  assertEq(app.handle(Paste("2h\n")), Stay)
+  asksFor(app.handle(KeyPress(Enter, 0)), 1, 120, "deadline of 1: 1h → 3h")
+
+@test(
+  "top: Enter on an empty field or no time leaves the dialog open; Escape closes it and adds nothing"
+)
+timeDialogRefuses()
+  val app = showing([timed(1, 1, 60)])
+  val _ = pressed(app, "d")
+  for typed in ["", "0", "m"]
+    assertEq(pressed(app, typed), Stay)
+    assertEq(app.handle(KeyPress(Enter, 0)), Stay)
+    assert(not app.modals.isEmpty(), s"open after `$typed`")
+  assert(screen(drawn(app)).contains("not a time"), screen(drawn(app)))
+  assertEq(app.handle(Resize(100, 20)), Stay)
+  assert(not app.modals.isEmpty(), "a resize leaves it open")
+  // Ctrl-H is Backspace on some terminals
+  for _ in 1..2 do assertEq(app.handle(KeyPress(Char('h'), Ctrl)), Stay)
+  assert(screen(drawn(app)).contains("type 45"), screen(drawn(app)))
+  assertEq(app.handle(KeyPress(Escape, 0)), Stay)
+  assert(app.modals.isEmpty(), "closed")
+  assertEq(app.message, "no time added")
+  assertEq(pressed(app, "q"), Quit)
+
+@test(
+  "top: the open dialog follows its job from one snapshot to the next, whatever the filter, and marks an amended deadline"
+)
+timeDialogFollows()
+  val app = showing([timed(1, 10, 60)])
+  // only running jobs are listed
+  val _ = pressed(app, "fd")
+  app.update(top.overviewOf([timed(1, 20, 90) with {deadlineFrom = "amended"}], st()))
+  val text = screen(drawn(app))
+  assert(
+    text.contains("running for 20:00") and text.contains("1h30m, 1:10:00 left (amended)"),
+    text,
+  )
+  // it ends while the dialog is open: that shows, and Enter leaves the answer to the daemon
+  app.update(top.overviewOf([timed(1, 21, 90) with {state = "ended", outcome = "exit"}], st()))
+  assert(screen(drawn(app)).contains("exit 0"), screen(drawn(app)))
+  assertEq(pressed(app, "5"), Stay)
+  asksFor(app.handle(KeyPress(Enter, 0)), 1, 5, "deadline of 1: 1h30m → 1h35m")
+
+@test("top: on a short screen the dialog keeps its field, what the deadline becomes, and its keys")
+timeDialogShort()
+  val app = showing([timed(1, 72, 120)])
+  val _ = pressed(app, "d45")
+  val text = screen(drawn(app, 60, 5))
+  for words in ["add", "becomes", "2h45m, 1:33:00 left", "Enter add  Esc cancel"]
+    assert(text.contains(words), s"$words in $text")
+
+@test("top: the time in the dialog is edited at its cursor, and Ctrl-C there ends top")
+timeDialogEdits()
+  val app = showing([timed(1, 1, 60)])
+  val _ = pressed(app, "d5m")
+  val _ = app.handle(KeyPress(Home, 0))
+  val _ = pressed(app, "4")
+  asksFor(app.handle(KeyPress(Enter, 0)), 1, 45, "deadline of 1: 1h → 1h45m")
+  val _ = pressed(app, "d")
+  assertEq(app.handle(KeyPress(Char('c'), Ctrl)), Quit)
+
+@test("top: a filter and the dialog that adds time work beside each other")
+timeWithFilter()
+  val app = showing([timed(1, 1, 60), timed(2, 1, 60) with {description = "docs"}])
+  val _ = pressed(app, "/docs")
+  val _ = app.handle(KeyPress(Enter, 0))
+  val _ = pressed(app, "d+/45")
+  assertEq(app.text, "docs")
+  assert(screen(drawn(app)).contains("Add time to job 2's deadline"), screen(drawn(app)))
+  asksFor(app.handle(KeyPress(Enter, 0)), 2, 45, "deadline of 2: 1h → 1h45m")
+  // in the filter's dialog the keys that add time are text
+  assertEq(pressed(app, "/+d"), Stay)
+  assertEq(app.text, "docs+d")
+
+@test("top: the bottom line names every key whole at 80 columns but d, and all of them at 100")
+bottomLineKeys()
+  val app = showing([timed(1, 1, 60)])
+  val narrow = drawn(app, 80, 12).rowText(11)
+  val wide = drawn(app, 100, 12).rowText(11)
+  for (key, word) in top.footerKeys
+    assert(wide.contains(key + word.trim), wide)
+    if key != top.TimeKey then assert(narrow.contains(key + word.trim), narrow)
+
+@test("top: a deadline is written with no part that is nothing")
+lengthTexts()
+  for (ms, text) in [
+    (7200000, "2h"),
+    (9000000, "2h30m"),
+    (7500000, "2h05m"),
+    (2700000, "45m"),
+    (90000, "1m30s"),
+    (45000, "45s"),
+    (3737000, "1h02m17s"),
+    (3605000, "1h00m05s"),
+    (0, "0s"),
+  ] do assertEq(top.lengthText(long(ms)), text)
+
+@test(
+  "top: a message too long for the room beside the keys has the whole bottom line until the next key"
+)
+longMessage()
+  val app = showing([timed(1, 1, 60)])
+  app.message = "job 1 is already being stopped (timeout): a new deadline comes too late"
+  val g = drawn(app, 80, 12)
+  assertEq(g.rowText(11).trim, app.message)
+  val _ = app.handle(KeyPress(Down, 0))
+  assert(drawn(app, 80, 12).rowText(11).startsWith("hHelp"), "the keys are back")
+
+@test("top: the bottom line names d from 100 columns, and the help names + and d at every width")
+timeKeysNamed()
+  val app = showing([timed(1, 1, 60)])
+  assert(drawn(app, 100, 12).rowText(11).contains("dTime"), drawn(app, 100, 12).rowText(11))
+  assert(not drawn(app, 80, 12).rowText(11).contains("dTime"), drawn(app, 80, 12).rowText(11))
+  val named = top.helpLines.filter(l -> l.startsWith("+  d "))
+  assertEq(named.length, 1)
+  // whole in the help's box at 80 columns: a border and a blank column at each side
+  assert(named(0).charCount <= 76, named(0))
+
 @test("top: an ended job is not killed")
 killEnded()
   val app = withOverview(top.overviewOf([tj(5, "ended", outcome = "exit")], st()))
@@ -195,3 +425,373 @@ endLoadsHistory()
   val _ = app.handle(KeyPress(End, 0))
   val _ = drawn(app)
   assertEq(app.selected().map(j -> j.id), Some(long(7)))
+
+// Jobs with their own owners, kinds, descriptions and commands, for the filter typed with `/`.
+named() -> Vector[JobView] = [
+  tj(1, "running") with {owner = "avin", kind = "gate", description = "Merge TRAIN 82"},
+  tj(2, "running", "urgent") with {
+    owner = "sysl",
+    kind = "stage2-build",
+    description = "train: stage 2",
+  },
+  tj(3, "queued", why = "blocked (needs 8G, 4G free)") with {
+    owner = "avin",
+    kind = "lint",
+    description = "Übersicht café",
+  },
+  tj(4, "ended", outcome = "timeout") with {
+    owner = "avin",
+    kind = "docs",
+    argv = ["make", "train-docs"],
+  },
+  tj(5, "ended", outcome = "exit") with {owner = "texish", kind = "docs", code = 3},
+]
+
+press(app: App, k: Key)
+  assertEq(app.handle(KeyPress(k, 0)), Stay)
+
+typeText(app: App, text: string)
+  for c in text.chars do press(app, Char(c))
+
+// `app` with the dialog opened, `text` typed and kept.
+filterBy(app: App, text: string)
+  press(app, Char('/'))
+  typeText(app, text)
+  press(app, Enter)
+
+shownIds(app: App) -> Vector[long] = app.shown.map(l -> l.job.id)
+
+// The jobs shown of `jobs` once `text` is typed.
+matching(jobs: Vector[JobView], text: string) -> Vector[long]
+  val app = withOverview(top.overviewOf(jobs, st()))
+  filterBy(app, text)
+  shownIds(app)
+
+@test(
+  "top filter: a word matches a job's number, owner, kind, level, state, description or command, in any case"
+)
+filterFields()
+  assertEq(matching(named(), "train"), [long(1), long(2), long(4)])
+  assertEq(matching(named(), "TRAIN"), [long(1), long(2), long(4)])
+  assertEq(matching(named(), "texish"), [long(5)])
+  assertEq(matching(named(), "stage2"), [long(2)])
+  assertEq(matching(named(), "urgent"), [long(2)])
+  assertEq(matching(named(), "train-docs"), [long(4)])
+  assertEq(matching([tj(17, "running"), tj(18, "running")], "17"), [long(17)])
+  // the state: as the daemon names it, and as the STATE column says it
+  assertEq(matching(named(), "ended"), [long(5), long(4)])
+  assertEq(matching(named(), "timeout"), [long(4)])
+  assertEq(matching(named(), "blocked"), [long(3)])
+  assertEq(matching(listing(), "borrowing"), [long(4)])
+  // a queued job's place in the queue is not its number
+  assertEq(matching(listing(), "#"), [])
+
+@test(
+  "top filter: every word must be found, each anywhere, in any order; blanks around them do not count"
+)
+filterWords()
+  assertEq(matching(named(), "train avin"), [long(1), long(4)])
+  assertEq(matching(named(), "  avin   TRAIN docs "), [long(4)])
+  assertEq(matching(named(), "train texish"), [])
+  assertEq(matching(named(), "   "), [long(1), long(2), long(3), long(5), long(4)])
+  // no pattern language, and a word is not found across two fields
+  assertEq(matching(named(), "tra.n"), [])
+  assertEq(matching(named(), "*"), [])
+  assertEq(matching(named(), "avingate"), [])
+
+@test("top filter: text beyond ASCII matches in either case and however its accents are encoded")
+filterNonAscii()
+  assertEq(matching(named(), "über"), [long(3)])
+  assertEq(matching(named(), "CAFÉ"), [long(3)])
+  assertEq(matching(named(), "cafe\u{301}"), [long(3)])
+  val greek = [
+    tj(1, "running") with {description = "ΟΔΟΣ"},
+    tj(2, "running") with {description = "漢字 build"},
+  ]
+  assertEq(matching(greek, "οδοσ"), [long(1)])
+  assertEq(matching(greek, "字"), [long(2)])
+
+@test(
+  "top filter: the table narrows at each key; Backspace, Delete, the arrows, Home, End and Ctrl-U edit the text"
+)
+filterEditing()
+  val app = withOverview(top.overviewOf(named(), st()))
+  press(app, Char('/'))
+  assertEq(shownIds(app).length, 5)
+  typeText(app, "do")
+  assertEq(shownIds(app), [long(5), long(4)])
+  typeText(app, "x")
+  assertEq(shownIds(app), [])
+  press(app, Backspace)
+  assertEq(app.text, "do")
+  assertEq(shownIds(app), [long(5), long(4)])
+  press(app, Home)
+  typeText(app, "é")
+  assertEq(app.text, "édo")
+  press(app, Right)
+  press(app, Left)
+  press(app, Left)
+  press(app, Delete)
+  assertEq(app.text, "do")
+  press(app, End)
+  typeText(app, "cs")
+  assertEq(app.text, "docs")
+  // an accent goes with its letter
+  typeText(app, "e\u{301}")
+  press(app, Backspace)
+  assertEq(app.text, "docs")
+  assertEq(app.handle(KeyPress(Char('u'), Ctrl)), Stay)
+  assertEq(app.text, "")
+  assertEq(shownIds(app).length, 5)
+  // nothing to erase, and keys that edit nothing
+  press(app, Backspace)
+  press(app, Delete)
+  press(app, Down)
+  assertEq(app.handle(KeyPress(Char('x'), Ctrl)), Stay)
+  assertEq(app.text, "")
+  // a paste is one line
+  assertEq(app.handle(Paste("avin\ntrain")), Stay)
+  assertEq(app.text, "avin train")
+  assertEq(shownIds(app), [long(1), long(4)])
+
+@test("top filter: letters that are keys of the table go into the text while the dialog is open")
+filterTakesEveryKey()
+  val app = withOverview(top.overviewOf(named(), st()))
+  press(app, F(4))
+  typeText(app, "qkfophls/?")
+  assertEq(app.text, "qkfophls/?")
+  assertEq(app.filter, top.ShowAll)
+  assertEq(app.owner, None)
+  assert(not app.helpShown())
+  // a resize leaves the dialog open; Ctrl-C and a stop end top
+  assertEq(app.handle(Resize(100, 30)), Stay)
+  typeText(app, "!")
+  assertEq(app.text, "qkfophls/?!")
+  assertEq(app.handle(KeyPress(Char('c'), Ctrl)), Quit)
+  assertEq(app.handle(Stop(15)), Quit)
+
+@test(
+  "top filter: Enter keeps the text, the dialog opens on it again, and Escape there puts it and the highlight back"
+)
+filterKeepAndCancel()
+  val app = withOverview(top.overviewOf(named(), st()))
+  filterBy(app, "train")
+  press(app, Down)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  press(app, Char('/'))
+  typeText(app, " docs")
+  assertEq(shownIds(app), [long(4)])
+  assertEq(app.selected().map(j -> j.id), Some(long(4)))
+  press(app, Escape)
+  assertEq(app.text, "train")
+  assertEq(shownIds(app), [long(1), long(2), long(4)])
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  // an empty text and Enter removes it
+  press(app, Char('/'))
+  for _ in 0..<5 do press(app, Backspace)
+  press(app, Enter)
+  assertEq(app.text, "")
+  assertEq(shownIds(app).length, 5)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+
+@test(
+  "top filter: Escape closes an open log first, then drops the filter, the highlight staying on its job"
+)
+filterEscapeDrops()
+  val app = withOverview(top.overviewOf(named(), st()))
+  filterBy(app, "docs")
+  press(app, Down)
+  press(app, Enter)
+  assertEq(app.logOf.map(j -> j.id), Some(long(4)))
+  press(app, Escape)
+  assertEq(app.logOf, None)
+  assertEq(app.text, "docs")
+  press(app, Escape)
+  assertEq(app.text, "")
+  assertEq(shownIds(app).length, 5)
+  assertEq(app.selected().map(j -> j.id), Some(long(4)))
+  press(app, Escape)
+  assertEq(shownIds(app).length, 5)
+
+@test(
+  "top filter: the highlight stays on its job while the job matches, through a text that matches nothing too"
+)
+filterHighlight()
+  val app = withOverview(top.overviewOf(named(), st()))
+  press(app, Down)
+  press(app, Down)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  press(app, Char('/'))
+  typeText(app, "train")
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  typeText(app, "zz")
+  assertEq(app.selected(), None)
+  press(app, Backspace)
+  press(app, Backspace)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+
+@test("top filter: it holds beside f and o, which keep their meaning")
+filterWithStatesAndOwners()
+  val app = withOverview(top.overviewOf(named(), st()))
+  filterBy(app, "train")
+  press(app, Char('f'))
+  assertEq(app.filter, top.ShowRunning)
+  assertEq(shownIds(app), [long(1), long(2)])
+  // the first owner of all the jobs there are, matching or not
+  press(app, Char('o'))
+  assertEq(app.owner, Some("avin"))
+  assertEq(shownIds(app), [long(1)])
+  assert(
+    screen(drawn(app)).contains("filter: running, train  owner: avin  1 of 1 job"),
+    screen(drawn(app)),
+  )
+  press(app, Char('f'))
+  assertEq(shownIds(app), [])
+  assert(screen(drawn(app)).contains("no queued job of avin matches `train`"), screen(drawn(app)))
+  press(app, Escape)
+  assertEq(app.filter, top.ShowQueued)
+  assertEq(app.owner, Some("avin"))
+  assertEq(shownIds(app), [long(3)])
+
+@test(
+  "top filter: a refresh brings in jobs that match and drops those gone, the highlight on its job, and none that do not"
+)
+filterRefresh()
+  val app = withOverview(top.overviewOf(named(), st()))
+  filterBy(app, "train")
+  press(app, Down)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  val more = [
+    tj(8, "running") with {description = "train 9"},
+    tj(9, "running") with {description = "other"},
+  ]
+  app.update(top.overviewOf(more ++ named().drop(1), st()))
+  assertEq(shownIds(app), [long(8), long(2), long(4)])
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  // every match goes, and one comes back
+  app.update(top.overviewOf([tj(9, "running")], st()))
+  assertEq(shownIds(app), [])
+  assertEq(app.selected(), None)
+  assertEq(app.handle(KeyPress(Char('k'), 0)), Stay)
+  assertEq(app.message, "no job selected")
+  app.update(top.overviewOf(more, st()))
+  assertEq(app.selected().map(j -> j.id), Some(long(8)))
+  // the dialog's text holds across a refresh too
+  press(app, Char('/'))
+  typeText(app, " 9")
+  app.update(top.overviewOf(more ++ named(), st()))
+  assertEq(shownIds(app), [long(8)])
+
+@test("top filter: k kills the highlighted job of those shown, never one hidden")
+filterKill()
+  val app = withOverview(top.overviewOf(named(), st()))
+  val _ = drawn(app)
+  // the highlight is on job 1, which the filter hides
+  filterBy(app, "stage")
+  val _ = drawn(app)
+  press(app, Char('k'))
+  assertEq(app.confirming.map(j -> j.id), Some(long(2)))
+  assertEq(app.handle(KeyPress(Char('y'), 0)), KillJob(2))
+  // with nothing shown there is nothing to kill
+  filterBy(app, "nothing-such")
+  val _ = drawn(app)
+  press(app, Char('k'))
+  assertEq(app.confirming, None)
+  assertEq(app.message, "no job selected")
+
+@test(
+  "top filter: the screen says what is in force and how many jobs match, and when none does, at 40 columns too"
+)
+filterShown()
+  val app = withOverview(top.overviewOf(named(), st()))
+  assert(screen(drawn(app)).contains("filter: all"), screen(drawn(app)))
+  filterBy(app, "train")
+  assert(drawn(app).rowText(0).endsWith("filter: train  3 of 5 jobs"), drawn(app).rowText(0))
+  for w in [40, 60, 80]
+    val text = screen(drawn(app, w))
+    assert(text.contains("filter: train  3 of 5 jobs"), text)
+  filterBy(app, " no such text")
+  for w in [40, 60, 80, 120]
+    val text = screen(drawn(app, w))
+    assert(text.contains("0 of 5 jobs"), text)
+    assert(text.contains("no job matches `train no such text`"), text)
+  // the count shows whole beside a text too long for the line
+  filterBy(app, "x" repeat 100)
+  assert(screen(drawn(app, 40)).contains("…  0 of 5 jobs"), screen(drawn(app, 40)))
+  // the dialog fits any screen
+  press(app, Char('/'))
+  for w in 1..12
+    for h in 1..12
+      val _ = drawn(app, w, h)
+
+@test(
+  "top filter: PgDn goes on to the earlier jobs that match, 2,000 looked through at a press, and End to the oldest"
+)
+filterHistory()
+  val app = withOverview(top.overviewOf(named(), st()))
+  // jobs 6000 down to 1001, one of them, 1500, in a train
+  val old = (6000..1001 by -1).map(
+    i -> tj(long(i), "ended", outcome = "exit") with {
+      description = if i == 1500 then "old train" else "plain",
+    }
+  ).toVector
+  var pages = 0
+  app.history = Some(
+    (before, limit) ->
+      pages += 1
+      Ok(top.pageOf(old, before, limit))
+  )
+  filterBy(app, "train")
+  press(app, End)
+  assertEq(shownIds(app), [long(1), long(2), long(4), long(1500)])
+  assertEq(app.selected().map(j -> j.id), Some(long(1500)))
+  assertEq(pages, 50)
+  assertEq(app.among, 5005)
+  // `f` round to all again forgets the pages; PgDn then looks through a bounded number at a time
+  for _ in 0..<4 do press(app, Char('f'))
+  assertEq(shownIds(app), [long(1), long(2), long(4)])
+  press(app, Home)
+  for _ in 0..<2 do press(app, Down)
+  for n in 1..2
+    pages = 0
+    press(app, PageDown)
+    assertEq(app.message, "no match in 2,000 earlier jobs; PgDn looks further")
+    assertEq(pages, top.SearchPages)
+    assertEq(app.among, 5 + 2000 * n)
+    assertEq(app.selected().map(j -> j.id), Some(long(4)))
+  press(app, PageDown)
+  assertEq(app.selected().map(j -> j.id), Some(long(1500)))
+  press(app, PageDown)
+  assertEq(app.message, "no earlier job matches")
+  // the pages loaded are there without the filter, each job once
+  press(app, Escape)
+  assertEq(shownIds(app).length, 5005)
+  assertEq(shownIds(app).distinct.length, 5005)
+
+@test("top filter: the first match among earlier jobs is found when none of the snapshot's matches")
+filterHistoryFromNothing()
+  val app = withOverview(top.overviewOf(named(), st()))
+  val old = (90..10 by -1).map(i -> tj(long(i), "ended", outcome = "exit")).toVector
+  // the log holds the snapshot's ended jobs too
+  val log = named().filter(j -> j.state == "ended").reverse ++ old
+  app.history = Some((before, limit) -> Ok(top.pageOf(log, before, limit)))
+  filterBy(app, "42")
+  assert(
+    screen(drawn(app)).contains("no job matches `42`; PgDn looks through earlier ones"),
+    screen(drawn(app)),
+  )
+  press(app, PageDown)
+  assertEq(shownIds(app), [long(42)])
+  assertEq(app.selected().map(j -> j.id), Some(long(42)))
+  press(app, Escape)
+  assertEq(shownIds(app).distinct.length, shownIds(app).length)
+
+@test("top filter: the help and `marshal top --help` name its keys")
+filterHelp()
+  val help = top.helpLines.mkString("\n")
+  assert(help.contains("/  F4"), help)
+  val said = cli.commandHelp("top").get
+  for l in top.helpLines do assert(said.contains(l), s"top --help: $l")
+  // whole on a screen of 80 columns, inside the help's border
+  val from = top.helpLines.indexWhere(l -> l.startsWith("/  F4"))
+  for l in top.helpLines.slice(from, from + 4) do assert(l.charCount <= 77, l)

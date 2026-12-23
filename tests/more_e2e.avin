@@ -74,6 +74,13 @@ grepE2e()
   assertEq((r.code, r.out.trim), (0, "ERR one"))
   assertEq(m(home, "grep", "-c", id.toString, "^(alpha|beta)$").out.trim, "2")
   assertEq(m(home, "grep", id.toString, "zzz").code, 1)
+  assertEq(m(home, "grep", id.toString, "zzz").out, "")
+  // an escaped operator is named on standard error (`m` gives both streams) when nothing matched
+  val hinted = m(home, "grep", id.toString, "alpha\\|beta")
+  assertEq((hinted.code, hinted.out.trim.lines.toVector.length), (1, 1))
+  assert(hinted.out.contains("patterns are extended"), hinted.out)
+  assertEq(m(home, "grep", "-F", id.toString, "alpha\\|beta").out, "")
+  assertEq(m(home, "grep", "-v", id.toString, "alpha\\|beta").code, 0)
   assertEq(m(home, "grep", "999", "x").code, 2)
 
 @test("e2e events: the logged events a filter passes, kind= and level= among them")
@@ -158,6 +165,54 @@ amendE2e()
   val w = jobOf(home, q)
   assertEq((w.deadlineMs, w.level), (long(900000), "low"))
   assertEq(m(home, "kill", q.toString).code, 0)
+
+// A command that outlives SIGTERM, so its job is seen while it is being stopped.
+val Stubborn: Vector[string] = ["--", "sh", "-c", "trap '' TERM; while :; do sleep 0.2; done"]
+
+@test(
+  "e2e amend --deadline: refused once a job is being stopped at its deadline or killed, and past the longest time there is"
+)
+amendDeadlineTooLateE2e()
+  val home = newHome("{\"memory\": \"10G\", \"preempt_grace\": \"6s\", \"kill_grace\": \"6s\"}")
+  defer cleanUp(home)
+  val late = submitted(home, (["--mem", "1G", "--deadline", "2s"] ++ Stubborn)*)
+  assert(within(20000, () -> jobOf(home, late).state == "stopping"), "it is being stopped")
+  val r = m(home, "amend", late.toString, "--deadline", "+30m")
+  assertEq(r.code, 2)
+  assert(
+    r.out.contains(s"job $late is already being stopped (timeout): a new deadline comes too late"),
+    r.out,
+  )
+  assertEq(jobOf(home, late).deadlineMs, long(2000))
+  assert(within(20000, () -> jobOf(home, late).state == "ended"), "it ends")
+  assertEq(jobOf(home, late).outcome, "timeout")
+  val shot = submitted(home, (["--mem", "1G", "--deadline", "5m"] ++ Stubborn)*)
+  assert(runningSoon(home, shot))
+  // a sum past the longest time is refused, not carried out
+  assertEq(m(home, "amend", shot.toString, "--deadline", "+9223372036854775s").code, 2)
+  assertEq(m(home, "kill", shot.toString).code, 0)
+  val k = m(home, "amend", shot.toString, "--deadline", "+30m")
+  assertEq(k.code, 2)
+  assert(k.out.contains("already being stopped (killed)"), k.out)
+
+@test(
+  "e2e amend --deadline: a job being preempted takes more time, and has it when it is queued again"
+)
+amendDeadlinePreemptedE2e()
+  val home = newHome("{\"memory\": \"10G\", \"preempt_grace\": \"6s\", \"kill_grace\": \"6s\"}")
+  defer cleanUp(home)
+  val a = submitted(home, "--mem", "2G", "--", "sleep", "300")
+  assert(runningSoon(home, a))
+  // it waits for memory, and the borrower that starts past it is preempted once it would fit
+  val ahead = submitted(home, "--mem", "9G", "--", "sleep", "300")
+  val borrower = submitted(home, (["--mem", "3G", "--deadline", "5m"] ++ Stubborn)*)
+  assert(runningSoon(home, borrower))
+  assertEq(m(home, "kill", a.toString).code, 0)
+  assert(within(20000, () -> jobOf(home, borrower).state == "stopping"), "it is being preempted")
+  assertEq(m(home, "amend", borrower.toString, "--deadline", "+30m").code, 0)
+  assert(within(20000, () -> jobOf(home, borrower).state == "queued"), "it is queued again")
+  assertEq(jobOf(home, borrower).deadlineMs, long(35 * 60000))
+  assert(runningSoon(home, ahead))
 
 @test("e2e amend --mem learned: a queued job drops a given size for the learned, family or default one; an external job and a bad value are refused")
 amendLearnedE2e()
