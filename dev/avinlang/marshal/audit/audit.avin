@@ -59,16 +59,16 @@ private countedOf(ev: Json) -> long
 // A start while a job of a higher level was queued: whether that job `fit` by reservations
 // (`fitted`, `not fitted`, or `unknown` where no budget was given and the start logged none). A job
 // that did not fit says `because`: `memory`, `polite`, `machine` (the live reading), `pressure`,
-// `disk` or `exclusive`; empty where the log of that start could not say. `kind` is the why-kind the
-// start listed for that job among those it passed over (`unlisted` where the start lists jobs and not
-// that one; empty where the start listed none, as an older log's).
+// `disk`, `quick slots` (every slot was taken) or `exclusive`; empty where the log of that start could
+// not say. `kind` is the why-kind the start listed for that job among those it passed over (`unlisted`
+// where the start lists jobs and not that one; empty where the start listed none, as an older log's).
 data Inversion(starter: long, waiting: long, fit: string, because: string = "", kind: string = "")
 
 // A start that passed a job of its own level which came first: `reason` is `borrowing`, `quick` (one
-// of the two is a quick job, which goes ahead of its level and may start beside a job that waits),
-// `dependency` or `held` where the earlier job could not be started, or the daemon's own WHY kind of
-// the earlier job where that kind is one of `ByDesignJumps`, else `unexplained`; `kind` as for an
-// `Inversion`.
+// of the two is a quick job, which goes ahead of its level and may start beside a job that waits, or
+// both are and their owners take turns), `dependency` or `held` where the earlier job could not be
+// started, or the daemon's own WHY kind of the earlier job where that kind is one of `ByDesignJumps`,
+// else `unexplained`; `kind` as for an `Inversion`.
 data Jump(starter: long, earlier: long, reason: string, kind: string = "")
 
 // The WHY kinds of a passed-over earlier job of the starter's level that the scheduler leaves behind
@@ -87,7 +87,8 @@ data Wait(id: long, level: string, ms: long, why: string, at: long = 0, kept: lo
 // budget was pooled), the room the live check `kept` for what they held and had not touched
 // (`sched.pooled`; the whole of it in a log from before the untouched holds were pooled), the room
 // nominated for jobs (id, bytes), the bytes available (-1 unread), whether the machine was calm and
-// the disk had room, and the floor.
+// the disk had room, the floor, and how many quick slots were free (`sched.quickFree`; None in a log
+// from before there were slots).
 data Facts(
     budget: long,
     counted: long,
@@ -96,7 +97,8 @@ data Facts(
     available: long,
     calm: bool,
     diskOk: bool,
-    floor: long
+    floor: long,
+    quickFree: Option[long] = None
 )
 
 // A stretch of memory pressure: its level, when it began and, where the log shows it, when it ended.
@@ -121,6 +123,7 @@ data Sample(ts: long, available: long, outside: long, holds: long, used: long)
 
 // A job as the log has it so far.
 class Track(val id: long)
+  var owner = ""
   var level = ""
   var state = ""
   var resv: long = 0
@@ -212,6 +215,7 @@ class Audit(val budget: long, val since: long)
         val x = Track(id)
         live(id) = x
         x
+    j.owner = str(ev, "owner")
     j.level = str(ev, "level")
     j.resv = num(ev, "resv")
     j.borrower = flag(ev, "borrower")
@@ -268,7 +272,8 @@ class Audit(val budget: long, val since: long)
         ev.get("available").flatMap(v -> v.asLong).getOrElse(-1),
         str(ev, "pressure") != "warn" and str(ev, "pressure") != "critical",
         ev.get("disk_ok").flatMap(v -> v.asBool).getOrElse(true),
-        num(ev, "mem_floor")
+        num(ev, "mem_floor"),
+        ev.get("quick_free").flatMap(v -> v.asLong)
       )
     )
 
@@ -287,6 +292,7 @@ class Audit(val budget: long, val since: long)
         val used = f.counted + others + charge
         if not f.calm then return ("not fitted", "pressure")
         if not f.diskOk then return ("not fitted", "disk")
+        if q.quick and f.quickFree.exists(n -> n <= 0) then return ("not fitted", daemon.QuickSlotsKind)
         if q.exclusive and (n > 0 or f.counted > 0) then return ("not fitted", "exclusive")
         if used > f.budget
           val polite = f.budget < fullBudget and used <= fullBudget
@@ -326,8 +332,9 @@ class Audit(val budget: long, val since: long)
       elif q.state == "queued" and earlier
         val (f, _) = fit(q, held, n, facts)
         val kind = passedKind(passed, q.id)
-        // a quick job goes ahead of its level, and may pass or be passed by one that does not fit yet
-        val byQuick = (j.quick and not q.quick) or ((j.quick or q.quick) and f != "fitted")
+        // a quick job goes ahead of its level, and may pass or be passed by one that does not fit yet; the
+        // quick jobs of two owners take turns
+        val byQuick = (j.quick and (not q.quick or q.owner != j.owner)) or ((j.quick or q.quick) and f != "fitted")
         val reason = if byQuick then "quick" elif j.borrower and f != "fitted" then "borrowing" else if ByDesignJumps.contains(kind) then kind else "unexplained"
         if counted then jumps += Jump(j.id, q.id, reason, kind)
       elif earlier and q.state == "waiting"
@@ -467,7 +474,7 @@ private count(xs: Vector[Inversion], fit: string) -> int = xs.filter(i -> i.fit 
 
 // ` (polite 2, memory 1)`: why the higher jobs that did not fit did not, where the log says.
 private notFittedWhy(a: Audit) -> string
-  val reasons = ["memory", "polite", "machine", "pressure", "disk", "exclusive"]
+  val reasons = ["memory", "polite", "machine", "pressure", "disk", daemon.QuickSlotsKind, "exclusive"]
   val counted = reasons.map(b -> (b, a.inversions.filter(i -> i.because == b).length)).filter(p -> p.1 > 0)
   if counted.isEmpty then "" else " (" + counted.map(p -> s"${p.0} ${p.1}").mkString(", ") + ")"
 

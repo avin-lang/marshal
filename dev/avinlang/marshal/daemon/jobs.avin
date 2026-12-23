@@ -411,15 +411,26 @@ afterSays(after: Vector[long], afterAny: bool, ended: (long) -> Option[bool]) ->
 // counted there and no longer here (`sched.Reading.returning`).
 stillReturning(ended: Vector[(long, long)], at: long) -> Vector[(long, long)] = ended.filter(e -> e.0 >= at)
 
+// The `whyKind` of a quick job that waits for a quick slot.
+val QuickSlotsKind: string = "quick slots"
+
+// Why a quick job waits for a slot beside `running` (`sched.quickFree`): `both quick slots are taken`, or
+// the count where there are not two; empty where one is free.
+slotWhy(running: Vector[sched.Running], cfg: sched.Config) -> string
+  if sched.quickFree(running, cfg) > 0 then return ""
+  if cfg.quickSlots == 1 then return "the quick slot is taken"
+  if cfg.quickSlots == 2 then "both quick slots are taken" else s"all ${cfg.quickSlots} quick slots are taken"
+
 // The kind of reason a WHY gives, so that a change of wording within one kind (another blocker, a
 // different amount free) is no change of reason: the empty string for none, else `held`, `after`, `paused`,
 // `pressure`, `disk`, `landing`, `nominated`, `exclusive`, `take-slot`, `cannot fit` (more than
 // marshal could free), `preempted` (a job stopped before, held back as a borrower: `sched.reborrows`),
 // `behind higher`, `polite`, `memory` (what running jobs hold),
-// `machine` (the live reading), `cpu` (the soft CPU check), `quiet` (waiting for quiet,
-// `--quiet-load`) or `starting`.
+// `machine` (the live reading), `cpu` (the soft CPU check), `quick slots` (`slotWhy`), `quiet` (waiting
+// for quiet, `--quiet-load`) or `starting`.
 whyKind(why: string) -> string
   if why.isEmpty then return ""
+  if why contains "quick slot" then return QuickSlotsKind
   val kinds = [
     ("held", "held"),
     ("after #", "after"),
@@ -500,7 +511,8 @@ ownerWaitsText(owner: string, n: int, bytes: long) -> string
 // wait for them. `ownerWaits` is what a job stopped `sched.MaxStops` times waits for under a reservation
 // (`ownerWaitsText`; empty where it does not). Beside a share reserved, `kept` is the room it keeps from
 // the job for the owner `keptFor` (`sched.keptFrom`), and `past` the reservation where the job is larger
-// than all it leaves (`sched.pastRest`).
+// than all it leaves (`sched.pastRest`). `slots` is what a quick job that waits for a slot says
+// (`slotWhy`; empty where it does not).
 whyOf(
     j: sched.Job,
     state: string,
@@ -520,7 +532,8 @@ whyOf(
     ownerWaits: string = "",
     kept: long = 0,
     keptFor: string = "",
-    past: Option[sched.Reservation] = None
+    past: Option[sched.Reservation] = None,
+    slots: string = ""
 ) -> string
   if state == "held" then return "held"
   for id in firstAfter.toList do return s"after #$id"
@@ -529,6 +542,7 @@ whyOf(
   if reading.pressure == sched.PressureCritical then return "pressure (critical)"
   if not reading.diskOk then return "disk low"
   if j.level == sched.Critical and not reading.landingFree then return "land.lock held by take-slot"
+  if slots.nonEmpty then return slots
   for n in nomination.toList
     val quick = running.filter(r -> r.job.quick).map(r -> s"#${r.job.id}")
     return if n.victims.nonEmpty then s"nominated (preempting ${n.victims.map(v -> s"#$v").mkString(", ")})"

@@ -197,7 +197,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // ---- the soft CPU check (cpulimit.avin, `sched.cpuHeld`) ----
 
   // The scheduler's limits now: the budget in force, the floors and the CPU limit.
-  schedConfig() -> sched.Config = sched.Config(budgetNow(self), config.memFloor, config.killFloor, cpuLimit)
+  schedConfig() -> sched.Config =
+    sched.Config(budgetNow(self), config.memFloor, config.killFloor, cpuLimit, quickSlots = config.quickSlots)
 
   // The cores job `j` is expected to use from its start until it is measured, in hundredths: its key's
   // learned peak cores, or its own peak so far where more; -1 where neither is known.
@@ -407,7 +408,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       machine.now,
       running.map(j -> if j.meter.now > 0 then j.meter.now else long(0)).sum,
       jobs.values.count(j -> atGate(j)),
-      sched.counted(schedRunningAll(), schedConfig())
+      sched.counted(schedRunningAll(), schedConfig()),
+      running.count(j -> j.spec.quick),
+      config.quickSlots,
+      queued.count(j -> j.spec.quick)
     )
 
   // take-slot's share as a client sees it, where its directory is shared.
@@ -1043,10 +1047,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // The ticket marshal's waiting jobs keep in take-slot's queue (arrival in microseconds, units): None
   // while the queue is held or no queued job is above low; otherwise the first queued job's, by
   // level then arrival. An urgent or critical job's ticket is put ahead of every take-slot waiter, as
-  // it goes ahead of them in marshal's queue.
+  // it goes ahead of them in marshal's queue. A quick job that waits for a slot holds back no one, so it
+  // has no ticket.
   wantedTicket() -> Option[(long, long)]
     if holdsAll() then return None
-    val queued = jobs.values.filter(j -> j.state == "queued" and j.level != "low").toVector.sortBy(j -> j.id)
+    val slotFree = sched.quickFree(schedRunningAll(), schedConfig()) > 0
+    val queued = jobs.values.filter(
+      j -> j.state == "queued" and j.level != "low" and (slotFree or not j.spec.quick)
+    ).toVector.sortBy(j -> j.id)
     val ahead = queued.filter(j -> j.level == "critical" or j.level == "urgent")
     val first = (ahead ++ queued.filter(j -> j.level == "normal")).headOption match
       Some(j) -> j
@@ -1118,10 +1126,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val reservation = res.map(v -> sched.Reservation(v.owner, v.since, v.mem))
     val whole = sched.wholeOf(reservation, cfg)
     val share = sched.shareOf(reservation, cfg)
-    val first = sched.takenFirst(waiting, running, r, cfg, reservation)
-    val waitingFirst = waiting.filter(x -> first.contains(x.id))
+    val open = sched.withSlots(waiting, running, cfg)
+    val first = sched.takenFirst(open, running, r, cfg, reservation)
+    val waitingFirst = open.filter(x -> first.contains(x.id))
     var pastFirst = false
-    for sj in sched.passOrder(waiting, first, noms)
+    for sj in sched.passOrder(waiting, first, noms, running)
       // the jobs in a share hold back none of the jobs after them
       if share.isDefined and not pastFirst and not first.contains(sj.id)
         pastFirst = true
@@ -1137,6 +1146,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
       val terms = sched.termsOf(sj, first, waitingFirst, running, noms, r, cfg, reservation)
       val awaitsOwner = sched.waitsForOwner(sj, waitingFirst, running, r, cfg, reservation)
+      val waitsForSlot = if sj.quick then slotWhy(running, cfg) else ""
       val plain = whyOf(
         sj,
         j.state,
@@ -1158,7 +1168,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         ).getOrElse("") else "",
         terms.kept,
         share.map(v -> v.owner).getOrElse(""),
-        if terms.past then share else None
+        if terms.past then share else None,
+        waitsForSlot
       )
       val t = now()
       val said = refused match
@@ -1185,8 +1196,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           [("why_kind", Json.str(kind))] ++ startFacts(j).filter(x -> x.0 != "why_before")
         )
       // a job not even near fitting holds back nothing (`sched.nearFit`)
-      // nor does one that waits for the reserving owner, or is larger than all a share leaves
-      val standing = sched.eligible(sj) and not awaitsOwner and not terms.past
+      // nor does one that waits for the reserving owner or a quick slot, or is larger than all a share leaves
+      val standing = sched.eligible(sj) and not awaitsOwner and not terms.past and waitsForSlot.isEmpty
       if standing and sched.nearFit(sj, running, r, terms.limits)
         if sched.charge(sj, cfg) > aheadMost then aheadMost = sched.charge(sj, cfg)
         if blocker.isEmpty
@@ -1274,7 +1285,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       ("available", Json.num(if reading.available < 0 then -1 else reading.available)),
       ("pressure", Json.str(pressureName())),
       ("mem_floor", Json.num(config.memFloor)),
-      ("disk_ok", Json.Bool(r.diskOk))
+      ("disk_ok", Json.Bool(r.diskOk)),
+      // the quick slots free, below 0 where more run than there are
+      ("quick_free", Json.num(sched.quickFree(running, schedConfig())))
     ]
 
   // Adds what running job `j` was measured using (`bytes`) and held in the books over the time since

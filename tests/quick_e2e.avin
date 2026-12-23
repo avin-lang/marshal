@@ -4,6 +4,8 @@ module tests
 // in the queue, that its memory counts, the refusals of submit, amend and rerun, and what ls, stats
 // and audit show.
 import avin.fs
+import avin.threads
+import avin.time.millis
 import dev.avinlang.marshal.learn
 
 @test("e2e quick: it is stopped at two minutes, its result says why and how to submit it again, and then its command is refused", timeout: 200)
@@ -41,6 +43,45 @@ quickQueueE2e()
   assert(m(home, "stats").out.contains("QUICK WAIT P50"), "stats measures its wait")
   val report = m(home, "audit").out
   assert(report.contains("quick: 1 of them") and report.contains("unexplained 0"), report)
+  assertEq(m(home, "kill", "--all").code, 0)
+
+@test("e2e quick: two run at once and the rest wait for a slot, holding nothing back, across a restart with more running", timeout: 120)
+quickSlotsE2e()
+  val home = newHome("{\"memory\": \"10G\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\", \"quick_slots\": 3}")
+  defer cleanUp(home)
+  val quick = () -> submitted(home, "--quick", "--mem", "1G", "--", "sleep", "100")
+  val runs = (id: long) -> within(10000, () -> jobOf(home, id).state == "running")
+  val why = (id: long, text: string) -> within(10000, () -> jobOf(home, id).why == text)
+  val first = [quick(), quick(), quick()]
+  for id in first do assert(runs(id), s"$id runs")
+  val fourth = quick()
+  assert(why(fourth, "all 3 quick slots are taken"), m(home, "ls").out)
+  // the limit goes down to its default: the three running go on, and none starts until one runs
+  fs.writeText(home + "/config.json", MoreConfig).ok.get
+  val restarted = m(home, "restart")
+  assert(restarted.code == 0, restarted.out)
+  assert(why(fourth, "both quick slots are taken"), m(home, "ls").out)
+  for id in first do assertEq(jobOf(home, id).state, "running")
+  assert(m(home, "status").out contains "quick: 3 of 2, 1 waiting", m(home, "status").out)
+  // a waiting job amended to a quick one waits for a slot; a plain job after them starts, no borrower
+  val amended = submitted(home, "--mem", "9G", "--", "true")
+  assertEq(m(home, "amend", amended.toString(), "--quick").code, 0)
+  assert(why(amended, "both quick slots are taken"), m(home, "ls").out)
+  val plain = submitted(home, "--mem", "1G", "--", "sleep", "100")
+  assert(runs(plain), m(home, "ls").out)
+  assert(not jobOf(home, plain).borrower, "it passed no job that holds it back")
+  // two running still fill the slots; with one running the fourth starts
+  assertEq(m(home, "kill", first(0).toString()).code, 0)
+  assert(within(10000, () -> jobOf(home, first(0)).state == "ended"), "the first ended")
+  threads.sleep(millis(3000))
+  assertEq(jobOf(home, fourth).why, "both quick slots are taken")
+  assertEq(m(home, "kill", first(1).toString()).code, 0)
+  assert(runs(fourth), m(home, "ls").out)
+  // a rerun of a quick job is one, and waits as any
+  assertEq(m(home, "rerun", first(0).toString()).code, 0)
+  assert(why(plain + 1, "both quick slots are taken"), m(home, "ls").out)
+  val report = m(home, "audit").out
+  assert(report.contains("unexplained 0") and not report.contains("PROBLEM"), report)
   assertEq(m(home, "kill", "--all").code, 0)
 
 @test("e2e quick: amend makes a queued job quick, and refuses one running, too long a deadline and a kind known to run longer")

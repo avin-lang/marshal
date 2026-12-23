@@ -290,6 +290,9 @@ marshal run --quick --owner sysl --kind filtered-test -- sysl test compiler --fi
 
 - It goes ahead of the other waiting jobs of its level, and may start beside a large job that waits.
 - Its memory counts like any other job's: it never starts where it does not fit.
+- At most two quick jobs run at once, over all owners and levels (`quick_slots` in config.json). One
+  beyond that waits, `both quick slots are taken`; it keeps its place and holds back no other job.
+  Among those of one level the owners take turns.
 - It is stopped at two minutes, whatever it is doing, exits 124, and says so: `job 12 after 2m was
   stopped at the 2m limit of a quick job; submit it again without --quick`. A longer `--deadline` is
   refused, as is `--exclusive`.
@@ -301,8 +304,8 @@ marshal run --quick --owner sysl --kind filtered-test -- sysl test compiler --fi
   typically takes longer over three clean runs or more) is refused; `--quick-anyway` insists.
 
 `marshal amend <id> --quick` makes a job that has not started a quick one. `ls` shows a quick job's
-LEVEL as `normal quick`, `top` its STATE as `quick`; `stats` and `audit` give how long quick jobs
-waited.
+LEVEL as `normal quick`, `top` its STATE as `quick`; `status` counts them
+(`quick: 2 of 2, 5 waiting`); `stats` and `audit` give how long quick jobs waited.
 
 ## Benchmarks
 
@@ -358,6 +361,7 @@ why it has not started:
 | `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
 | `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
 | `nominated (after quick #32, at most 2m)` | room is held for it until those [quick jobs](#quick-jobs) end; no other takes it |
+| `both quick slots are taken` | a [quick job](#quick-jobs): as many quick jobs run as may at once; it holds back no other job (`all 3 quick slots are taken` where `quick_slots` is 3) |
 | `preempted 3 times; starts once it fits beside sysl's 2 waiting jobs (31G)` | the machine is reserved for sysl; this job will not be stopped again, so it starts only once those jobs' room stays free beside it |
 | `blocked (needs 12G, 6.0G free; 20G kept for sysl)` | the free room leaves out what a [reservation](#reservations) of 20G still keeps for sysl |
 | `cannot fit beside the 20G reserved for sysl (needs 40G); borrows what sysl leaves unused` | it is larger than all the reservation leaves; it starts when sysl uses little enough of its share |
@@ -566,6 +570,7 @@ marshal 0.5 left.
 | `disk_min` | `"20G"` | the least free disk new jobs start beside; `"0"` for no guard |
 | `quiet_settle` | `"30s"` | how long the load must stay under a `--quiet-load` job's threshold before it starts |
 | `cpu_limit` | the logical cores | the CPU check: normal and low jobs wait while marshal's running jobs use this many cores (`18`, `17.5`); `"off"` for no check |
+| `quick_slots` | `2` | how many [quick jobs](#quick-jobs) run at once, at least 1 |
 | `projects` | `"~/dev"` | the directory whose first level names a job's default owner |
 | `nofile` | the hard limit | the soft limit on open files every job inherits |
 | `polite_schedule` | none | windows of the week in which marshal is polite |

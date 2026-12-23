@@ -1,0 +1,35 @@
+module dev.avinlang.marshal.sched
+
+// The quick slots (design 3.3c): at most `Config.quickSlots` quick jobs run at once, over all owners
+// and levels, as nothing says how much memory the next ones ask.
+//
+// - A quick job beyond them waits as if it were not there: it has no room nominated or kept for it,
+//   preempts nothing, and holds back no job after it. It keeps its place in the order.
+// - More of them running than there are slots (the limit was lowered, or an earlier daemon had none) all
+//   go on, and none starts until fewer than the limit run.
+
+// How many quick jobs may start beside `running`, where one being stopped still counts; 0 or less for
+// none.
+quickFree(running: Vector[Running], cfg: Config) -> long =
+  cfg.quickSlots - long(running.count(r -> r.job.quick))
+
+// Those of `jobs` a pass schedules beside `running`: all but the quick ones while every slot is taken.
+withSlots(jobs: Vector[Job], running: Vector[Running], cfg: Config) -> Vector[Job] =
+  if quickFree(running, cfg) > 0 then jobs else jobs filter (j -> not j.quick)
+
+// The quick jobs `jobs`, all of one level, in the order they take a slot. One with room `nominated` for
+// it is first, as that room is what borrowers were stopped for. Then the owners take turns: each one's
+// first goes before any one's second, a quick job it has in `running` counting as one before them;
+// within a turn, by submission number. So an owner that sends many never has another's wait behind
+// them all.
+private quickInTurn(
+    jobs: Vector[Job],
+    nominated: Vector[Nomination],
+    running: Vector[Running],
+) -> Vector[Job]
+  val turn = (j: Job) ->
+    if nominated.exists(n -> n.id == j.id) then -1
+    else running.count(r -> r.job.quick and r.job.owner == j.owner) + jobs.count(
+      x -> x.owner == j.owner and x.seq < j.seq
+    )
+  inOrder(jobs).map(j -> (turn(j), j)).sortBy(t -> t.0).map(t -> t.1)

@@ -487,7 +487,7 @@ waited as `blocked (needs 2.8G, 0 free)`. So the budget counts holds as the live
   `started` or `waiting` event records, by which `marshal audit` judges a fit. In an older log the
   audit uses `holds`.
 
-### 3.3c Quick jobs (proposed, 2026-12-22)
+### 3.3c Quick jobs (proposed, 2026-12-22; at most two at once, the user, 2026-12-23)
 
 `--quick` marks a job marshal stops at two minutes (`deadlines.QuickLimitMs`). A longer `--deadline`,
 and `--exclusive`, are refused with it. The limit is kept, not guessed, so it bounds what the job can
@@ -498,6 +498,15 @@ delay, as an enforced time limit does for backfill (section 2).
 - **It goes ahead of the other waiting jobs of its level** (`sched.inOrder`), and may start beside a
   waiting job of its level or a higher one. It never starts as a borrower and is never preempted: it
   ends by itself. This bends I3 and I4 by at most the limit and the kill grace.
+- **At most two run at once** (config `quick_slots`, at least 1), over all owners and levels. Decided by
+  the user 2026-12-23: without a limit "it's a free for all. we don't know how much memory future quick
+  jobs will need". One beyond the limit waits with the WHY `both quick slots are taken` and keeps its
+  place, but the pass goes on as if it were not there (`sched.withSlots`): it has no room nominated or
+  kept for it, under a reservation too, preempts nothing, and holds back no job. Among the
+  quick jobs of a level the owners take turns (`sched.quickInTurn`): a freed slot goes first to an owner
+  with none running, but one whose room is nominated is ahead of them all, so that what was stopped for
+  it is not wasted. With more running than the limit (it was lowered, and the daemon
+  restarted) all go on, and none starts until fewer than the limit run.
 - **The bound.** Each pass asks what would start or preempt were no quick job there, running or waiting
   (`sched.goesWithoutQuick`). Where the first blocked job would, its room is nominated for it. It then
   goes ahead of the quick jobs of its level (`sched.passOrder`) and none can take its room, so it waits
@@ -1095,7 +1104,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `--critical` | **new** | the top level (merge trains, patch releases) |
 | `--urgent`, `--low` | keep, as levels | `--low` no longer ages into normal |
 | `--landing` | drop: unknown option (section 9) | replaced by `--critical`; the CLAUDE.md lines are updated with the release |
-| `--quick`, `--quick-anyway` | **new form** (after 0.6.18) | 0.5's lane admitted by a guessed duration outside the budget, so 0.6.0 dropped it. The new form counts a quick job's memory as any job's, stops it at 2 minutes, and bounds what a stream of them can delay (3.3c) |
+| `--quick`, `--quick-anyway` | **new form** (after 0.6.18) | 0.5's lane admitted by a guessed duration outside the budget, so 0.6.0 dropped it. The new form counts a quick job's memory as any job's, stops it at 2 minutes, and bounds what a stream of them can delay (3.3c). At most two run at once (`quick_slots`), as in 0.3 to 0.5: decided by the user 2026-12-23 |
 | `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
 | `--quiet-load`, `--quiet-wait` | **new form** (after 0.6.4), with `--exclusive` only | 0.5's open-ended wait on outside load blocked every job behind it for a reason marshal cannot control, so 0.6.0 dropped it. The new form bounds that wait (`--quiet-wait`, 10m) and then starts the job marked noisy, and it records the run's load so a benchmark says whether it can be trusted (3.4, I3, I4) |
 | `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
@@ -1131,7 +1140,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `version`, `daemon` | keep | `version` also shows the platform and containment mode |
 | take-slot sharing | keep, adapted | take-slot runs are measured live (their pids are in `slot-units/`) and charged `max(measured, default_mem)`; marshal's jobs write their learned cores as units; waiters rank as normal by arrival; critical jobs take `land.lock` |
 | config `units`, `raise_after`, `drain_after`, `low_promote_after`, `load_wait`, `deadline_margin` | drop | an unknown key is a config error (section 9) |
-| config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind`; `quiet_settle` 30s (after 0.6.4, 3.4); `cpu_limit`, the logical cores or `"off"` (after 0.6.5, 3.2a) |
+| config new keys | add | `default_mem` 8G, `default_deadline` 2h, `kill_grace` 30s, `preempt_grace` 15s, `mem_floor` 2G, `kill_floor` 1G, `evict_interval` 10s, `remote.bind`; `quiet_settle` 30s (after 0.6.4, 3.4); `cpu_limit`, the logical cores or `"off"` (after 0.6.5, 3.2a); `quick_slots` 2 (after 0.6.21, 3.3c) |
 
 **Kinds kept and redefined; job types dropped.**
 
