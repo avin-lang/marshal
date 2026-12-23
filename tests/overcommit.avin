@@ -93,7 +93,7 @@ ocBookedHold()
   val learned = Running(Job(1, 1, Normal, 3 * ocG, 0), 0, 500 * ocM, false, false, false, 500 * ocM, Fixed)
   assertEq(sched.decide([next], [learned], [], reading, cfg, 10), [])
 
-@test("overcommit: the daemon books only an unbound job of its own learned kind; others keep their sizing")
+@test("overcommit: the daemon books a job reserving its own learned kind; external, exclusive and others keep their sizing")
 ocDaemonBooks()
   val spec = Spec(["true"], "/tmp")
   val j = ocJob(spec, "learned", 3 * ocG, 1536 * ocM)
@@ -103,9 +103,8 @@ ocDaemonBooks()
   assertEq(daemon.schedJob(j, false).resv, 1536 * ocM)
   assertEq(daemon.viewOf(j).resv, 1536 * ocM)
   assertEq(daemon.viewOf(j).resvFrom, "booked")
-  // --mem, --external, --exclusive, a family's or default reservation, an eviction: not booked
+  // --external, --exclusive, a family's or default reservation, an eviction: not booked
   for (s, from) in [
-    (Spec(["true"], "/tmp", mem = 4 * ocG), "given"),
     (Spec(["true"], "/tmp", external = true), "external"),
     (Spec(["true"], "/tmp", exclusive = true), "learned"),
     (spec, "family"),
@@ -117,6 +116,55 @@ ocDaemonBooks()
     assertEq(daemon.admittedAt(other), 3 * ocG)
   assertEq(daemon.sizingOf(ocJob(spec, "learned", 3 * ocG, 0)), Settling)
   assertEq(daemon.sizingOf(ocJob(spec, "evicted", 3 * ocG, 1536 * ocM)), Fixed)
+
+@test("overcommit: a job of a well-known kind is booked with a --mem too, and never holds more than the size given")
+ocGivenBooked()
+  // a kind booked at 1.5G (peaks 2.1G, averages 0.8G)
+  val l = ocRuns("o/k", ocTimes(2100, 5), ocTimes(800, 5))
+  val book = learn.booking(l, "o/k", ocS)
+  assertEq(daemon.bookingOf(l, "o/k", 14 * ocG, "given", ocS), book)
+  assertEq(daemon.bookingOf(l, "o/k", 14 * ocG, "learned", ocS), book)
+  // a --mem under the booking is what it is booked at
+  assertEq(daemon.bookingOf(l, "o/k", ocG, "given", ocS), ocG)
+  // no booking for a kind not well known, a job with no key, or a reservation from anywhere else
+  assertEq(daemon.bookingOf(ocRuns("o/k", [2000], [800]), "o/k", 14 * ocG, "given", ocS), 0)
+  assertEq(daemon.bookingOf(l, "", 14 * ocG, "given", ocS), 0)
+  for from in ["external", "family", "default", "evicted"]
+    assertEq(daemon.bookingOf(l, "o/k", 14 * ocG, from, ocS), 0)
+  // admitted at the booking, not at the 3G given, and shown as booked
+  val j = ocJob(Spec(["true"], "/tmp", mem = 3 * ocG), "given", 3 * ocG, book)
+  assert(daemon.booked(j), "booked")
+  assertEq(daemon.schedJob(j, false).resv, book)
+  assertEq(daemon.sizingOf(j), Booked(book, 3 * ocG))
+  assertEq(daemon.viewOf(j).resvFrom, "booked")
+  assertEq(daemon.viewOf(j).resv, book)
+  // its hold follows its use, up to the size given; over that it is charged what it measures
+  j.measured = 2 * ocG
+  assertEq(sched.holding(daemon.schedRunning(j)), 2 * ocG * 11 / 10)
+  j.measured = 2900 * ocM
+  assertEq(sched.holding(daemon.schedRunning(j)), 3 * ocG)
+  j.measured = 4 * ocG
+  assertEq(sched.holding(daemon.schedRunning(j)), 3 * ocG)
+  assertEq(sched.held(daemon.schedRunning(j)), 4 * ocG)
+
+@test("overcommit: jobs a version that held --mem exactly saved are taken over: queued ones booked, running ones settle")
+ocOldGivenTakenOver()
+  val l = ocRuns("o/k", ocTimes(2100, 5), ocTimes(800, 5))
+  val saved = json.encode(ocJob(Spec(["true"], "/tmp", mem = 14 * ocG), "given", 14 * ocG, 0))
+  val queued = json.decode[daemon.Job](saved).ok.get
+  assertEq(daemon.resumedBook(queued, l, ocS), learn.booking(l, "o/k", ocS))
+  // a running one was admitted at 14G: it keeps no booking and holds the 14G until it settles
+  val running = json.decode[daemon.Job](saved).ok.get
+  running.state = "running"
+  assertEq(daemon.resumedBook(running, l, ocS), 0)
+  assertEq(daemon.sizingOf(running), Settling)
+  assertEq(sched.holding(daemon.schedRunning(running)), 14 * ocG)
+  running.settledPeak = 2 * ocG
+  running.peak = 2 * ocG
+  assertEq(sched.holding(daemon.schedRunning(running)), 4 * ocG)
+  // a booking already saved stands, and a job reserving anything but its --mem gets none here
+  assertEq(daemon.resumedBook(ocJob(Spec(["true"], "/tmp"), "learned", 3 * ocG, 7), l, ocS), 7)
+  assertEq(daemon.resumedBook(ocJob(Spec(["true"], "/tmp"), "evicted", 3 * ocG, 0), l, ocS), 0)
 
 @test("overcommit: an evicted job waits for its whole reservation, and its WHY says why")
 ocEvictedWaitsForPeak()

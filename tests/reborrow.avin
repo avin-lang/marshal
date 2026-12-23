@@ -1,8 +1,8 @@
 module tests
 
-// A job marshal stopped before (preempted or evicted, `noBorrow`) borrows again only where every job
-// that could preempt it fits beside it (`sched.roomBeside`), and never once stopped `sched.MaxStops`
-// times (design 3.2, I7): the core's rule under a reservation and outside one, its neighbours, and the
+// A job marshal stopped before (preempted or evicted, `noBorrow`) starts again past a waiting job only
+// where any one job that could preempt it fits beside it (`sched.roomBeside`), and not as a borrower
+// once stopped `sched.MaxStops` times, so that it is not stopped again (design 3.2, I7): the core's rule under a reservation and outside one, its neighbours, and the
 // WHY that names the job it waits on. The live incidents: a reservation for `rel0201` whose jobs had
 // preempted 17 borrowers held every one of them for the whole window, with the owner's jobs all
 // running and 39G free; and a 26G urgent job waiting held back every 2.8-8G job preempted before,
@@ -163,28 +163,42 @@ rbNotBesideWaiter()
     "behind #1"
   )
 
-@test("reborrow: two waiting jobs of different levels are both left their room")
+@test("reborrow: of several waiting jobs the largest is left its room, not all of them together")
 rbTwoWaiters()
-  // a 24G job from before; a critical 16G and an urgent 10G job wait, neither fitting beside it
-  val before = scRun(rbJob(9, Normal, 24, ""), 10)
-  val crit = rbJob(1, Critical, 16, "", since = 70)
-  val urgent = rbJob(2, Urgent, 10, "", since = 70)
+  // a 20G job from before; a critical 22G and an urgent 14G job wait, neither fitting beside it
+  val before = scRun(rbJob(9, Normal, 20, ""), 10)
+  val crit = rbJob(1, Critical, 22, "", since = 70)
+  val urgent = rbJob(2, Urgent, 14, "", since = 70)
   val seven = rbJob(3, Normal, 7, "", since = 90, stops = 1)
-  // 32 - 16 - 10 = 6G is left beside both: 7G is held, 4G borrows
-  assertEq(rbDecide([crit, urgent, seven], [before], None), [])
-  assertEq(rbDecide([crit, urgent, rbJob(4, Normal, 4, "", since = 90, stops = 1)], [before], None), [Start(4, true)])
-  // with only the critical job waiting, 16G is left and the 7G job borrows
-  assertEq(rbDecide([crit, seven], [before], None), [Start(3, true)])
+  // 32 - 22 = 10G is left beside the larger, though the two together leave nothing
+  assertEq(rbDecide([crit, urgent, seven], [before], None), [Start(3, true)])
+  // 11G would take room the larger needs, 10G just not
+  assertEq(rbDecide([crit, urgent, rbJob(4, Normal, 11, "", since = 90, stops = 1)], [before], None), [])
+  assertEq(rbDecide([crit, urgent, rbJob(4, Normal, 10, "", since = 90, stops = 1)], [before], None), [Start(4, true)])
+  // whichever of them comes first in the order
+  val big = rbJob(5, Urgent, 26, "", since = 70)
+  assertEq(rbDecide([rbJob(1, Critical, 14, "", since = 70), big, seven], [before], None), [])
   // a waiting job behind it in the order leaves it its room: it could not preempt it
   val low = rbJob(5, Low, 10, "", since = 70)
   assertEq(rbDecide([crit, seven, low], [before], None), [Start(3, true)])
 
-@test("reborrow: the bound still binds where the job would fit beside the waiting job")
+@test("reborrow: a job stopped MaxStops times starts beside the waiting job, and is not stopped again")
 rbBoundBeside()
   val before = scRun(rbJob(9, Normal, 10, ""), 10)
   val head = rbJob(1, Urgent, 26, "", since = 70)
-  // outside a reservation, stopped three times, it waits behind the head though 3G fits beside it
-  assertEq(rbDecide([head, rbJob(2, Normal, 3, "", since = 90, stops = 3)], [before], None), [])
+  // outside a reservation, stopped three times, it starts as a non-borrower where 3G fits beside the
+  // head, which could otherwise have it wait for hours; 7G does not fit there
+  val thrice = rbJob(2, Normal, 3, "", since = 90, stops = 3)
+  assertEq(rbDecide([head, thrice], [before], None), [Start(2, false)])
+  assertEq(rbDecide([head, rbJob(2, Normal, 7, "", since = 90, stops = 3)], [before], None), [])
+  // the head takes the room of a borrower and leaves it alone; it starts beside it once 26G is free
+  val running = scRun(thrice, 100)
+  val b = scRun(rbJob(4, Normal, 6, ""), 100, borrower = true)
+  assertEq(rbDecide([head], [running, b], None, now = 110), [Preempt(4, 1), Nominate(1, 26 * scG)])
+  assertEq(rbDecide([head], [running], None, now = 120), [Start(1, false)])
+  // running, it is counted against the next one stopped before: 3G more fits, 4G does not
+  assertEq(rbDecide([head, rbJob(5, Normal, 3, "", since = 90, stops = 3)], [before, running], None), [Start(5, false)])
+  assertEq(rbDecide([head, rbJob(5, Normal, 4, "", since = 90, stops = 1)], [before, running], None), [])
   assertEq(rbDecide([head, rbJob(2, Normal, 3, "", since = 90, stops = 2)], [before], None), [Start(2, true)])
   // under a reservation another owner's job stopped three times sits it out beside a waiting owner's job
   val owner = rbJob(5, Urgent, 26, "rel", since = 80)

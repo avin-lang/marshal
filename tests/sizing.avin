@@ -2,7 +2,8 @@ module tests
 
 // In-run sizing (design 3.6), without a daemon: a job reserving `default_mem` with nothing learned
 // holds the default until its peak settles, then twice its peak (at least 1G), following the peak
-// upward; learned, given and external reservations are held as they were; what that frees starts
+// upward; a given or learned reservation settles too and caps what its job holds from then on;
+// external, exclusive and raised ones are held as they were; what that frees starts
 // queued jobs in the same pass, polite mode's share included; a settled job that grows is counted
 // as such; and which of the daemon's jobs probe their size.
 import dev.avinlang.json
@@ -29,13 +30,14 @@ private val szCalm: Reading = Reading(PressureNormal, 64 * szG)
   "sizing: a settled unlearned job holds twice its peak, at least 1G, and a job that did not fit starts in that pass"
 )
 szSettledHoldStartsQueued()
-  // three jobs probing their size hold the 8G default each: 24G of a 32G budget, so a 9G job waits
+  // three jobs probing their size hold the 8G default each and use 1G: they are counted at 3G, 7G and
+  // half of 14G, 17G of a 32G budget, so a 16G job waits
   val ids: Vector[long] = [1, 2, 3]
   val settling = ids.map(id -> szRun(szJob(id, 8 * szG), 1 * szG, 1536 * szM, Settling))
-  val queued = [szJob(4, 9 * szG)]
+  val queued = [szJob(4, 16 * szG)]
   val cfg = Config(32 * szG)
   assertEq(sched.decide(queued, settling, [], szCalm, cfg, 100), [])
-  // the first settles at a 1.5G peak and holds 3G: 19G held, and the 9G job starts in the same pass
+  // the first settles at a 1.5G peak and holds 3G: 14.5G counted, and the 16G job starts in the same pass
   val oneSettled = [szRun(szJob(1, 8 * szG), 1 * szG, 1536 * szM, Settled(1536 * szM))] ++ settling.drop(1)
   assertEq(sched.holding(oneSettled(0)), 3 * szG)
   assertEq(sched.held(oneSettled(0)), 3 * szG)
@@ -65,21 +67,20 @@ szHoldFollowsPeak()
     ]
   )
 
-@test("sizing: given, external and raised reservations are held as they were, whatever the job measures")
+@test("sizing: external, exclusive and raised reservations are held as they were, whatever the job measures")
 szFixedUnchanged()
   val fixed = szRun(szJob(1, 6 * szG), 100 * szM, 120 * szM, Fixed)
   assertEq(sched.holding(fixed), 6 * szG)
   assertEq(sched.held(fixed), 6 * szG)
   // over its reservation, it is charged what it measures
   assertEq(sched.held(szRun(szJob(1, 6 * szG), 7 * szG, 7 * szG, Fixed)), 7 * szG)
-  // the daemon sizes a defaulted or its own learned reservation by measurement, nothing else
+  // the daemon sizes a given, defaulted or learned reservation by measurement, nothing else
   val spec = Spec(["true"], "/tmp")
   assertEq(daemon.sizingOf(dmJob(spec, "learned")), Settling)
   assertEq(daemon.sizingOf(dmJob(spec, "family")), Settling)
-  assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", mem = 8 * szG), "given")), Fixed)
+  assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", mem = 8 * szG), "given")), Settling)
   assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", mem = 8 * szG, external = true), "external")), Fixed)
-  // a defaulted reservation with --mem or --exclusive is not probed either
-  assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", mem = 8 * szG), "default")), Fixed)
+  // a defaulted reservation with --exclusive is not probed either
   assertEq(daemon.sizingOf(dmJob(Spec(["true"], "/tmp", exclusive = true), "default")), Fixed)
   assertEq(daemon.sizingOf(dmJob(spec, "evicted")), Fixed)
   assertEq(daemon.sizingOf(dmJob(spec, "default")), Settling)
@@ -112,18 +113,18 @@ szSettling()
 
 @test("sizing: polite mode's share is checked against what running jobs hold, and its WHY says so")
 szPoliteHolds()
-  // a 17G polite share; two settling jobs hold 16G, so a third 8G one waits
+  // a 17G polite share; two settling jobs hold 16G and are counted at 12G, so a third 8G one waits
   val cfg = Config(17 * szG)
   val ids: Vector[long] = [1, 2]
   val two = ids.map(id -> szRun(szJob(id, 8 * szG), 200 * szM, 200 * szM, Settling))
   val third = szJob(3, 8 * szG)
   assertEq(sched.decide([third], two, [], szCalm, cfg, 100), [])
   val why = daemon.whyOf(third, "queued", None, false, szCalm, two, [], None, cfg, None, None, true)
-  assertEq(why, "polite: blocked (needs 8.0G; 16G of the 17G polite budget in use)")
+  assertEq(why, "polite: blocked (needs 8.0G; 12G of the 17G polite budget in use)")
   // not polite, it says what is free
   assertEq(
     daemon.whyOf(third, "queued", None, false, szCalm, two, [], None, cfg, None, None),
-    "blocked (needs 8.0G, 1.0G free)"
+    "blocked (needs 8.0G, 4.9G free)"
   )
   // both settle at 200M and hold 1G each: the third starts, then a fourth
   val settled = ids.map(id -> szRun(szJob(id, 8 * szG), 200 * szM, 200 * szM, Settled(200 * szM)))
@@ -196,23 +197,43 @@ szLearnedGrows()
   // a learned reservation under the 1G floor caps the hold below it
   assertEq(sched.holding(szRun(szJob(1, 768 * szM), 9 * szM, 9 * szM, Settled(9 * szM, 768 * szM))), 768 * szM)
 
-@test("sizing: an explicit --mem, --external or --exclusive is never settled, whatever the job measures")
-szGivenNeverSettles()
+@test("sizing: a --mem is held until the job settles, then caps its hold; --external and --exclusive never settle")
+szGivenSettles()
   val given = dmJobOf(Spec(["true"], "/tmp", mem = 8 * szG), "given", 8 * szG)
   given.state = "running"
   given.peak = 100 * szM
   given.measured = 100 * szM
-  assertEq(daemon.sizingOf(given), Fixed)
+  // until it settles it holds the size it was given, and shows it as given
+  assertEq(daemon.sizingOf(given), Settling)
   assertEq(sched.holding(daemon.schedRunning(given)), 8 * szG)
   assertEq(daemon.resvFromShown(given), "given")
-  // even with a settled peak recorded, a given reservation stays as given
+  // settled, it holds twice its peak and at least 1G, as any settled job
   given.settledPeak = 100 * szM
-  assertEq(daemon.sizingOf(given), Fixed)
-  assert(not daemon.sizesInRun(given), "a given --mem does not size itself")
-  // a learned key whose job was given --mem, --external or --exclusive does not settle either
-  assertEq(daemon.sizingOf(dmJobOf(Spec(["true"], "/tmp", mem = 8 * szG), "learned", 8 * szG)), Fixed)
-  assertEq(daemon.sizingOf(dmJobOf(Spec(["true"], "/tmp", external = true), "learned", 8 * szG)), Fixed)
-  assertEq(daemon.sizingOf(dmJobOf(Spec(["true"], "/tmp", exclusive = true), "learned", 8 * szG)), Fixed)
+  assertEq(daemon.sizingOf(given), Settled(100 * szM, 8 * szG))
+  assertEq(sched.holding(daemon.schedRunning(given)), szG)
+  assertEq(daemon.resvFromShown(given), "settled")
+  given.peak = 3 * szG
+  assertEq(sched.holding(daemon.schedRunning(given)), 6 * szG)
+  // never more than the size it was given, and over that it is charged what it measures
+  given.peak = 7 * szG
+  given.measured = 7 * szG
+  assertEq(sched.held(daemon.schedRunning(given)), 8 * szG)
+  given.peak = 9 * szG
+  given.measured = 9 * szG
+  assertEq(sched.holding(daemon.schedRunning(given)), 8 * szG)
+  assertEq(sched.held(daemon.schedRunning(given)), 9 * szG)
+  // a --mem under the 1G floor caps the hold below it
+  val small = dmJobOf(Spec(["true"], "/tmp", mem = 512 * szM), "given", 512 * szM)
+  small.settledPeak = 100 * szM
+  small.peak = 100 * szM
+  assertEq(sched.holding(daemon.schedRunning(small)), 512 * szM)
+  // an external or exclusive job holds what it reserved, a given size included
+  for from in ["given", "external", "learned", "default"]
+    for s in [Spec(["true"], "/tmp", mem = szG, external = true), Spec(["true"], "/tmp", mem = szG, exclusive = true)]
+      val exact = dmJobOf(s, from, 8 * szG)
+      exact.settledPeak = 100 * szM
+      assertEq(daemon.sizingOf(exact), Fixed)
+      assert(not daemon.sizesInRun(exact), s"$from sizes itself")
   // nor one requeued after an eviction with a raised reservation
   assertEq(daemon.sizingOf(dmJobOf(Spec(["true"], "/tmp"), "evicted", 8 * szG)), Fixed)
 
@@ -242,12 +263,20 @@ szAfterEviction()
   assertEq(daemon.afterEviction(probe, budget), (2560 * szM, "evicted"))
   probe.peak = 100 * szM
   assertEq(daemon.afterEviction(probe, budget), (szG, "evicted"))
-  // a given one keeps its reservation and its word unless the peak's figure is more, capped at the budget
+  // a given one keeps the size it was given unless the peak's figure is more, capped at the budget, and
+  // holds it all its next run
   val given = dmJobOf(Spec(["true"], "/tmp", mem = 8 * szG), "given", 8 * szG)
   given.peak = 2 * szG
-  assertEq(daemon.afterEviction(given, budget), (8 * szG, "given"))
+  assertEq(daemon.afterEviction(given, budget), (8 * szG, "evicted"))
   given.peak = 60 * szG
   assertEq(daemon.afterEviction(given, budget), (budget, "evicted"))
+  // one evicted by a version that left it `given`, or given a new size since, holds that exactly
+  val again = dmJobOf(Spec(["true"], "/tmp", mem = 8 * szG), "given", 8 * szG)
+  again.evictions = 1
+  again.settledPeak = szG
+  again.book = 2 * szG
+  assertEq(daemon.sizingOf(again), Fixed)
+  assertEq(daemon.admittedAt(again), 8 * szG)
 
 @test("sizing: a job that settled and then grew past what it held when it settled is told apart, for audit")
 szGrewAfterSettling()

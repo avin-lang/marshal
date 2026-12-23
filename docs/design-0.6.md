@@ -17,23 +17,36 @@ became so.
 Each rule below is testable against the scheduler core (section 3) with a fake platform and a fake
 clock, and the e2e ones against a real daemon.
 
-- **I1 Memory fit.** No job starts unless `Σ held(running) + Σ nominated + resv(J) ≤ budget` and the
-  live check (3.3) passes. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
-  now: its reservation, or, for a job without `--mem` once it has settled, twice its peak, 1.1 times
-  for a well-known kind (at least 1G, and for a learned job at most its learned reservation) (3.6).
+- **I1 Memory fit.** No job starts unless `counted(running) + Σ nominated + resv(J) ≤ budget` and the
+  live check (3.3) passes. `counted` is what running jobs use and the pooled room for the rest of
+  their holds (3.3b), never more than `Σ held(running)`. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
+  now: its reservation, or, once it has settled, twice its peak, 1.1 times for a well-known kind (at
+  least 1G, and at most its `--mem` or learned reservation) (3.6), or its booking (3.6a).
 - **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
 - **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
   for longer than one scheduler tick plus the preemption grace. (Such a job is a borrower of J and
-  is preempted the moment J would fit without it.) This binds while J **could fit**: while
+  is preempted the moment J would fit without it.) Two waits are longer, and both bounded: J leaves a
+  borrower of its own level that has run long alone until J has been eligible for `spareWait`, 30 minutes (I6), and a
+  job stopped `MaxStops` times is not stopped again, but starts only where J fits beside it (I7).
+  This binds while J **could fit**: while
   `J.resv ≤ room₀`, where `room₀` is the most any one job could reserve with every job marshal
   started gone and nothing nominated — the budget less what take-slot's runs hold, and the
-  available memory plus what ending marshal's jobs would return (`returned`, I6), less what take-slot's runs
-  reserved but have not touched and less `mem_floor` (`sched.roomWithout`). A J that could not fit
+  available memory plus what ending marshal's jobs would return (`returned`, I6), less the room kept for what
+  take-slot's runs hold but have not touched (`pooled`, 3.3a) and less `mem_floor` (`sched.roomWithout`). A J that could not fit
   waits on memory marshal cannot free, so it holds back nothing: it blocks no job behind it (they
   start as non-borrowers), preempts nothing, holds no nomination, and its WHY reads
   `cannot fit now (needs 40G, at most 34G could be freed)`. The moment the memory outside marshal
   falls so that it could fit, it blocks and preempts as any job does, so its wait stays bounded by
-  marshal's own work once the machine has the room. The one wait on something outside marshal that
+  marshal's own work once the machine has the room. A J that the budget's side of `room₀` admits and
+  the machine's reading falls short of by no more than `fitSlack` (a twentieth of `J.resv`, at
+  least 1G; `sched.nearFit`) is between the two: the books are exact, only a reading swings. The jobs
+  after it start only as borrowers, and a job stopped before waits behind it rather than borrow
+  (I7), but it preempts and nominates nothing until it could fit, and a job after it that could fit
+  still preempts for itself, so it stalls nothing. Its WHY reads as blocked. Without it, readings
+  two seconds apart swung `room₀` by 1–2G about a J at the edge: in each moment it read as unable
+  to fit, a normal job started as a non-borrower, which is never preempted, and took its room (the
+  0.6.15 incident, an urgent 22G train passed over for half an hour). No pass preempts a job it
+  started itself. The one wait on something outside marshal that
   holds back the jobs behind it is a `--quiet-load` job at its quiet gate (3.4): it would start, but
   waits for the load average to settle, and starts nothing behind it meanwhile, since they would add
   the load it waits out. That wait is bounded by its `--quiet-wait` (10m by default), after which it
@@ -56,12 +69,19 @@ clock, and the e2e ones against a real daemon.
   borrows, and A could fit (I3), A starts no later than B. A waiting at its quiet gate keeps this:
   B waits behind it, for at most A's `--quiet-wait`. So does a normal or low A held by the CPU
   check: it holds B too (3.2a).
-- **I5 No decision rests on a duration.** The admission function takes no duration, ETA or deadline
-  as input. This is checked structurally: `decide` has no such parameter. (The quiet gate's settle
+- **I5 No decision rests on an expected duration.** The admission function takes no expected duration,
+  ETA or deadline as input. This is checked structurally: `decide` has no such parameter. How long a
+  borrower has run and how long J has waited are facts, not guesses, and the choice of victims rests
+  on them (I6); no start does, and no guess of how long a job has left is made. (The quiet gate's settle
   period and longest wait, 3.4, are the daemon's clock; `decide` sees only whether a job's gate is
-  shut.)
-- **I6 Preemption is minimal.** Preempting for J kills only borrowers of J, only when their removal
-  makes J fit, and never a victim whose survival would still let J fit. "Makes J fit" counts for the
+  shut.) A quick job (3.3c) is one whose limit marshal enforces, not one expected to be short.
+- **I6 Preemption is minimal, and loses the least work.** Preempting for J kills only borrowers of J,
+  only when their removal makes J fit, and never a victim whose survival would still let J fit. A lower
+  level goes before a higher one; within a level the victims are those that lose the least work
+  (`stopLoss`, 3.2). A borrower of J's own level that has run at least 5 minutes is spared until J has been
+  eligible for 30 (`spared`); a J of a higher level spares none, nor does the reserving owner's J another
+  owner's borrower.
+  "Makes J fit" counts for the
   live check only what a kill returns to the machine, `returned(measured) = measured / 4`, never the
   victims' whole measured footprint: a footprint counts compressed pages at their whole size and
   memory the machine does not hand back to `available`, and on the owner's machine available rose
@@ -71,15 +91,14 @@ clock, and the e2e ones against a real daemon.
   could still not fit, and its room went to the jobs behind it. The same quarter counts in `room₀`
   (I3) and for jobs that ended since the last reading (I3a), so a J at the boundary of what
   marshal could free does not preempt, and a J that preempts fits once its victims are gone.
-- **I7 Preemption is bounded, and a job stopped before borrows only where the jobs waiting ahead
-  of it do not need its room.** A job stopped before (preempted or evicted) starts as a borrower
-  again only where it fits beside every job that could preempt it: every eligible job earlier in
-  the pass that could fit with marshal's work gone is charged against the room marshal could free
-  (`roomWithout`), with the jobs already borrowing again, and it starts only in what is left
-  (`roomBeside`). So no job waiting when it starts needs its room once the rest of marshal's work is
-  gone, and when it starts it is in no waiting job's minimal victim set. A job is preempted at most
-  `MaxStops` (3) times; after that it no longer borrows, and under another owner's reservation it
-  sits out the window (3.2).
+- **I7 Preemption is bounded, and being stopped puts no job behind a lower level.** A job stopped
+  before (preempted or evicted) starts past a waiting job again only where any one job that could
+  preempt it fits beside it: the largest charge of the eligible jobs earlier in the pass that could fit
+  with marshal's work gone is taken from the room marshal could free (`roomWithout`), with what the jobs
+  already started again this way hold, and it starts only in what is left (`roomBeside`). Where it fits
+  but is held back by this, no job of a lower level starts in that pass. A job is preempted at most
+  `MaxStops` (3) times; after that it starts by the same rule as a non-borrower, and under another
+  owner's reservation it sits out the window (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
   Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (5.2).
 - **I9 Deadlines.** A job still running at its deadline gets SIGTERM within one tick and SIGKILL
@@ -104,11 +123,11 @@ clock, and the e2e ones against a real daemon.
     file read is kept as `state.v7.json.bad`. Only a file that is not JSON at all is set aside.
   - Job ids never go back: at start `nextId` is above the state's, the highest id in
     `events.v7.jsonl` and the highest `jobs/<id>.log`, so no job's log is ever overwritten.
-- **I14 A hold tracks real use, and falls only once.** A running job without `--mem`,
-  `--external` or `--exclusive` holds its reservation (learned or default) until it settles, falls
-  once to `max(peak × 2, 1G)` (at most its learned reservation), and from then on only rises with
-  its peak. A `--mem` is held as given all the run. A job of a well-known kind with learned averages
-  is booked below its peak instead (3.6a) and never holds less than 1.1 × what it uses now. A settled
+- **I14 A hold tracks real use, and falls only once.** A running job that is not `--external` or
+  `--exclusive` holds its reservation (its `--mem`, learned or default) until it settles, falls
+  once to `max(peak × 2, 1G)` (at most its `--mem` or learned reservation), and from then on only
+  rises with its peak. A job of a well-known kind with learned averages is booked below its peak
+  instead (3.6a) and never holds less than 1.1 × what it uses now, or its `--mem` where that is less. A settled
   job that grows past what it held when it settled and is then preempted or evicted is counted by
   `marshal audit`; an evicted job is requeued holding its reservation all its next run.
 - **I15 Eviction protects the machine, youngest first, and is minimal.** Only in danger (critical
@@ -153,7 +172,8 @@ clock, and the e2e ones against a real daemon.
 - *Aging that reorders classes.* `drain_after` and `low_promote_after` turned waiting time into
   priority, so the order depended on a clock rather than the levels.
 - *A second priority system.* The quick lane, and 0.5's `reserve --owner` (which stopped every other job), each bypassed the order by their
-  own rule; the quick lane admitted by a guessed duration outside the budget.
+  own rule; the quick lane admitted by a guessed duration outside the budget. Quick jobs came back
+  inside the budget and with an enforced limit (3.3c).
 - *Pause as a way to make room.* SIGSTOP frees processors, not memory, and stopped the deadline's
   clock, so a paused job held its reservation indefinitely.
 
@@ -196,24 +216,26 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
       return protectionVictims() if now >= evictAfter // 3.5, I15; nothing starts this pass
   if reading.pressure == warn: return []             // I2
   blockedAhead = false                               // some eligible job ahead does not fit
-  preemptorWaits = false                             // some job passed over could preempt (I7)
-  aheadNeed = 0                                      // what the jobs passed over that could fit are charged (I7)
+  aheadMost = 0                                      // the most any job passed over that could fit is charged (I7)
+  passable = low                                     // the level below which nothing starts (I7)
   for J in eligible jobs, by pass order:             // the reserving owner's first (3.4)
       borrowing = blockedAhead or (reservation and J.owner != its owner)
-      if J.noBorrow and borrowing and (J.stops >= MaxStops
-              or (preemptorWaits and charge(J) > roomBeside(aheadNeed))):
-          if couldFit(J) and not sitsOut(J): aheadNeed += charge(J)
+      if borrowing and sitsOut(J): continue          // stopped MaxStops times, under a reservation
+      refused = J.noBorrow and borrowing and aheadMost > 0 and charge(J) > roomBeside(aheadMost)
+      if refused or J.level < passable:
+          if refused and fits(J): passable = max(passable, J.level)
+          if couldFit(J): aheadMost = max(aheadMost, charge(J))
           continue                                   // anti-churn: see below
       if cpuHeld(J):                                 // 3.2a: every normal and low job alike
           keep J's nomination if it has one and fits(J, with the stopping jobs gone)
-          if couldFit(J): preemptorWaits = true; aheadNeed += charge(J)   // once cores free up it may preempt
+          if couldFit(J): aheadMost = max(aheadMost, charge(J))   // once cores free up it may preempt
           continue                                   // preempts nothing, nominates nothing
       if fits(J, room(excluding J's own nomination)):
           if J.quietGate: awaitQuiet(J); break       // 3.4: it and everything behind it wait
-          start(J, borrower = borrowing)             // counted at J.cores until measured
+          start(J, borrower = borrowing and J.stops < MaxStops)   // counted at J.cores until measured
           continue
       if blockedAhead:                               // only the first blocked job preempts
-          if couldFit(J): aheadNeed += charge(J)
+          if couldFit(J): aheadMost = max(aheadMost, charge(J))
           continue
       if not couldFit(J):                            // I3: more than marshal could free
           unnominate(J); continue                    // it blocks nothing
@@ -222,28 +244,52 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
       elif J nominated and fits(J, with the stopping jobs gone): keep J's nomination
       else: unnominate(J)                            // stale: its victims are gone (I3a)
       blockedAhead = true                            // later jobs may still borrow what is left
-      preemptorWaits = true
-      aheadNeed += charge(J)
+      aheadMost = max(aheadMost, charge(J))
   unnominate every nomination not kept               // I3a: one at most stands
   return actions
 
 fits(J, room) = accounting(J) and live(J) and diskOk and exclusiveOk(J)
-  accounting(J) = Σ held(running) + Σ nominated(others) + J.resv ≤ cfg.budget
+  accounting(J) = counted(running) + Σ nominated(others) + J.resv ≤ cfg.budget      // counted: 3.3b
   exclusiveOk(J) = no exclusive job running and (not J.exclusive or nothing running)
 
 minimalVictims(J):
-  C = running R preemptible by J, ordered: lowest level first, then newest startedAt first
-  take a prefix of C until fits(J) holds with that prefix's held memory removed
-      (and, for the live check, its measured memory added back to available)
-  if no prefix makes J fit: return none              // never preempt speculatively
-  for each victim in the prefix, in reverse: spare it if J still fits without killing it   // I6
-  return the prefix
+  V = running R preemptible by J and not spared(R, J)
+  if not fits(J) with V no longer counted: return none   // never preempt speculatively
+      (for the live check, what their going returns is added back to available)
+  for each level, highest first:
+      of the subsets of V's jobs of that level that, with the rest of V, make J fit,
+          keep the one with the least Σ stopLoss(R)      // so none in it could be spared: I6
+  return V
+
+stopLoss(R)  = (now - R.startedAt + 15s) × (R.stops + 1)
+spared(R, J) = now - R.startedAt ≥ 5m and now - J.eligibleSince < 30m
+               and J.level = R.level and not (J is the reserving owner's and R another's)
 ```
 
 Only the first blocked job in order may preempt in a pass. A later blocked job waits for the next
-pass, so two waiting jobs never kill on one another's behalf. Victim order is "lowest level, then
-newest": newest start loses the least work and is the cheapest proxy for it that needs no
-duration; level comes first so a low probe goes before a normal build.
+pass, so two waiting jobs never kill on one another's behalf.
+
+**The choice of victims.** Level comes first, so a low probe goes before a normal build. Within a level
+the set that throws away the least work goes: the time each has run, 15s for the stop itself (so that
+two jobs just started are not preferred to one), once more for each time it was stopped before, so that
+a job stopped already is the likelier to finish. Taking the newest first, until enough had gone, lost
+more: it stopped a job that had run for an hour where two that had run for a minute made the room. The
+search tries sparing the costliest first and stops after 1000 choices a level, with the best set it has.
+
+**Sparing a long borrower.** Where the only room is that of a borrower of J's own level that has run 5 minutes
+or more, J leaves it alone until J has been eligible for 30 minutes; it then preempts as above. A borrower
+started after J became eligible, so J has always waited at least as long as it ran, and the bound is on
+the whole of J's wait for borrowers. New borrowers may start meanwhile, and are stopped for J as soon
+as that is enough. J's WHY says so: `blocked (needs 14G, 9.0G free); lets #31608 finish until it has
+waited 30m`.
+
+**What it is expected to save.** A replay of the 24 hours to 2026-12-22 23:15 through `decide`, over
+twelve settings of what the replay cannot know (the share of a job's use that returns to the machine,
+the phase of the ticks), lost 500 minutes of run time on average by the rules before and 348 by these:
+less in 11 of the 12, with every level but critical sparing lower ones too. As built, a higher level
+spares no lower one, so that `--urgent` never waits for normal work: 446 were lost that way. An urgent
+job sparing a normal borrower for 30 minutes would save about 100 more, and is the owner's to choose. The replay sees far fewer preemptions than the log (200 against 557), and a small
+change moves one run by a hundred minutes and more, so only the direction and rough size are to be trusted.
 
 **Preempt** = SIGTERM to the whole job, SIGKILL after `preempt_grace`, then requeue with its seq
 unchanged, `noBorrow = true`, state `queued`, event `preempted` then `requeued`. Its nomination
@@ -263,20 +309,28 @@ As first fixed, a `noBorrow` job borrowed only while no such job waited at all. 
 job waiting then held back every 2.8–8G job preempted before (`preempted 3 times; waits while
 #22836 (sysl) waits`), though the room left once the 26G job was placed would have held them. So
 the rule now asks whether a waiting job would actually need its room (`sched.reborrows`,
-`sched.roomBeside`). Every eligible job passed over earlier in the pass that could fit with
+`sched.roomBeside`). Of the eligible jobs passed over earlier in the pass that could fit with
 marshal's work gone (blocked, held by the CPU check, or itself held back by this rule; not one that
-sits out a reservation) is charged, in pass order, against `room₀` (`roomWithout`, with the same
-quarter-of-measured return), and so is what the running borrowers that started again this way
+sits out a reservation) the largest is charged against `room₀` (`roomWithout`, with the same
+quarter-of-measured return), and so is what the running jobs that started again this way
 hold. A `noBorrow` job borrows only where its `charge` fits in what is left; with no such job
-waiting it borrows as before. The live check (`fits`) still applies to it as to any job. So every
-waiting job that could preempt it fits beside it, and beside every job already borrowing again,
-once the rest of marshal's work is gone. When it starts it is in no waiting job's minimal victim
-set: a waiting job with victims was nominated, and it fit beside that room; one without had none
-with every borrower gone, and its going only gives back the room it took. The risk accepted: as
-marshal's other work ends one job at a time, a waiting job whose room is not yet whole may still
-find that stopping a job borrowing again completes it sooner than waiting would (`victimOrder`
-takes the newest first), and a job arriving or becoming able to fit after it started may preempt it.
+waiting it borrows as before. The live check (`fits`) still applies to it as to any job. So any one
+waiting job fits beside it, and beside every job already started again, once the rest of marshal's
+work is gone. The risk accepted: as marshal's other work ends one job at a time, a waiting job whose
+room is not yet whole may still find that stopping a job borrowing again completes it sooner than
+waiting would, and a job arriving or becoming able to fit after it started may preempt it.
 `MaxStops` bounds both: the alternative idles the room for hours.
+
+**The largest, not the sum (after 0.6.18).** The waiting jobs were first charged all together. With a
+queue of urgent jobs their sum was more than the machine, so no job once preempted could start, while
+new jobs, low ones too, borrowed the room it was refused: on 2026-12-22 two low jobs each started past
+about 19 normal ones that fitted (`marshal audit`: `started while higher job N waited and fitted, which
+the daemon held back as preempted`). The waiting jobs take their turns, so only the largest needs
+its room at once. And where a job is still held back though it fits, no job of a lower level starts in
+that pass (`passable`), so none passes it. Jobs of its own level may: a smaller, newer one can start in
+room the held job was refused. Holding those back too idled the machine (in the replay a normal job's
+mean wait went from 30s to 197s), and letting every job stopped before borrow freely lost more work
+than it had before the change (557 minutes against 406).
 
 **The bound: `MaxStops` = 3.** Each preemption throws away the victim's run. Under a release
 reservation the owner submits job after job, so a long borrower could otherwise be killed each time
@@ -285,9 +339,11 @@ borrows: under a reservation of another owner it sits out the window (`sched.sit
 as if not there. It preempts nothing and holds nothing back, since it could not start if it won the
 room. Three keeps the waste to at most three runs. The job still gets two retries of room the owner
 leaves idle. The owner dislikes killing work that has taken time, and once a job has been killed
-three times, waiting for the window to end is cheaper than a fourth kill. Outside a reservation the
-bound binds the same way: a job stopped three times waits behind a blocked job until it can start as
-a non-borrower, even where it would fit beside it. A held job's WHY names
+three times, waiting for the window to end is cheaper than a fourth kill. Outside a reservation it
+starts wherever a job stopped once would (`reborrows`), but as a non-borrower, so no fourth stop
+follows. Kept behind every blocked job instead, a long low-level job waited for hours. The cost: a
+waiting job J cannot take that room, so it may wait for one more of the jobs that were running before it
+to end; `roomBeside` keeps J's room beside all such jobs together. A held job's WHY names
 what it waits on: `preempted once; waits while #20167 (rel0201) waits`, or, at the bound,
 `preempted 3 times; reserved for rel0201` (WHY kind `preempted`).
 
@@ -339,10 +395,10 @@ IDEs, VMs):
 ```
 live(J) = reading.pressure == normal
       and reading.available + returned(reading.returning)
-          - Σ_running max(0, hold(R) - measured(R)) ≥ J.resv + cfg.memFloor
+          - pooled(running) ≥ J.resv + cfg.memFloor
 ```
 
-The subtraction keeps room for what running jobs have reserved but not yet touched.
+`pooled` (3.3a) keeps room for what running jobs hold but have not yet touched.
 `reading.returning` is what the jobs that ended since the reading was taken were last measured
 using; the daemon drops each once a reading taken after its end arrives. With running jobs counted
 gone (preemption, I6), `returned` of their measured memory is added the same way. The live check
@@ -354,6 +410,102 @@ macOS raises its `warn` pressure level readily, so before the rule is wired in (
 sampled on the owner's machine over a working day. If `warn` holds for more than a small fraction of
 the time while free memory is ample, the live check uses `critical` and the available-memory sum
 alone on macOS, and the record says so.
+
+### 3.3a The pooled room for untouched holds (owner, 2026-12-22)
+
+```
+untouched(R)    = max(0, hold(R) - measured(R))
+pooled(running) = largest + (Σ untouched(R) - largest) × poolPercent / 100
+                  largest = max untouched(R);  poolPercent = 50
+```
+
+The live check first kept every untouched hold whole, which assumes that every running job reaches
+its hold at the same moment. Over 24h of real load jobs held 562 GiB-hours and used 198; 617 of the
+1001 waits on the machine were for marshal's own untouched holds, with no eviction and 8 minutes of
+`warn`. At one moment 26G was available, six jobs held 47G and used 19G, and 19 jobs waited on
+`machine: 0 free`. So the room is pooled: the largest untouched hold in full, so whichever one job
+grows to its hold finds its room above `memFloor`, and a share of the others. Where several grow at
+once, eviction in danger (3.5) is the backstop, as for the booking (3.6a).
+
+- **One rule, `sched.pooled`,** wherever untouched holds are counted: `fits` (so preemption's victims
+  and nominations too), `room₀` for take-slot's runs, the WHY `blocked (machine: …)`, and the `kept`
+  the event log records (3.7).
+- **Monotone.** A job leaving never makes `pooled` larger. Where the largest, m₁, leaves, the next, m₂,
+  is counted whole instead of in part, which adds less than the m₁ ≥ m₂ taken away. So a fit still
+  only grows as jobs go, which `minimalVictims` rests on (I6).
+- **Not pooled.** Room nominated for a waiting job is promised to it, and stays whole. So does
+  what `roomBeside` (I7) takes for jobs started again: that room must still be left once they grow.
+- **The share is a judgement, still to be tuned from the log.** The 2237 jobs of one day were replayed
+  through `decide` with shares of 100, 75, 50, 25 and 0 percent. The replay did not reproduce the day:
+  with the 0.6.16 rules it gave 446 to 2719 hours of waiting, by its assumptions about CPU and
+  returned memory, where the log has 198, and it put the machine under the floor for 85 to 175
+  seconds where the log has no eviction. So its figures cannot set the share. What it shows of the
+  direction, without the CPU check: 50 percent cut the waiting to about a fifth, with more evictions
+  than 0.6.16 (26 to 34 against 14 to 18), and 25 percent had more evictions again (35 to 47). Half
+  is kept until the log of real use says otherwise: `marshal audit`'s `protect` evictions and machine
+  waits are what to judge it by.
+
+### 3.3b What the budget counts (owner, 2026-12-22)
+
+```
+whole           = the running jobs not measured yet, and take-slot's runs
+shared          = the other running jobs
+counted(running) = Σ held(whole) + Σ measured(shared) + pooled(shared)
+```
+
+With only the live check pooled, the budget became the limit: a minute after 0.6.17 started, 57G was
+held of the 56G budget and 18G used, the machine had 29G available at normal pressure, and 61 jobs
+waited as `blocked (needs 2.8G, 0 free)`. So the budget counts holds as the live check does.
+
+- **What the budget still protects against.** The live check trusts a reading of the machine. Jobs
+  started since that reading have touched nothing of it, and the live check keeps only a share of
+  their holds, so a burst of starts could reserve far more than the machine has: with 56G available
+  and no budget, 20 jobs of 4G submitted at once all start, 80G of them. A job not measured yet uses
+  an unknown amount, so the budget counts its whole hold, and 14 start. Once measured, their use is
+  in both sums. The budget also keeps `reserve` for the rest of the machine at moments when the rest
+  happens to use little, and it is what polite mode lowers.
+- **What it no longer promises.** The holds together may pass the budget (`status` shows `reserved`
+  above it). Then the live check has judged that the machine has the memory, and eviction in danger
+  (3.5) is the backstop where many jobs grow at once.
+- **Kept whole.** A take-slot run counts `max(measured, default_mem)` as before, since marshal does not
+  size it. An exclusive job is charged the whole budget, and runs alone, so its hold is the largest
+  and counts in full.
+- **Monotone,** as `pooled` is: a job leaving takes its use or its whole hold with it and never raises
+  the rest. What a victim's going frees is the difference, which may be less than its hold.
+- **One rule, `sched.counted`:** `fits` (so preemption and nominations), `room₀`'s side of the books,
+  the WHYs `blocked (needs …)` and `polite: blocked …`, `status` and `top`, and the `counted` that a
+  `started` or `waiting` event records, by which `marshal audit` judges a fit. In an older log the
+  audit uses `holds`.
+
+### 3.3c Quick jobs (proposed, 2026-12-22)
+
+`--quick` marks a job marshal stops at two minutes (`deadlines.QuickLimitMs`). A longer `--deadline`,
+and `--exclusive`, are refused with it. The limit is kept, not guessed, so it bounds what the job can
+delay, as an enforced time limit does for backfill (section 2).
+
+- **It fits like any job.** Its memory and cores count, the live check and pressure apply, and in
+  danger it is evicted as any job is.
+- **It goes ahead of the other waiting jobs of its level** (`sched.inOrder`), and may start beside a
+  waiting job of its level or a higher one. It never starts as a borrower and is never preempted: it
+  ends by itself. This bends I3 and I4 by at most the limit and the kill grace.
+- **The bound.** Each pass asks what would start or preempt were no quick job there, running or waiting
+  (`sched.goesWithoutQuick`). Where the first blocked job would, its room is nominated for it. It then
+  goes ahead of the quick jobs of its level (`sched.passOrder`) and none can take its room, so it waits
+  only for the quick jobs already running. While it waits for others, quick jobs pass freely, as they
+  delay nothing. Streams of 2G to 15G quick jobs, one every 1 to 119 seconds, are tested to delay a
+  40G job by no more than one limit.
+- **Against higher levels** the same holds: a quick normal job delays an urgent or critical one by at
+  most its limit, once, and no further quick job starts in its room. A quick job never goes ahead of a
+  higher level in the order.
+- **No borrower is killed for a job that waits only for quick jobs**: they end sooner than the work
+  a kill throws away could be done again. A quick job that waits may itself preempt a borrower that
+  started after it, as any job may, and leaves the first other job of its level its own turn, so there
+  may be a nomination for each of the two (I3a).
+- **What is not bounded.** Only the first blocked job is promised its room. A job that could merely
+  borrow behind a blocked one has no such promise, and quick jobs may take that room first.
+- **A kind known to run longer is refused** at submit, amend and rerun (`deadlines.quickUnfit`): a run
+  of it was stopped at a deadline of the limit or longer with no clean run since, or at least three
+  clean runs have a median over the limit. `--quick-anyway` insists.
 
 ### 3.4 Cases
 
@@ -436,7 +588,7 @@ alone on macOS, and the record says so.
 
 A job may use more than it holds. Admission charges it `held = max(hold, measured)` at once, so
 new starts see the real figure; `hold` is its reservation, or, for a job sizing itself in its run
-(learned or defaulted, no `--mem`), less once it has settled (3.6). Kubernetes behaves the same
+(given a `--mem`, learned or defaulted), less once it has settled (3.6). Kubernetes behaves the same
 way for a pod over its request. What happens next depends on the platform:
 
 - **Linux with cgroups.** Each job has `memory.max = min(budget, max(2 × resv, resv + 8G))` once its
@@ -491,12 +643,12 @@ runs of a broad kind are far smaller. So a learned job settles the same way, and
 reservation becomes what it holds before it settles and the most it holds after.
 
 ```
-sizing(R) = Fixed            --mem, --external, --exclusive, raised by eviction
-          | Settling         reserved default_mem or what its key learned (own or family), no --mem;
-                             not yet settled
-          | Settled(p, cap)  settled with peak p; cap = its learned reservation, 0 (none) for a
-                             defaulted one
-hold(R)   = Fixed, Settling  : resv(R)                     // the default or the learned figure
+sizing(R) = Fixed            --external, --exclusive, evicted before
+          | Settling         reserved its --mem, default_mem or what its key learned (own or
+                             family); not yet settled
+          | Settled(p, cap)  settled with peak p; cap = its --mem or learned reservation, 0 (none)
+                             for a defaulted one
+hold(R)   = Fixed, Settling  : resv(R)                     // the given, default or learned figure
             Settled(_, cap)  : min(max(peak(R) × 2, 1G), cap if cap > 0)   // peak so far: only rises
 basis(R)  = Settled(p, cap)  : min(max(p × 2, 1G), cap if cap > 0)   // what it held when it settled
             otherwise        : resv(R)
@@ -510,29 +662,31 @@ held(R)   = max(hold(R), measured(R))                       // what I1 charges
 - **Settled.** From the settle point it holds twice its peak so far, at least 1G; for a well-known
   kind (its own record counts at least 5 runs and its peaks are not spread-flagged, 3.5) it holds 1.1
   times its peak, nothing added. That figure follows the peak upward and never falls; the settle
-  point is the only time a hold falls. A learned job's hold never goes above its learned
+  point is the only time a hold falls. A job given a `--mem` never holds more than it: the size is a
+  ceiling and a first estimate (owner, 2026-12-22; it was held as given all the run, and 5 of 6
+  running jobs had one). A learned job's hold never goes above its learned
   reservation: its key's runs say it may need that much, so past it the job is charged what it
   measures (`held`), as any job over its reservation is. A defaulted job's hold has no cap: the
   default says nothing of its size. Freed room lets queued jobs
   start on the next pass (a measurement runs one), with I1, I2, I4 and the live check unchanged:
   admission still asks for live available memory plus `memFloor`, the live check keeps
   `hold(R) − measured(R)` for each running job, and nothing starts under pressure.
-- **Fixed.** Given and external reservations, and one raised by an eviction, hold exactly what they
-  reserved at start, and a job over its reservation is charged `measured` as in 3.5
-  (`held = max(resv, measured)`). A `--mem` is the user's word and is never settled down. An
+- **Fixed.** An external reservation, whose work marshal cannot measure, and that of a job evicted
+  before hold exactly what they reserved at start, and a job over its reservation is charged
+  `measured` as in 3.5 (`held = max(resv, measured)`). An
   exclusive job is charged the whole budget as before.
-- **Polite** (`marshal polite`) is the budget in `accounting`, so it caps the sum of holds, not the
-  start-time placeholders. Its WHY reads `polite: blocked (needs 8.0G; 16G of the 17G polite budget
-  in use)`.
+- **Polite** (`marshal polite`) is the budget in `accounting`, so it caps what running jobs are
+  counted at (3.3b), not the start-time placeholders. Its WHY reads `polite: blocked (needs 8.0G; 12G
+  of the 17G polite budget in use)`.
 - **Shown.** `ls` and `top` show a running job's hold as RESV, with `?` after it while a defaulted
   job settles (`8.0G?`); the protocol's `resvFrom` is `settling` while a defaulted job settles,
-  stays `learned` or `family` while a learned one does (it holds what it learned), and is `settled`
+  stays `given`, `learned` or `family` while such a one does (it holds that size), and is `settled`
   once either has. `status`'s `held`
-  is `Σ held(R)` and its `reserved` `Σ hold(R)`. The settle point is an event, `settled`.
+  is `Σ held(R)`, its `reserved` `Σ hold(R)`, and its `counted` what counts against the budget (3.3b). The settle point is an event, `settled`.
 - **Safety net.** The one 3.5 already has. A settled job that outgrows memory brings danger, and
   eviction (youngest first) handles it. A settled job "grew after settling" when it measures more
   than it held at its settle point (`basis`). A defaulted job that had settled is requeued with `peak × 1.25` (at least 1G, even below the default:
-  its size was measured); one evicted before it settled, and a learned one, with the larger of that and
+  its size was measured); one evicted before it settled, and a given or learned one, with the larger of that and
   its reservation, since evictions take the young, whose peak so far says little. All
   are `Fixed` from then on. Each preemption or eviction of a settled job that had grown past its
   `basis` is marked on its `stopping` event (`grew_after_settling`), and `marshal audit` counts
@@ -563,15 +717,17 @@ book(key) = avg + (peak − avg) / 2,   avg = p90 of the last 10 averages,
                                       peak = p90 of the last 10 peaks (an avg above it counts as it)
             rounded up to 256M, at most the key's reservation
 sizing(R) = Booked(book)   a well-known kind (its own record: >= 5 counted runs, peaks not
-                           spread-flagged) with at least one average learned, no --mem,
-                           --external or --exclusive, reserving from its own record
+                           spread-flagged) with at least one average learned, not --external
+                           or --exclusive, reserving from its own record or its --mem
 admitted at: book          (the queued job's resv the core sees; accounting and live check)
+            with a --mem, at most the --mem
 hold(R)   = max(book, measured(R) × 1.1)   // never below what it uses now; follows it up and down
+            with a --mem, at most the --mem; over that it is charged what it measures (`held`)
 ```
 
-- **Who is booked.** Only a job reserving from its own key's record (`resvFrom` `learned`) whose key
-  is well known (`learn.wellKnown`, the same test as the 1.1× settled hold of 3.6) and has averages.
-  Unlearned, defaulted, family's, `--mem`, `--external`, `--exclusive`, spread-flagged and evicted
+- **Who is booked.** Only a job reserving from its own key's record (`resvFrom` `learned`) or its
+  `--mem` (`given`) whose key is well known (`learn.wellKnown`, the same test as the 1.1× settled hold of 3.6) and has averages.
+  Unlearned, defaulted, family's, `--external`, `--exclusive`, spread-flagged and evicted
   jobs keep the sizing of 3.6 exactly. A well-known kind without averages yet (its record predates
   them) settles at 1.1× its peak (3.6) until a counted run teaches one.
 - **No settling.** A booked job does not settle: its kind's runs already say what it uses. The
@@ -588,7 +744,8 @@ hold(R)   = max(book, measured(R) × 1.1)   // never below what it uses now; fol
   hold. `marshal audit` counts what the bet costs: the evictions in danger (kill cause `protect`),
   their jobs and the run time they lost (3.7).
 - **Saved state.** `Job.book` (0 none) and `Job.evictedRanMs` default when absent, so a state file
-  from before reads strictly; the learned file keeps version 7 and reads a key without `avgs` as
+  from before reads strictly; a queued job given a `--mem` by a version that did not book it is
+  booked as it is taken over (`resumedBook`), and a running one settles; the learned file keeps version 7 and reads a key without `avgs` as
   none learned.
 
 ### 3.7 What the event log records for the audit
@@ -604,7 +761,7 @@ says, so the daemon logs the numbers it decided by and who caused each end, not 
   …]` for each running job. About 200 bytes and 20 per job: some 2 MB a day. Swap is
   `vm.swapusage`; compressed memory is `compressor_page_count` of `vm_statistics64`.
 - **`waiting`**, written when the WHY's kind changes, carries the members a `started` event carries
-  for admission (`budget`, `holds`, `untouched`, `nominated`, `available`, `pressure`, `mem_floor`,
+  for admission (`budget`, `holds`, `counted` (3.3b), `untouched`, `kept` (3.3a), `nominated`, `available`, `pressure`, `mem_floor`,
   `disk_ok`) beside `why_kind`.
 - **`preempted`** has `by`, the id of the job the pass preempted it for. **`killed`** has `cause`
   (`kill`: `marshal kill <id>` or `top`; `kill_many`: `--owner`, `--description`, `--all`; `stop_force`:
@@ -755,11 +912,10 @@ percentile, as Autopilot's is, with the same 1.25 margin:
 **Self-correction.** A measured peak above the reservation does three things at once: it raises
 the live charge (3.5), it is recorded as a lower bound even if the run is later killed, and so the
 next run of the key reserves more (with fewer than five peaks at least `peak × 1.25`; from five,
-as the peak moves the 90th percentile). **Within a run** (3.6), a job without `--mem` holds its
-reservation (`default_mem`, or what its key learned) only until its peak settles (30s, and under
+as the peak moves the 90th percentile). **Within a run** (3.6), a job holds its
+reservation (its `--mem`, `default_mem`, or what its key learned) only until its peak settles (30s, and under
 10% growth over the last three samples), then `max(peak × 2, 1G)`, following the peak upward and,
-for a learned job, at most its learned reservation; given and external reservations are held
-unchanged. Downward, the reservation falls as old peaks leave the 10-run window. Among ten runs a
+for a given or learned job, at most its reservation; external reservations are held unchanged. Downward, the reservation falls as old peaks leave the 10-run window. Among ten runs a
 single spike counts a tenth of its excess, and it is forgotten after 10 runs; a real drop takes
 effect after 10 runs. `--external` jobs reserve exactly `--mem` and are never learned.
 
@@ -917,13 +1073,13 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `--critical` | **new** | the top level (merge trains, patch releases) |
 | `--urgent`, `--low` | keep, as levels | `--low` no longer ages into normal |
 | `--landing` | drop: unknown option (section 9) | replaced by `--critical`; the CLAUDE.md lines are updated with the release |
-| `--quick`, `--quick-anyway` | drop: unknown option (section 9) | a short job fits by memory like any other; the lane admitted by guessed duration outside the budget |
+| `--quick`, `--quick-anyway` | **new form** (after 0.6.18) | 0.5's lane admitted by a guessed duration outside the budget, so 0.6.0 dropped it. The new form counts a quick job's memory as any job's, stops it at 2 minutes, and bounds what a stream of them can delay (3.3c) |
 | `--exclusive` | keep | reserves the whole budget, nothing beside it (3.4) |
 | `--quiet-load`, `--quiet-wait` | **new form** (after 0.6.4), with `--exclusive` only | 0.5's open-ended wait on outside load blocked every job behind it for a reason marshal cannot control, so 0.6.0 dropped it. The new form bounds that wait (`--quiet-wait`, 10m) and then starts the job marked noisy, and it records the run's load so a benchmark says whether it can be trusted (3.4, I3, I4) |
 | `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
 | `--units`, `--units-exact` | drop: unknown option (section 9) | CPU is never declared or reserved: a soft share by level, and the soft CPU check (after 0.6.5, 3.2a), which reads only measured use and never holds an urgent or critical job |
-| `--mem` | change: the reservation exactly, for this job | still learned from; one meaning instead of a "ceiling" |
-| `--mem-exact` | drop: unknown option (section 9) | `--mem` is exact now |
+| `--mem` | keep: a ceiling and a first estimate | exact from 0.6.0 to 0.6.16, which held 65% of the memory it reserved idle (3.3a, 3.6); still learned from |
+| `--mem-exact` | drop: unknown option (section 9) | only `--external` and `--exclusive` need an exact hold |
 | `--external` | keep | work outside the tree reserves exactly `--mem` |
 | `--dir`, `--label`, `--owner` | keep | owner and label stay description only |
 | `--deadline`, `--quiet-timeout` | keep | measured limits, not guesses |
@@ -1020,12 +1176,13 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
   in `learn.avin` (`rebuilt`, `openLearned`'s v6 handling) is deleted with item 7.
 - **Events.** 0.6 writes a new `events.jsonl` under a new name. The 0.5 log is left on disk,
   unread.
-- **CLI.** A removed option or command (`--landing`, `--quick`, `--quick-anyway`, `--units`,
+- **CLI.** A removed option or command (`--landing`, `--units`,
   `--units-exact`, `--exclusive`'s lane, `--retries`, `train`, `run-type`, the job types) is an
   ordinary unknown option or command: exit 2 and a pointer to `marshal --help`. There
   are no aliases, no accepted-and-ignored flags, and no removal messages. Where a 0.5 option kept
   its name with a new meaning (`--kind`), only the new meaning exists. `--quiet-load` came back after
-  0.6.4 in a new, bounded form (3.4), and 0.5's form of it is not accepted.
+  0.6.4 in a new, bounded form (3.4), and 0.5's form of it is not accepted. So did `--quick` and
+  `--quick-anyway` after 0.6.18 (3.3c).
 - **Config.** An unknown key in `config.json` is an error naming the key, as any bad config is.
 - **Code and tests.** The old daemon and every module only it used are deleted when the new daemon
   lands, with their tests. Kept modules (logs, `grep`, `tail`, `top`'s rendering, the remote API,
@@ -1040,7 +1197,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 
 1. **Do requeued jobs keep their place?** Recommend **yes**: same seq, with `noBorrow`. A
    preempted job did nothing wrong. Sending it to the back would punish it twice. It starts as a
-   borrower only while no job that could preempt it waits, and never after `MaxStops` stops (3.2).
+   borrower only where the largest job waiting ahead fits beside it, and never after `MaxStops` stops (3.2).
    That keeps it from being preempted again for work already waiting. It is not barred for a whole
    reservation.
 2. **Default reservation for a never-seen command.** Recommend **8G** (`default_mem`, about a

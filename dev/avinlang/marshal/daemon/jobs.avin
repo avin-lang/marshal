@@ -147,7 +147,8 @@ schedJob(j: Job, held: bool, gateShut: bool = false, cores: long = -1) -> sched.
     false,
     gateShut,
     cores,
-    j.preemptions + j.evictions
+    j.preemptions + j.evictions,
+    j.spec.quick
   )
 
 // Whether job `j` waits at its quiet gate: a `--quiet-load` job not started that a pass found would
@@ -167,29 +168,53 @@ loadViewOf(j: Job) -> Option[LoadView]
     return Some(LoadView(j.spec.quietLoad, quietWaitOf(j.spec), waited))
   Some(marshal.loadView(j.load, j.state == "ended"))
 
+// The `resvFrom` of a job reserving the `--mem` it was given or amended to.
+val FromGiven: string = "given"
+
+// Whether job `j` reserves its `--mem` and sizes its hold within it: the size is a ceiling and a
+// first estimate, not a fixed hold. One evicted before is not: it holds its `--mem` all its next run.
+private ceilinged(j: Job) -> bool = j.resvFrom == FromGiven and j.evictions == 0
+
 // Whether job `j` is booked below its reservation (design 3.6a): it has a booking from its own kind's
-// runs and was given no `--mem`, `--external` or `--exclusive`; a job evicted since is not.
-booked(j: Job) -> bool = j.book > 0 and j.resvFrom == learn.FromOwn and unbound(j)
+// runs, reserves what its kind learned or its `--mem`, and is not `--external` or `--exclusive`; a
+// job evicted since is not.
+booked(j: Job) -> bool = j.book > 0 and (j.resvFrom == learn.FromOwn or ceilinged(j)) and unbound(j)
+
+// What a job of `key` reserving `resv` bytes from `from` is booked at, 0 for none: its kind's booking
+// (`learn.booking`) where it reserves what its kind learned or a `--mem`, never more than the `--mem`.
+bookingOf(learned: learn.Learned, key: string, resv: long, from: string, s: learn.Settings) -> long
+  if key.isEmpty or (from != learn.FromOwn and from != FromGiven) then return 0
+  val book = learn.booking(learned, key, s)
+  if from == FromGiven and book > resv then resv else book
+
+// The booking saved job `j` has once a daemon takes it over: its own, but a job not started that was
+// given a `--mem` by a version that booked no such job is booked now. A running one keeps none: it
+// was admitted at its `--mem`, holds it until it settles, and may then hold less.
+resumedBook(j: Job, learned: learn.Learned, s: learn.Settings) -> long =
+  if j.book == 0 and notStarted(j.state) and ceilinged(j)
+    bookingOf(learned, j.learnKey, j.resv, j.resvFrom, s)
+  else j.book
 
 // What job `j` is admitted at: its booking where it is booked, else its reservation.
 admittedAt(j: Job) -> long = if booked(j) then j.book else j.resv
 
 // Whether job `j` probes its size while it runs: it reserves `default_mem` because its key has learned
-// nothing, and was given no `--mem`, `--external` or `--exclusive`. Such a job holds the default
-// until it settles, then what it was measured using (design 3.6).
+// nothing, and is not `--external` or `--exclusive`. Such a job holds the default until it settles,
+// then what it was measured using (design 3.6).
 probing(j: Job) -> bool = j.resvFrom == learn.FromDefault and unbound(j)
 
 // Whether job `j` sizes its hold by measurement while it runs (design 3.5, 3.6): it probes its size,
-// or it reserves what its key learned (its own record's or, for a kind with none, its family's high
-// end) and was given no `--mem`, `--external` or `--exclusive`. Such a job holds its reservation
-// until it settles, then what it was measured using; a learned one never more than its learned
-// reservation, unless it is measured using more.
-sizesInRun(j: Job) -> bool =
-  probing(j) or ((j.resvFrom == learn.FromOwn or j.resvFrom == learn.FromFamily) and unbound(j))
+// or it reserves its `--mem` or what its key learned (its own record's or, for a kind with none, its
+// family's high end), and is not `--external` or `--exclusive`. Such a job holds its reservation
+// until it settles, then what it was measured using; one given a `--mem` or a learned one never more
+// than its reservation, unless it is measured using more.
+sizesInRun(j: Job) -> bool = unbound(j) and (
+  probing(j) or ceilinged(j) or j.resvFrom == learn.FromOwn or j.resvFrom == learn.FromFamily
+)
 
-// Whether job `j` was given no `--mem`, `--external` or `--exclusive`: a `--mem` is the user's word,
-// held as given all the run.
-private unbound(j: Job) -> bool = j.spec.mem < 0 and not j.spec.external and not j.spec.exclusive
+// Whether job `j`'s hold may be sized below its reservation: an `--external` job's work cannot be
+// measured, and an `--exclusive` one has the whole budget, so each holds exactly what it reserved.
+private unbound(j: Job) -> bool = not j.spec.external and not j.spec.exclusive
 
 // A run's average use in bytes, as learning takes it: `memMiBMs` (MiB-milliseconds measured) over the
 // `accruedMs` they cover, or 0 (none to learn) where that is under half of the `ranMs` it ran: the
@@ -213,7 +238,7 @@ evictedRequeues(evictions: int) -> bool = evictions < sched.MaxStops
 // A job that probed its size and settled takes that figure even below the default, since it was
 // measured; one evicted before it settled keeps the default where that is more, as what it had used so
 // far says little of its peak (evictions take the youngest first). A job that sized itself by
-// measurement keeps its learned reservation where that is more. Either way it is
+// measurement keeps its `--mem` or learned reservation where that is more. Either way it is
 // `evicted` from then on, and holds its reservation all its next run: it does not settle again, so
 // it is not evicted for the same growth twice. Any other job keeps its reservation unless the peak's
 // figure is more.
@@ -225,14 +250,14 @@ afterEviction(j: Job, budget: long) -> (long, string)
   val resv = if not raise then j.resv elif raised > budget then budget else raised
   (resv, if raise or sizesInRun(j) then "evicted" else j.resvFrom)
 
-// How running job `j`'s hold is sized: `settledPeak` is its peak when it settled, 0 before. A learned
-// job's settled hold is capped at its learned reservation; a defaulted one's is not.
+// How running job `j`'s hold is sized: `settledPeak` is its peak when it settled, 0 before. A settled
+// hold is capped at the job's `--mem` or its learned reservation, a defaulted job's at nothing; a
+// booked hold is capped at a `--mem` only.
 sizingOf(j: Job) -> sched.Sizing =
-  if booked(j) then sched.Booked(j.book) elif not sizesInRun(j) then sched.Fixed elif j.settledPeak > 0 then sched.Settled(
-    j.settledPeak,
-    if probing(j) then 0 else j.resv,
-    j.wellKnown
-  ) else sched.Settling
+  if booked(j) then sched.Booked(j.book, if ceilinged(j) then j.resv else 0)
+  elif not sizesInRun(j) then sched.Fixed
+  elif j.settledPeak > 0 then sched.Settled(j.settledPeak, if probing(j) then 0 else j.resv, j.wellKnown)
+  else sched.Settling
 
 // The scheduler's view of a running job; `cores` what the CPU check counts it using (`sched.Running`).
 schedRunning(j: Job, cores: long = -1) -> sched.Running =
@@ -286,12 +311,13 @@ waiterJob(w: takeslot.Waiter, nextId: long, defaultMem: long) -> sched.Job =
 
 // Where the reservation a client is shown came from: for a running job probing its size, `settling`
 // while it holds the default; for one sizing itself by measurement, `settled` once it holds what it
-// was measured using (a learned job still settling holds, and shows, what it learned); for a booked
+// was measured using (one still settling at its `--mem` or what its key learned holds that, and shows
+// where it came from: `given`, `learned` or `family`); for a booked
 // job, `booked`, running or not.
 resvFromShown(j: Job) -> string = if alive(j.state) then sizingOf(j) match
   sched.Settling -> if probing(j) then "settling" else j.resvFrom
   sched.Settled(_, _, _) -> "settled"
-  sched.Booked(_) -> "booked"
+  sched.Booked(_, _) -> "booked"
   _ -> j.resvFrom
 elif booked(j) then "booked" else j.resvFrom
 
@@ -355,7 +381,8 @@ viewOf(j: Job, typicalMs: long = 0) -> JobView =
     elapsed,
     coresShown(j),
     etaOf(j.state, typicalMs, elapsed),
-    loadViewOf(j)
+    loadViewOf(j),
+    j.spec.quick
   )
 
 // A job's time left by its kind's typical duration: for a running job, `typicalMs` less `elapsedMs`
@@ -447,17 +474,23 @@ stopsPhrase(preemptions: int, evictions: int) -> string
   val what = if evictions == 0 then "preempted" else if preemptions == 0 then "evicted" else "stopped"
   if n <= 1 then s"$what once" else s"$what $n times"
 
+// What a blocked job's WHY says of the borrowers it waits for only because it spares them
+// (`sched.sparing`): `; lets #12 finish until it has waited 30m`, or nothing where there are none.
+sparingWhy(spared: Vector[sched.Running], cfg: sched.Config) -> string
+  if spared.isEmpty then return ""
+  s"; lets ${spared.map(r -> s"#${r.job.id}").mkString(", ")} finish until it has waited ${ledger.shortDuration(cfg.spareWait)}"
+
 // Why queued job `j` has not started, after a pass that did not start it: `ls`'s WHY. `held` and
 // `paused` are the job's hold and the queue's; `firstAfter` the first of its `after` jobs not ended;
 // `nomination` the room held for it, with the jobs it preempted; `blocker` the first eligible job
 // ahead of it that did not start; `reservedFor` the owner of the reservation standing, if any;
 // `polite` whether `cfg.budget` is polite mode's share, which a job blocked by it is told against
-// what running jobs hold now (`sched.held`), not what they reserved when they started.
+// what running jobs are counted at now (`sched.counted`), not what they reserved when they started.
 // `blockerOwner` is the blocker's owner, and `stopped` how a job stopped before was stopped
-// (`stopsPhrase`; by `j.stops` as preemptions where empty): a job stopped before that waits as a
-// borrower names the job that could stop it again (`sched.reborrows`); `beside` is the room it may
-// borrow beside the jobs ahead that could (`sched.roomBeside`), so one that would fit there is not
-// told to wait for them.
+// (`stopsPhrase`; by `j.stops` as preemptions where empty): a job stopped before that is held back
+// names the first job waiting ahead of it (`sched.reborrows`); `beside` is the room it may take beside
+// any one of the jobs waiting ahead (`sched.roomBeside`), so one that would fit there is not told to
+// wait for them.
 whyOf(
     j: sched.Job,
     state: string,
@@ -483,11 +516,15 @@ whyOf(
   if not reading.diskOk then return "disk low"
   if j.level == sched.Critical and not reading.landingFree then return "land.lock held by take-slot"
   for n in nomination.toList
-    return if n.victims.isEmpty then "nominated" else s"nominated (preempting ${n.victims.map(v -> s"#$v").mkString(", ")})"
-  // more than marshal could free even with all its own jobs gone: it waits, holding nothing back;
-  // what take-slot's runs hold and polite mode's share are named, as they are among the reasons
+    val quick = running.filter(r -> r.job.quick).map(r -> s"#${r.job.id}")
+    return if n.victims.nonEmpty then s"nominated (preempting ${n.victims.map(v -> s"#$v").mkString(", ")})"
+    elif quick.nonEmpty then s"nominated (after quick ${quick.mkString(", ")}, at most 2m)"
+    else "nominated"
+  // more than marshal could free even with all its own jobs gone, and not near it (`sched.nearFit`):
+  // it waits, holding nothing back; what take-slot's runs hold and polite mode's share are named, as
+  // they are among the reasons
   val room = sched.roomWithout(running, reading, cfg)
-  if j.resv > room and not blocker.exists(b -> b < 0)
+  if not sched.nearFit(j, running, reading, cfg) and not blocker.exists(b -> b < 0)
     val tsHeld = running.filter(r -> r.outside).map(r -> sched.held(r)).sum
     val ts = if tsHeld > 0 then s"; take-slot holds ${sizeText(tsHeld)}" else ""
     val politely = if polite then "polite: " else ""
@@ -499,27 +536,29 @@ whyOf(
     return if outside == 0 then s"exclusive: $mine running" else s"exclusive: $mine running, $outside of take-slot"
   for b in blocker.toList
     if b < 0 then return s"behind take-slot (pid ${-b})"
-  val borrows = blocker.isDefined or reservedFor.exists(o -> o != j.owner)
-  if j.noBorrow and borrows and not sched.reborrows(j, blocker.isDefined, beside, cfg)
+  val borrows = not j.quick and (blocker.isDefined or reservedFor.exists(o -> o != j.owner))
+  if j.noBorrow and borrows
     val was = if stopped.nonEmpty then stopped else stopsPhrase(j.stops, 0)
-    // the job passed over that could preempt it, were it to start as a borrower now
-    for b in blocker.toList
-      val whose = if blockerOwner.nonEmpty then s" ($blockerOwner)" else ""
-      return s"$was; waits while #$b$whose waits"
-    // nothing could preempt it, but it has been stopped as often as a borrower may be
-    for o in reservedFor.toList do return s"$was; reserved for $o"
-  val held = running.map(r -> sched.held(r)).sum
+    // stopped as often as a borrower may be, it waits another owner's reservation out (`sched.sitsOut`)
+    if j.stops >= sched.MaxStops
+      for o in reservedFor.toList do if o != j.owner then return s"$was; reserved for $o"
+    // the job passed over that needs the room it would take
+    if not sched.reborrows(j, blocker.isDefined, beside, cfg)
+      for b in blocker.toList
+        val whose = if blockerOwner.nonEmpty then s" ($blockerOwner)" else ""
+        return s"$was; waits while #$b$whose waits"
+  val counted = sched.counted(running, cfg)
   val others = noms.filter(n -> n.id != j.id).map(n -> n.memory).sum
-  val free = cfg.budget - held - others
+  val free = cfg.budget - counted - others
   val outsideHeld = running.filter(r -> r.outside).map(r -> sched.held(r)).sum
   val takeSlot = if outsideHeld > 0 then s"; take-slot holds ${sizeText(outsideHeld)}" else ""
   val needs = sched.charge(j, cfg)
   if needs > free
     return if polite
-      s"polite: blocked (needs ${sizeText(needs)}; ${sizeText(held + others)} of the ${sizeText(cfg.budget)} polite budget in use$takeSlot)"
+      s"polite: blocked (needs ${sizeText(needs)}; ${sizeText(counted + others)} of the ${sizeText(cfg.budget)} polite budget in use$takeSlot)"
     else s"blocked (needs ${sizeText(needs)}, ${sizeText(free)} free$takeSlot)"
-  val untouched = running.map(r -> if sched.holding(r) > r.measured then sched.holding(r) - r.measured else 0).sum
-  val machine = reading.available - untouched - others
+  // what the live check (`sched.fits`) leaves of the reading, its floor aside
+  val machine = reading.available + sched.returned(reading.returning) - sched.pooled(running, cfg) - others
   if machine < j.resv + cfg.memFloor then return s"blocked (machine: ${sizeText(machine)} free$takeSlot)"
   // the soft CPU check is named last of the reasons: memory is the hard limit, and a job held by both
   // says memory, so that a new job's first unmeasured seconds do not flip every queued job's WHY

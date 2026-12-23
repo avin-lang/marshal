@@ -19,6 +19,7 @@ import dev.avinlang.marshal.learn
 // - `runMs`: how long its last run ran, 0 for one that never started; `endedAt` wall clock ms.
 // - `peak`: the most memory its process tree held, 0 where not measured.
 // - `learnKey`: the key it learned under, "" for an external job.
+// - `quick`: a `--quick` job; `waitMs`: from its submission to its latest start, -1 where it never ran.
 data EndedJob(
     id: long,
     level: string,
@@ -31,7 +32,9 @@ data EndedJob(
     exit: int,
     runMs: long,
     endedAt: long,
-    peak: long
+    peak: long,
+    quick: bool = false,
+    waitMs: long = -1
 )
 
 // The word an outcome and its code are listed under.
@@ -80,7 +83,9 @@ endingOf(line: string) -> Result[Option[EndedJob], string]
         exitOf(outcome, code),
         num(ev, "run_ms"),
         num(ev, "endedAt"),
-        if ev.get("external").flatMap(v -> v.asBool).getOrElse(false) then 0 else num(ev, "peak")
+        if ev.get("external").flatMap(v -> v.asBool).getOrElse(false) then 0 else num(ev, "peak"),
+        ev.get("quick").flatMap(v -> v.asBool).getOrElse(false),
+        if num(ev, "startedAt") > 0 then num(ev, "startedAt") - num(ev, "submittedAt") else -1
       )
     )
   )
@@ -156,7 +161,8 @@ private groupOf(e: EndedJob) -> string = if e.learnKey.nonEmpty then e.learnKey 
 )
 
 // One row of `stats`: a learning key and what its jobs did. Durations and peaks are None where no
-// job has one.
+// job has one. `quick` counts its `--quick` jobs, and the quick waits are theirs, from
+// submission to their latest start.
 data KeyStats(
     name: string,
     key: string,
@@ -167,7 +173,10 @@ data KeyStats(
     p90: Option[long],
     max: Option[long],
     peakP50: Option[long],
-    peakMax: Option[long]
+    peakMax: Option[long],
+    quick: int = 0,
+    quickWaitP50: Option[long] = None,
+    quickWaitMax: Option[long] = None
 )
 
 private someIfAny(
@@ -192,6 +201,7 @@ keyStats(ends: Vector[EndedJob], q: Query) -> Vector[KeyStats]
     val es = groups(g).toVector
     val timed = es.filter(e -> e.runMs > 0).map(e -> e.runMs)
     val peaks = es.filter(e -> e.peak > 0).map(e -> e.peak)
+    val quickWaits = es.filter(e -> e.quick and e.waitMs >= 0).map(e -> e.waitMs)
     KeyStats(
       statsName(es(0)),
       es(0).learnKey,
@@ -202,7 +212,10 @@ keyStats(ends: Vector[EndedJob], q: Query) -> Vector[KeyStats]
       someIfAny(timed, xs -> percentile(xs, 90)),
       someIfAny(timed, xs -> xs.max),
       someIfAny(peaks, xs -> percentile(xs, 50)),
-      someIfAny(peaks, xs -> xs.max)
+      someIfAny(peaks, xs -> xs.max),
+      es.count(e -> e.quick),
+      someIfAny(quickWaits, xs -> percentile(xs, 50)),
+      someIfAny(quickWaits, xs -> xs.max)
     ))
 
 // --- time ---
@@ -317,11 +330,14 @@ historyListing(jobs: Vector[EndedJob], zone: time.Zone) -> string
     )
   )
 
-// The table `stats` prints, or a line saying nothing matched.
+// The table `stats` prints, or a line saying nothing matched. Where any key had quick jobs, it says how
+// many each had and how long they waited.
 statsListing(rows: Vector[KeyStats]) -> string
   if rows.isEmpty then return "marshal: no ended jobs match"
+  val quick = rows.exists(r -> r.quick > 0)
+  val quickHeader: Vector[string] = if quick then ["QUICK", "QUICK WAIT P50", "QUICK WAIT MAX"] else []
   table(
-    ["RUNS", "OK", "P50", "P90", "MAX", "TIMEOUTS", "PEAK P50", "PEAK MAX", "KEY"],
+    ["RUNS", "OK", "P50", "P90", "MAX", "TIMEOUTS", "PEAK P50", "PEAK MAX"] ++ quickHeader ++ ["KEY"],
     rows.map(
       r -> [
         r.count.toString(),
@@ -331,9 +347,15 @@ statsListing(rows: Vector[KeyStats]) -> string
         dash(r.max, marshal.formatMillis),
         r.timeouts.toString(),
         dash(r.peakP50, marshal.roundSize),
-        dash(r.peakMax, marshal.roundSize),
-        r.name
-      ]
+        dash(r.peakMax, marshal.roundSize)
+      ] ++ (
+        if quick then [
+          r.quick.toString(),
+          dash(r.quickWaitP50, marshal.formatMillis),
+          dash(r.quickWaitMax, marshal.formatMillis)
+        ]
+        else []
+      ) ++ [r.name]
     )
   )
 
@@ -348,6 +370,7 @@ historyJson(jobs: Vector[EndedJob], unreadable: int) -> Json = Json.obj(
         e -> Json.obj(
           ("id", Json.num(e.id)),
           ("level", Json.str(e.level)),
+          ("quick", Json.Bool(e.quick)),
           ("owner", Json.str(e.owner)),
           ("kind", Json.str(e.kind)),
           ("description", Json.str(e.description)),
@@ -379,7 +402,10 @@ statsJson(rows: Vector[KeyStats], unreadable: int) -> Json = Json.obj(
           ("p90_ms", optNum(r.p90)),
           ("max_ms", optNum(r.max)),
           ("peak_p50", optNum(r.peakP50)),
-          ("peak_max", optNum(r.peakMax))
+          ("peak_max", optNum(r.peakMax)),
+          ("quick", Json.num(r.quick)),
+          ("quick_wait_p50_ms", optNum(r.quickWaitP50)),
+          ("quick_wait_max_ms", optNum(r.quickWaitMax))
         )
       )
     )

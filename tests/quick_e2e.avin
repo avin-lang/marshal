@@ -1,0 +1,76 @@
+module tests
+
+// Quick jobs end to end, through the executable under test: the limit that stops one, where it goes
+// in the queue, that its memory counts, the refusals of submit, amend and rerun, and what ls, stats
+// and audit show.
+import avin.fs
+import dev.avinlang.marshal.learn
+
+@test("e2e quick: it is stopped at two minutes, its result says why and how to submit it again, and then its command is refused", timeout: 200)
+quickLimitE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val r = m(home, "run", "--quick", "--kind", "slow", "--mem", "1G", "--", "sleep", "300")
+  assertEq(r.code, 124)
+  assert(r.out.contains("was stopped at the 2m limit of a quick job; submit it again without --quick"), r.out)
+  assertEq(jobOf(home, 1).why, "stopped at the 2m limit of a quick job; submit it again without --quick")
+  assert(fs.readText(home + "/jobs/1.log").ok.get.contains("2m limit of a quick job"), "its log says so too")
+  val again = m(home, "submit", "--quick", "--kind", "slow", "--mem", "1G", "--", "sleep", "300")
+  assertEq(again.code, 2)
+  assert(again.out.contains("its last run was stopped at 2m") and again.out.contains("--quick-anyway"), again.out)
+  assertEq(m(home, "rerun", "1").code, 2)
+  assertEq(m(home, "rerun", "1", "--quick-anyway").code, 0)
+  assertEq(m(home, "submit", "--quick-anyway", "--kind", "slow", "--mem", "1G", "--", "sleep", "300").code, 0)
+  assertEq(m(home, "kill", "--all").code, 0)
+
+@test("e2e quick: it goes ahead of its level but starts only where it fits; ls, stats and audit show it")
+quickQueueE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val blocker = submitted(home, "--mem", "9G", "--", "sleep", "300")
+  assert(within(10000, () -> jobOf(home, blocker).state == "running"), "the blocker runs")
+  val plain = submitted(home, "--mem", "6G", "--", "sleep", "300")
+  val quick = submitted(home, "--quick", "--mem", "5G", "--", "true")
+  val q = jobOf(home, quick)
+  assertEq((q.state, q.quick, q.deadlineMs, q.deadlineFrom), ("queued", true, 120000, "quick"))
+  assert(m(home, "ls").out.contains("normal quick"), "ls marks it")
+  assertEq(m(home, "kill", blocker.toString()).code, 0)
+  assert(within(20000, () -> jobOf(home, quick).state == "ended"), "it ran first")
+  assert(within(20000, () -> jobOf(home, plain).state == "running"), "and the other after it")
+  assert(jobOf(home, quick).startedAt <= jobOf(home, plain).startedAt, "in that order")
+  assert(m(home, "stats").out.contains("QUICK WAIT P50"), "stats measures its wait")
+  val report = m(home, "audit").out
+  assert(report.contains("quick: 1 of them") and report.contains("unexplained 0"), report)
+  assertEq(m(home, "kill", "--all").code, 0)
+
+@test("e2e quick: amend makes a queued job quick, and refuses one running, too long a deadline and a kind known to run longer")
+quickAmendE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val blocker = submitted(home, "--mem", "9G", "--", "sleep", "300")
+  assert(within(10000, () -> jobOf(home, blocker).state == "running"), "the blocker runs")
+  assert(m(home, "amend", blocker.toString(), "--quick").out.contains("is running"), "a running job is refused")
+  val given = submitted(home, "--mem", "5G", "--deadline", "30m", "--", "true")
+  assertEq(m(home, "amend", given.toString(), "--quick").code, 2)
+  assertEq(m(home, "amend", given.toString(), "--quick", "--deadline", "1m").code, 0)
+  assertEq((jobOf(home, given).quick, jobOf(home, given).deadlineMs), (true, 60000))
+  assertEq(m(home, "amend", given.toString(), "--deadline", "10m").code, 2, "a quick job keeps its limit")
+  val plain = submitted(home, "--mem", "5G", "--", "true")
+  assertEq(m(home, "amend", plain.toString(), "--quick").code, 0)
+  assertEq(jobOf(home, plain).deadlineMs, 120000)
+  assertEq(m(home, "kill", "--all").code, 0)
+
+@test("e2e quick: a kind learned to run over two minutes is refused, and --quick-anyway insists")
+quickUnfitE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val end = learn.Ending(learn.Exited, 0, 300000, 1073741824)
+  val key = learn.kindKey("o", "gate").ok.get
+  var learned: learn.Learned = Map()
+  for _ in 1..3 do learned = learn.recorded(learned, key, end, learn.Settings())
+  fs.writeText(home + "/" + learn.LearnedFileName, learn.encodeLearned(learned)).ok.get
+  val r = m(home, "submit", "--quick", "--owner", "o", "--kind", "gate", "--", "true")
+  assertEq(r.code, 2)
+  assert(r.out.contains("typically runs 5m") and r.out.contains("--quick-anyway"), r.out)
+  val anyway = submitted(home, "--quick-anyway", "--owner", "o", "--kind", "gate", "--", "true")
+  assertEq((anyway, jobOf(home, anyway).quick), (1, true), "the job refused took no id")

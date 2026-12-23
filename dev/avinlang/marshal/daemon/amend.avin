@@ -37,7 +37,9 @@ specWithAfter(s: Spec, after: Vector[long], afterAny: bool) -> Spec =
     after,
     afterAny,
     s.quietLoad,
-    s.quietWaitMs
+    s.quietWaitMs,
+    s.quick,
+    s.quickAnyway
   )
 
 // `s` with no `--mem`: the job is sized as one submitted without it.
@@ -59,7 +61,33 @@ specWithoutMem(s: Spec) -> Spec =
     s.after,
     s.afterAny,
     s.quietLoad,
-    s.quietWaitMs
+    s.quietWaitMs,
+    s.quick,
+    s.quickAnyway
+  )
+
+// `s` as a quick job, `anyway` though it is known to run longer.
+specAsQuick(s: Spec, anyway: bool) -> Spec =
+  Spec(
+    s.argv,
+    s.dir,
+    s.env,
+    s.level,
+    s.owner,
+    s.kind,
+    s.description,
+    s.place,
+    s.mem,
+    s.exclusive,
+    s.external,
+    s.deadlineMs,
+    s.quietMs,
+    s.after,
+    s.afterAny,
+    s.quietLoad,
+    s.quietWaitMs,
+    true,
+    anyway
   )
 
 // Whether job `from`, through the jobs it waits for and theirs, waits for job `target`.
@@ -92,7 +120,9 @@ amendJob(
     deadlineAdd: bool,
     description: Option[string],
     after: Option[Vector[long]],
-    afterAny: bool
+    afterAny: bool,
+    quick: bool = false,
+    quickAnyway: bool = false
 ) -> Reply
   val j = d.jobs.get(id) match
     Some(x) -> x
@@ -111,6 +141,18 @@ amendJob(
       s"--mem ${marshal.roundSize(mem)} is more than the memory budget, ${marshal.roundSize(d.config.budget)}"
     )
   val newDeadline = if deadlineMs <= 0 then 0 elif deadlineAdd then j.deadlineMs + deadlineMs else deadlineMs
+  val toQuick = quick and not j.spec.quick
+  if toQuick
+    if running then return Failed(s"job $id is running: marshal amend --quick is for a job that has not started")
+    val given = j.deadlineFrom == deadlines.FromGiven or j.deadlineFrom == "amended"
+    val asked = if newDeadline > 0 then newDeadline elif given then j.deadlineMs else 0
+    for why in deadlines.quickRefusal(asked, j.spec.exclusive).toList do return Failed(why)
+    if not quickAnyway then for why in deadlines.quickUnfit(learn.durations(d.learned, j.learnKey)).toList do return Failed(
+      s"job $id would not finish as a quick job: $why; amend --quick-anyway insists"
+    )
+  elif j.spec.quick and newDeadline > deadlines.QuickLimitMs then return Failed(
+    s"job $id is a quick job, stopped at ${marshal.formatMillis(deadlines.QuickLimitMs)}: submit it again without --quick for longer"
+  )
   if running and newDeadline > 0 and newDeadline <= nowMs() - j.startedAt then return Failed(
     s"job $id has already run ${marshal.formatMillis(nowMs() - j.startedAt)}: a deadline of ${marshal.formatMillis(newDeadline)} has passed"
   )
@@ -129,15 +171,22 @@ amendJob(
   if mem >= 0 and mem != j.resv
     changes += ("mem", marshal.roundSize(j.resv), marshal.roundSize(mem))
     j.resv = mem
-    j.resvFrom = "given"
-  if mem == protocol.MemLearned and (j.spec.mem >= 0 or j.resvFrom == "given")
+    j.resvFrom = FromGiven
+    j.book = bookingOf(d.learned, j.learnKey, j.resv, j.resvFrom, d.settings())
+  if mem == protocol.MemLearned and (j.spec.mem >= 0 or j.resvFrom == FromGiven)
     val r = learn.reservation(d.learned, j.learnKey, d.settings())
     changes += ("mem", marshal.roundSize(j.resv), marshal.roundSize(r.bytes) + " (learned)")
     j.spec = specWithoutMem(j.spec)
     j.resv = r.bytes
     j.resvFrom = r.from
     j.wellKnown = running and r.from == learn.FromOwn and learn.wellKnown(d.learned, j.learnKey)
-    j.book = if not running and r.from == learn.FromOwn then learn.booking(d.learned, j.learnKey, d.settings()) else 0
+    j.book = if running then 0 else bookingOf(d.learned, j.learnKey, r.bytes, r.from, d.settings())
+  if toQuick
+    changes += ("quick", "no", "yes")
+    j.spec = specAsQuick(j.spec, quickAnyway)
+    if j.deadlineFrom != deadlines.FromGiven and j.deadlineFrom != "amended"
+      j.deadlineMs = deadlines.QuickLimitMs
+      j.deadlineFrom = deadlines.FromQuick
   if newDeadline > 0 and newDeadline != j.deadlineMs
     changes += ("deadline", marshal.formatMillis(j.deadlineMs), marshal.formatMillis(newDeadline))
     j.deadlineMs = newDeadline
@@ -170,8 +219,9 @@ amendJob(
 
 // Submits ended job `id` again (protocol `Rerun`): its command, directory, environment, level,
 // owner, kind, description, and the memory and deadline it was given or amended to; a learned value is
-// learned again. Its `after` jobs are not waited for again.
-rerunJob(d: Daemon, id: long) -> Reply
+// learned again. Its `after` jobs are not waited for again. A quick job stays one,
+// `quickAnyway` though marshal has learned that it runs longer.
+rerunJob(d: Daemon, id: long, quickAnyway: bool = false) -> Reply
   val j = d.jobs.get(id) match
     Some(x) -> x
     None -> return Failed(s"no job $id: marshal keeps the last $KeptEnded ended jobs")
@@ -188,7 +238,9 @@ rerunJob(d: Daemon, id: long) -> Reply
       s.kind,
       j.description,
       s.place,
-      if j.resvFrom == "given" or s.external then j.resv else -1,
+      // one evicted since it was given its `--mem` reserves what the eviction left it: the size it was
+      // given is still its spec's
+      if j.resvFrom == FromGiven or s.external then j.resv else s.mem,
       s.exclusive,
       s.external,
       if given then j.deadlineMs else 0,
@@ -196,7 +248,9 @@ rerunJob(d: Daemon, id: long) -> Reply
       [],
       false,
       s.quietLoad,
-      s.quietWaitMs
+      s.quietWaitMs,
+      s.quick,
+      quickAnyway or s.quickAnyway
     )
   )
 

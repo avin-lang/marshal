@@ -29,7 +29,8 @@ sizingPoliteFour()
   assertEq(first.resvFrom, "settling")
   val ls = m(home, "ls").out
   assert(ls.contains("8.0G?"), ls)
-  val blocked = "polite: blocked (needs 8.0G; 16G of the 17G polite budget in use)"
+  // measured using a few megabytes, they are counted at one hold in full and half of the other
+  val blocked = "polite: blocked (needs 8.0G; 12G of the 17G polite budget in use)"
   assert(within(5000, () -> view(home, ids(2)).why == blocked), view(home, ids(2)).why)
   // once settled each holds 1G, its floor, and every job runs
   assert(within(60000, () -> runningOf(home, ids) == 4), m(home, "ls").out)
@@ -137,3 +138,20 @@ sizingBookedBelowPeak()
   assert(l("lv/known").avgs(5) > long(50) * 1024 * 1024, s"averaged ${l("lv/known").avgs(5)}")
   assert(l("lv/known").avgs(5) <= l("lv/known").peaks(5), "an average is at most the peak")
   assertEq(m(home, "kill", long2.toString()).code, 0)
+
+@test("e2e sizing: a job given a --mem holds it until it settles, then what it uses, and the next job starts")
+sizingGivenSettles()
+  val home = newHome("{\"memory\": \"10G\", \"settle_window\": \"6s\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\"}")
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 40 * G)
+  val a = sleeper(home, "--mem", "6G")
+  assert(reaches(home, a, "running"), m(home, "ls").out)
+  assertEq((view(home, a).resv, view(home, a).resvFrom), (6 * G, "given"))
+  val b = sleeper(home, "--mem", "6G")
+  val exact = sleeper(home, "--mem", "6G", "--exclusive")
+  assertEq(view(home, b).state, "queued")
+  // settled, the first holds the 1G floor, and the second starts beside it
+  assert(within(60000, () -> view(home, b).state == "running"), m(home, "ls").out)
+  assertEq((view(home, a).resv, view(home, a).resvFrom), (G, "settled"))
+  assert(eventsOf(home, a).contains("settled"), eventsOf(home, a).mkString(","))
+  for id in [a, b, exact] do assertEq(m(home, "kill", id.toString()).code, 0)

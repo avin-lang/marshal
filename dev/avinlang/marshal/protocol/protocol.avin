@@ -8,7 +8,7 @@ import dev.avinlang.json
 import dev.avinlang.json.{JsonDecoder, JsonEncoder, JsonTag}
 
 // marshal's version, as `version` prints it and the daemon reports it.
-val Version: string = "0.6.15"
+val Version: string = "0.6.20"
 
 // The levels, highest first, as a command line names them and the protocol writes them.
 // `Amend`'s `mem` for `--mem learned`: drop a given `--mem` and take the learned size.
@@ -24,6 +24,8 @@ val Levels: Vector[string] = ["critical", "urgent", "normal", "low"]
 // jobs it waits for: each must succeed unless `afterAny`, when any ending will do. `quietLoad` is
 // `--quiet-load`'s threshold in hundredths of a load (0 for none, `auto` already worked out by the
 // command line), and `quietWaitMs` the longest it waits for quiet (`--quiet-wait`; 0 for the default).
+// `quick` is a `--quick` job, stopped at two minutes (deadlines/quick.avin), and `quickAnyway` that it
+// is one though marshal has learned it runs longer.
 data Spec(
     argv: Vector[string],
     dir: string,
@@ -41,7 +43,9 @@ data Spec(
     after: Vector[long] = [],
     afterAny: bool = false,
     quietLoad: long = 0,
-    quietWaitMs: long = 0
+    quietWaitMs: long = 0,
+    quick: bool = false,
+    quickAnyway: bool = false
 ) derives JsonEncoder, JsonDecoder
 
 // A job as the daemon shows it. `state` is `queued`, `held`, `waiting` (on its `after` jobs),
@@ -59,7 +63,7 @@ data Spec(
 // once it runs past it, none for any other job and for a kind with no learned duration. An ended job has an
 // `outcome` (`exit`, `signal`, `killed`, `timeout`, `quiet`, `evicted`, `oom`, `lost`, `cancelled`)
 // and `code`, the exit status or the signal. `load` is a `--quiet-load` job's load record (None for
-// any other job), and an ended one's `why` its verdict (`quiet: …` or `noisy: …`).
+// any other job), and an ended one's `why` its verdict (`quiet: …` or `noisy: …`). `quick` marks a `--quick` job.
 data JobView(
     id: long,
     seq: long,
@@ -98,7 +102,8 @@ data JobView(
     elapsedMs: long = 0,
     cores: long = -1,
     etaMs: Option[long] = None,
-    load: Option[LoadView] = None
+    load: Option[LoadView] = None,
+    quick: bool = false
 ) derives JsonEncoder, JsonDecoder
 
 // ---- --quiet-load ----
@@ -157,7 +162,8 @@ data TakeSlotView(
 // where its directory is shared; how long the daemon has been up (`uptimeMs`); the machine's logical
 // processors (`cpus`, 0 unread) and the cores it keeps busy as measured (`machineCores`, hundredths,
 // -1 until measured); the cores the running jobs keep busy (`jobCores`, hundredths); the jobs waiting
-// at their quiet gate (`quietWaiting`).
+// at their quiet gate (`quietWaiting`); and what the running jobs and take-slot's runs are counted at
+// against the budget (`counted`, `sched.counted`; -1 from a daemon that did not say: `countedOf`).
 data StatusView(
     version: string,
     pid: long,
@@ -183,8 +189,13 @@ data StatusView(
     cpus: int = 0,
     machineCores: long = -1,
     jobCores: long = 0,
-    quietWaiting: int = 0
+    quietWaiting: int = 0,
+    counted: long = -1
 ) derives JsonEncoder, JsonDecoder
+
+// What `s` counts against the budget: its `counted`, or from a daemon that did not say, one that
+// counts whole holds, what its jobs hold.
+countedOf(s: StatusView) -> long = if s.counted >= 0 then s.counted else s.held
 
 // What the command line asks.
 //
@@ -205,7 +216,8 @@ data StatusView(
 // - `Amend` changes job `id` in place: each field given (`level` not "", `mem` not -1 (`MemLearned`
 //   drops a given `--mem`), `deadlineMs`
 //   not 0, `description` and `after` Some) replaces the job's; `deadlineAdd` makes `deadlineMs` an
-//   addition to the deadline it has. `Rerun` submits ended job `id` again, as it was submitted and
+//   addition to the deadline it has. `quick` makes it a quick job (`quickAnyway` though it is known to
+//   run longer). `Rerun` submits ended job `id` again, as it was submitted and
 //   amended. `Polite` sets polite mode at `fraction` of the budget, 0 for off, -1 to only ask.
 //   `Kinds` asks what `owner`'s kinds have learned ("" for every owner's), as `marshal kinds` prints it.
 @JsonTag("op")
@@ -240,9 +252,11 @@ data Request derives JsonEncoder, JsonDecoder
       deadlineAdd: bool = false,
       description: Option[string] = None,
       after: Option[Vector[long]] = None,
-      afterAny: bool = false
+      afterAny: bool = false,
+      quick: bool = false,
+      quickAnyway: bool = false
   )
-  Rerun(id: long)
+  Rerun(id: long, quickAnyway: bool = false)
   Polite(fraction: real)
   Kinds(owner: string = "")
 

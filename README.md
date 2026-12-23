@@ -108,7 +108,7 @@ no runs   : default_mem (8G)
 3–4 runs  : max(peaks) × 1.25, at least max + 512M
 5+ runs   : p90(peaks) × 1.25, at least p90 + 512M   (p90 interpolated: of ten, the ninth
             plus a tenth of the way to the highest)
-then      : rounded up to 256M, capped at the budget; --mem replaces it for this job
+then      : rounded up to 256M, capped at the budget; --mem replaces it for this job (below)
 ```
 
 So one big run among ten adds a tenth of its excess (nine 1G runs and one 20G reserve 3.75G, not
@@ -116,14 +116,19 @@ So one big run among ten adds a tenth of its excess (nine 1G runs and one 20G re
 reservation at once. `--external` jobs reserve exactly `--mem` and are never learned. What is
 learned is kept in `memory.v7.json`.
 
-**What a running job holds.** A job without `--mem` holds its reservation (learned, or `default_mem`)
+**What a running job holds.** A job holds its reservation (its `--mem`, learned, or `default_mem`)
 only until its memory settles: after `settle_window` (30s), once its peak has grown under 10% over
 the last three 2s samples. From then on it holds twice its peak so far (1.1 times for a well-known
 kind: at least 5 counted runs, peaks not spread widely), at least 1G, following the peak upward and
-never falling; a learned job never holds more than its learned reservation, and is charged what it
+never falling; a job never holds more than its `--mem` or learned reservation, and is charged what it
 measures if it goes past that. So a broad kind's small runs free their room within
-a minute. A `--mem` is your word and is held as given all the run. `marshal audit` counts settled
-jobs that grew past what they settled at and were then stopped (`settled then grew`).
+a minute. `marshal audit` counts settled jobs that grew past what they settled at and were then
+stopped (`settled then grew`).
+
+**`--mem` is a ceiling and a first estimate, not a fixed hold.** A job of a well-known kind is booked
+as below with a `--mem` or without one, but never above it. Any other job holds its `--mem` until it
+settles, so a size guessed too high costs room only until then. Only `--external` and
+`--exclusive` jobs, and a job marshal evicted, hold exactly what they reserve all their run.
 
 **A well-known kind is booked below its peak.** Most runs use far less on average than at their peak,
 so once a well-known kind has also learned its runs' average memory (from its next counted run), its
@@ -131,8 +136,17 @@ jobs are admitted at, and hold, `average + (peak − average) / 2`: each figure 
 runs, the result rounded up to 256M and never above the reservation. A kind averaging 0.8G with a
 2.1G peak books 1.5G. While the job runs it holds at least 1.1 times what it uses now, so the hold
 follows its use up, and back down to the booking. More jobs run at once this way, and now and then
-their peaks coincide; **eviction** (below) is what protects the machine then. Jobs with `--mem`,
-`--external` or `--exclusive`, and kinds with few runs or widely spread peaks, are never booked.
+their peaks coincide; **eviction** (below) is what protects the machine then. Jobs with `--external`
+or `--exclusive`, and kinds with few runs or widely spread peaks, are never booked.
+
+**Room for what running jobs have not used yet.** A job starts only where the machine's available
+memory covers it, `mem_floor`, and room for what the running jobs hold and have not touched. Jobs
+seldom all reach their holds at the same moment, so that room is pooled: the largest untouched hold
+in full, and half of the others together. Whichever one job grows to its hold finds its room; if
+several do at once, eviction protects the machine. The memory budget counts running jobs the same
+way: what they are measured using, and that pooled room. A job not measured yet (its first seconds)
+is counted at its whole hold, so jobs submitted together never start with more reserved than the
+budget. `marshal status` shows both figures: `counted`, against the budget, and `reserved`.
 
 ## Install
 
@@ -169,7 +183,7 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `pause`, `resume` | holds the whole queue (running jobs go on), and releases it |
 | `reserve --owner o --for t`, `unreserve` | [a reservation](#reservations) for one owner's work, at most 24h |
 | `amend <id> [options]` | changes a job in place ([Amending and rerunning](#amending-and-rerunning)) |
-| `rerun <id>` | submits an ended job again; prints the new id |
+| `rerun <id> [--quick-anyway]` | submits an ended job again; prints the new id |
 | `tail <id> [-f] [-n lines]`, `grep <id> <pattern> [options]` | read a job's log ([Reading logs](#reading-logs)) |
 | `history`, `stats`, `kinds` | what ran, and what is learned ([Records](#records-history-stats-kinds)) |
 | `events [--follow] [--since t] [<filter>]` | the event log as JSON lines |
@@ -187,7 +201,9 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `--owner <name>` | the project the work is for |
 | `--kind <k>` | the type of work; with the owner, what marshal learns from |
 | `--description <text>` | a note for people about this run: one line, at most 80 characters |
-| `--mem <size>` | the reservation, exactly (`20G`, `512M`); still learned from |
+| `--mem <size>` | the most it holds (`20G`, `512M`): held until its memory settles, or, for a well-known kind, booked below it ([how](#how-marshal-learns)); still learned from |
+| `--quick` | for a job that ends within 2 minutes: it goes ahead of the other waiting jobs of its level and is stopped at 2m ([Quick jobs](#quick-jobs)) |
+| `--quick-anyway` | `--quick`, though marshal has learned that the kind runs longer |
 | `--exclusive` | reserves the whole budget: starts once nothing runs, and nothing starts beside it (benchmarks) |
 | `--quiet-load auto\|<n>` | with `--exclusive`: once it would start, waits for the 1-minute load average to stay under `n` for 30s, and records the run's load (see Benchmarks) |
 | `--quiet-wait <t>` | the longest `--quiet-load` waits (default `10m`); then it starts, marked noisy |
@@ -219,19 +235,28 @@ Every job has a level, `critical > urgent > normal > low`. The queue's order is 
 arrival: **first come, first served within a level**. `--critical` is for merge trains and patch
 releases; `--low` for work that may wait (it never ages into normal, and runs at nice 19).
 
-A job starts when its reservation fits the budget beside what running jobs hold (each holds
-`max(reservation, measured)`), and the machine's own free memory has room for it plus `mem_floor`.
+A job starts when its reservation fits the budget beside what running jobs are counted at
+(their use and the pooled room for the rest of what they hold, above), and the machine's own free
+memory has room for it plus `mem_floor`.
 When the first job in order does not fit, later jobs that do fit may still start, as **borrowers**:
 `ls` shows them `borrowing`. The moment the job they passed would fit without them, marshal
-**preempts** the fewest borrowers that make room (lowest level, then newest first): SIGTERM to the
-whole job, SIGKILL after `preempt_grace`, then back in the queue in its original place. The room is
-held for the waiting job (`nominated`) so nothing else takes it. A preempted job borrows again only
-while no job that could preempt it waits, so it is never preempted twice for work already waiting.
+**preempts** borrowers to make room, a lower level's before a higher's, and within a level those whose
+going throws away the least work (the time they have run, counted again for each time they were
+stopped before). It ends each with SIGTERM to the whole job, SIGKILL after `preempt_grace`, and puts it
+back in the queue in its original place. The room is held for the waiting job (`nominated`) so nothing
+else takes it.
 
-**A job that started normally is never killed to make room.** Only borrowers are preemptible.
-Outside a reservation a job is preempted at most once; under one, at most three times, after which
-it waits for the window to end. Nothing decides on a guessed duration: the order and the memory are
-all.
+A borrower that has run for five minutes is left to finish by a job of its own level until that job has
+waited 30 minutes; its WHY then ends `; lets #12 finish until it has waited 30m`. A job of a higher level
+does not wait for that, nor does the reserving owner's job for another owner's.
+
+A preempted job starts again wherever the largest job waiting ahead of it would still have room beside
+it. Where it fits but must wait for that, no job of a lower level starts either.
+
+**A job that started normally is never killed to make room.** Only borrowers are preemptible, and a job
+is preempted at most three times: after that it starts as a job that cannot be, or, under another
+owner's reservation, waits for the window to end. Nothing decides on a guessed duration: only on the
+order, the memory, and how long a job has run or waited so far.
 
 **Eviction.** The machine is in danger when its memory pressure is critical, when free memory falls
 below `kill_floor`, or when pressure is `warn` with free memory below `mem_floor`. marshal then evicts
@@ -253,6 +278,31 @@ measurement (about 2s), its kind's learned peak cores, or the whole limit if not
 one pass never starts a burst of jobs nobody has measured. Urgent and critical jobs ignore the check,
 and it never stops a running job. It holds every normal and low job alike, so the order is kept: the
 first of them starts first once cores free up. Its WHY reads `blocked (cpu: 19.2 of 18 cores busy)`.
+
+## Quick jobs
+
+A job that ends within two minutes, such as one test file or a small build, is submitted with
+`--quick`:
+
+```
+marshal run --quick --owner sysl --kind filtered-test -- sysl test compiler --file tests/lexer.sysl
+```
+
+- It goes ahead of the other waiting jobs of its level, and may start beside a large job that waits.
+- Its memory counts like any other job's: it never starts where it does not fit.
+- It is stopped at two minutes, whatever it is doing, exits 124, and says so: `job 12 after 2m was
+  stopped at the 2m limit of a quick job; submit it again without --quick`. A longer `--deadline` is
+  refused, as is `--exclusive`.
+- It is never preempted. In danger it is evicted as any job is.
+- It delays a waiting job by at most those two minutes. Once only quick jobs stand in the way of the
+  first waiting job, of any level from theirs up, its room is held for it and no further quick job
+  takes it.
+- A kind that marshal knows runs longer (its last run was stopped at two minutes or later, or it
+  typically takes longer over three clean runs or more) is refused; `--quick-anyway` insists.
+
+`marshal amend <id> --quick` makes a job that has not started a quick one. `ls` shows a quick job's
+LEVEL as `normal quick`, `top` its STATE as `quick`; `stats` and `audit` give how long quick jobs
+waited.
 
 ## Benchmarks
 
@@ -289,10 +339,12 @@ why it has not started:
 | --- | --- |
 | `blocked (needs 20G, 12G free)` | its reservation does not fit the budget beside what runs |
 | `blocked (machine: 6G free)` | the budget has room, but the machine's free memory does not |
+| `blocked (needs 20G, 12G free); lets #31 finish until it has waited 30m` | it could preempt #31, but #31 has run long and is left to finish until then |
 | `blocked (cpu: 19.2 of 18 cores busy)` | a normal or low job: marshal's running jobs use `cpu_limit` cores; `; #12 not measured yet` names a job counted at the whole limit until it is measured |
 | `behind #12` | a job ahead of it waits and holds it back |
 | `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
-| `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would start as a borrower that job #12 could preempt again, so it waits until #12 no longer does |
+| `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
+| `nominated (after quick #32, at most 2m)` | room is held for it until those [quick jobs](#quick-jobs) end; no other takes it |
 | `preempted 3 times; reserved for sysl` | it has been stopped as often as a borrower may be, and waits for another owner's reservation to end |
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
 | `evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)` | it was evicted to protect the machine, and waits until its whole reservation fits; what blocks it now follows the colon |
@@ -370,7 +422,8 @@ pattern that begins with `-`.
   PEAK, ENDED and DESCRIPTION. `--failed` keeps the jobs that did not exit 0; `--limit n` (20).
 - `marshal stats` has one row per learning key, `owner/kind` or the command for a job without a
   kind: RUNS, OK (the share that exited 0), P50, P90 and MAX of the run times, TIMEOUTS, and PEAK
-  P50 and PEAK MAX.
+  P50 and PEAK MAX; where any had [quick jobs](#quick-jobs), also QUICK (how many) and QUICK WAIT
+  P50 and MAX.
 - Both take `--owner`, `--kind`, `--level`, `--description <text>` (contained), `--since <t>` (`90m`,
   `2h`, `3d`, `1w`, or a local date `2026-11-07`, `2026-11-07T14:30`) and `--json`.
 - `marshal kinds` lists what is learned ([How marshal learns](#how-marshal-learns)).
@@ -390,8 +443,10 @@ What lets it name a cause, not only an outcome:
   day): memory available, pressure, swap, compressed memory, what marshal's jobs hold and are measured
   using, memory used outside marshal, and each running job's bytes. For jobs that waited on the live
   reading (`machine`), audit uses the nearest sample to say whether memory used outside marshal or
-  marshal's own untouched holds kept them out (`machine waits: 3 (memory used outside marshal 2, ...)`).
-  A `waiting` event carries the same admission numbers a `started` event does.
+  the room kept for marshal's own untouched holds kept them out (`machine waits: 3 (memory used outside
+  marshal 2, ...)`). A `waiting` event carries the same admission numbers a `started` event does, `untouched`
+  (all the running jobs hold and have not used), `kept` (the pooled room kept for it) and `counted`
+  (what the budget counts the running jobs at) among them.
 - **Kills.** A `killed` event says its `cause`: `kill` (`marshal kill <id>`), `kill_many` (`--owner`,
   `--description`, `--all`), `stop_force`, `terminated` (the daemon was told to end) or `restart` (the
   stop began under an earlier daemon image), with `by_pid` for the asking process and `was`, the state it
@@ -420,7 +475,8 @@ marshal: job 4991 amended:
 | Option | Not started | Running |
 | --- | --- | --- |
 | `--level <l>` | yes, in its place by arrival | yes: it changes whom it is preempted before; critical is evicted last |
-| `--deadline <t>`, `--deadline +<t>` | yes | yes, if still ahead of it |
+| `--deadline <t>`, `--deadline +<t>` | yes | yes, if still ahead of it (a quick job's: at most 2m) |
+| `--quick`, `--quick-anyway` | yes | refused |
 | `--description <text>` | yes | yes |
 | `--mem <size>` | yes | refused: it was admitted on it |
 | `--after`, `--after-ok`, `--after-any <ids>` | yes (`none` for none; not while held) | refused |
@@ -458,7 +514,7 @@ passes; `--follow` goes on until killed. `--since` looks back from a job id, a t
 
 ## marshal top
 
-`marshal top` is the live view for people: meters for the memory held, reserved and available on
+`marshal top` is the live view for people: meters for the memory counted, reserved and available on
 the machine, the jobs, and the selected job's log. `h` lists its keys: the arrows, PgUp/PgDn and
 Home/End select a job; Enter or `l` opens its log; `k` kills it (after asking); `p` holds or
 releases it; `f` and `o` filter by state and owner; `q` quits. Every action has a plain-letter key,

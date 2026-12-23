@@ -354,10 +354,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           )
         )
     Hello -> reply.send(Hi(reportedVersion(), process.pid()))
-    Amend(id, level, mem, deadlineMs, add, description, after, afterAny) -> reply.send(
-      amendJob(self, id, level, mem, deadlineMs, add, description, after, afterAny)
+    Amend(id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway) -> reply.send(
+      amendJob(self, id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway)
     )
-    Rerun(id) -> reply.send(rerunJob(self, id))
+    Rerun(id, anyway) -> reply.send(rerunJob(self, id, anyway))
     Polite(fraction) -> reply.send(setPolite(self, fraction))
     Kinds(owner) -> reply.send(Done(ledger.kindsText(learned, owner, settings())))
 
@@ -400,7 +400,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       machine.ncpu,
       machine.now,
       running.map(j -> if j.meter.now > 0 then j.meter.now else long(0)).sum,
-      jobs.values.count(j -> atGate(j))
+      jobs.values.count(j -> atGate(j)),
+      sched.counted(schedRunningAll(), schedConfig())
     )
 
   // take-slot's share as a client sees it, where its directory is shared.
@@ -435,6 +436,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     if spec.owner.nonEmpty then for why in learn.ownerRefusal(spec.owner).toList do return Failed(why)
     for why in marshal.externalRefusal(spec.external, spec.mem >= 0).toList do return Failed(why)
     for why in marshal.quietRefusal(spec.quietLoad, spec.quietWaitMs, spec.exclusive).toList do return Failed(why)
+    if spec.quick then for why in deadlines.quickRefusal(spec.deadlineMs, spec.exclusive).toList do return Failed(why)
     if spec.mem > config.budget
       return Failed(
         s"--mem ${marshal.roundSize(spec.mem)} is more than the memory budget, ${marshal.roundSize(config.budget)}"
@@ -454,9 +456,13 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val resv = if spec.external
       learn.Reservation(spec.mem, "external")
     elif spec.mem >= 0
-      learn.Reservation(spec.mem, "given")
+      learn.Reservation(spec.mem, FromGiven)
     else learn.reservation(learned, key, settings())
-    val dl = deadlines.deadline(spec.deadlineMs, learn.durations(learned, key), config.defaultDeadlineMs)
+    val lasts = learn.durations(learned, key)
+    if spec.quick and not spec.quickAnyway then for why in deadlines.quickUnfit(lasts).toList do return Failed(
+      s"not submitted: as a quick job it would not finish: $why; submit it without --quick, or insist with --quick-anyway"
+    )
+    val dl = if spec.quick then deadlines.quickDeadline(spec.deadlineMs) else deadlines.deadline(spec.deadlineMs, lasts, config.defaultDeadlineMs)
     val note = submissionNote(self, owner, spec.kind, key, resv)
     val id = nextId
     nextId += 1
@@ -467,22 +473,25 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.state = if spec.after.isEmpty then "queued" else "waiting"
     j.eligibleSince = t
     // a job of a well-known kind is booked below its reservation (design 3.6a; `booked` asks the rest)
-    j.book = if resv.from == learn.FromOwn then learn.booking(learned, key, settings()) else 0
+    j.book = bookingOf(learned, key, resv.bytes, resv.from, settings())
     jobs(id) = j
     record("submitted", j)
-    val warning = memWarning(spec, id)
+    val warning = memWarning(j)
     Submitted(view(j), if note.isEmpty then warning else if warning.isEmpty then note else s"$note\n$warning")
 
-  // The warning for a `--mem` more than marshal could free now with all its own jobs gone
-  // (`sched.roomWithout`): the job is queued all the same, and waits, holding nothing back, until it
-  // could fit. Empty for none.
-  memWarning(spec: Spec, id: long) -> string
-    if spec.mem < 0 then return ""
+  // The warning for a job given a `--mem` that is admitted at (`admittedAt`) more than marshal could
+  // free now with all its own jobs gone (`sched.roomWithout`): the job is queued all the same, and
+  // waits, holding nothing back, until it could fit. Empty for none.
+  memWarning(j: Job) -> string
+    if j.spec.mem < 0 then return ""
     val cfg = schedConfig()
     val room = sched.roomWithout(schedRunningAll(), schedReading(), cfg)
-    if spec.mem <= room then return ""
+    if admittedAt(j) <= room then return ""
     val most = marshal.roundSize(larger(room, 0))
-    s"marshal: warning: --mem ${marshal.roundSize(spec.mem)} is more than marshal could free now (at most $most); job $id waits until it fits"
+    val what = if booked(j)
+      s"the ${marshal.roundSize(j.book)} its kind is booked at"
+    else s"--mem ${marshal.roundSize(j.spec.mem)}"
+    s"marshal: warning: $what is more than marshal could free now (at most $most); job ${j.id} waits until it fits"
 
   // ---- starting, stopping, ending ----
 
@@ -525,7 +534,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.measured = 0
     j.peak = 0
     j.settledPeak = 0
-    j.wellKnown = not j.learnKey.isEmpty and j.resvFrom == learn.FromOwn and learn.wellKnown(learned, j.learnKey)
+    val ofKind = j.resvFrom == learn.FromOwn or j.resvFrom == FromGiven
+    j.wellKnown = not j.learnKey.isEmpty and ofKind and learn.wellKnown(learned, j.learnKey)
     j.evictedRanMs = 0
     j.peaks = []
     j.cores = -1
@@ -713,6 +723,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     if ran and j.spec.quietLoad > 0 and j.load.start.nonEmpty
       j.why = marshal.loadVerdict(j.load)
       val _ = fs.appendText(j.log, marshal.loadLogLine(j.load))
+    if ran and j.spec.quick and outcome == "timeout" and j.deadlineMs >= deadlines.QuickLimitMs
+      j.why = deadlines.QuickStopped
+      val _ = fs.appendText(j.log, s"marshal: ${deadlines.QuickStopped}\n")
     nominations = nominations.filter(n -> n.id != j.id)
     val name = if outcome == learn.Exited or outcome == learn.Signalled then "finished" else outcome
     // a kill says who asked for it, and the state the job was in: one that never ran ends with code 0
@@ -1092,17 +1105,19 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector ++ schedWaiters()
     var blocker: Option[long] = None
     var blockerOwner = ""
-    // what the jobs passed over that could fit with marshal's work gone are charged (`sched.roomBeside`)
-    var aheadNeed: long = 0
+    // the most any one job passed over that could fit with marshal's work gone is charged (`sched.roomBeside`)
+    var aheadMost: long = 0
+    // the highest-level job stopped before that fits but is held back, and so holds back lower levels
+    var refused: Option[sched.Job] = None
     val reservation = res.map(v -> sched.Reservation(v.owner, v.since))
-    for sj in sched.passOrder(waiting, reservation)
+    for sj in sched.passOrder(waiting, reservation, noms)
       // a take-slot waiter has no WHY of its own, but holds back the jobs after it
       if sj.outside
         if blocker.isEmpty then blocker = Some(sj.id)
         continue
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
-      val said = whyOf(
+      val plain = whyOf(
         sj,
         j.state,
         if j.state == "waiting" then firstAfter else None,
@@ -1117,10 +1132,18 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         cfg.budget < config.budget,
         blockerOwner,
         stopsPhrase(j.preemptions, j.evictions),
-        sched.roomBeside(running, r, cfg, aheadNeed)
+        sched.roomBeside(running, r, cfg, aheadMost)
       )
-      // a job that would start but waits at its quiet gate says how its wait stands
       val t = now()
+      val said = refused match
+        Some(x) if whyKind(plain) == "behind higher" and sched.rank(sj.level) < sched.rank(x.level) -> s"behind #${x.id}"
+        // only the first job blocked may preempt, so only it waits for a borrower it spares
+        _ if blocker.isEmpty and (whyKind(plain) == "memory" or whyKind(plain) == "machine") ->
+          plain + sparingWhy(sched.sparing(sj, running, noms, r, cfg, t, reservation), cfg)
+        _ -> plain
+      if refused.isEmpty and whyKind(plain) == "preempted" and not sched.sitsOut(sj, reservation)
+        if sched.fits(sj, running, [], noms, r, cfg) then refused = Some(sj)
+      // a job that would start but waits at its quiet gate says how its wait stands
       val why = if said == "starting" and atGate(j)
         marshal.gateWhy(j.gate, t, j.spec.quietLoad, config.quietSettleMs, quietWaitOf(j.spec))
       else evictedWhy(j.evictedRanMs, admittedAt(j), said)
@@ -1135,11 +1158,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           j,
           [("why_kind", Json.str(kind))] ++ startFacts(j).filter(x -> x.0 != "why_before")
         )
-      // a job that cannot fit at all holds back nothing (`sched.couldFit`)
+      // a job not even near fitting holds back nothing (`sched.nearFit`)
       // nor does one that sits out the reservation (`sched.sitsOut`)
       val standing = sched.eligible(sj) and not sched.sitsOut(sj, reservation)
-      if standing and sched.couldFit(sj, running, r, cfg)
-        aheadNeed = aheadNeed + sched.charge(sj, cfg)
+      if standing and sched.nearFit(sj, running, r, cfg)
+        if sched.charge(sj, cfg) > aheadMost then aheadMost = sched.charge(sj, cfg)
         if blocker.isEmpty
           blocker = Some(sj.id)
           blockerOwner = sj.owner
@@ -1204,19 +1227,23 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     None -> []
 
   // What the audit judges a start by (`marshal audit`): the budget in force (polite mode applied),
-  // what running jobs hold and have not yet touched, the room nominated for waiting jobs, the live
+  // what running jobs hold, are counted at and have not yet touched, the room nominated for waiting jobs, the live
   // reading (`available` -1 where unread), the floor and the disk; with `why_before`, what the job
   // waited for, since its WHY is cleared as it starts. Read before the job is counted as running.
   startFacts(j: Job) -> Vector[(string, Json)]
     val running = schedRunningAll()
     val r = schedReading()
-    val untouched = running.map(x -> larger(0, sched.holding(x) - x.measured)).sum
+    val untouched = running.map(x -> sched.untouched(x)).sum
     val noms = nominations.map(n -> Json.obj(("id", Json.num(n.id)), ("memory", Json.num(n.memory))))
     [
       ("why_before", Json.str(j.why)),
       ("budget", Json.num(budgetNow(self))),
       ("holds", Json.num(running.map(x -> sched.held(x)).sum)),
+      // what the budget counted of them (`sched.counted`)
+      ("counted", Json.num(sched.counted(running, schedConfig()))),
       ("untouched", Json.num(untouched)),
+      // the room the live check kept for them (`sched.pooled`)
+      ("kept", Json.num(sched.pooled(running, schedConfig()))),
       ("nominated", Json.Arr(noms)),
       ("available", Json.num(if reading.available < 0 then -1 else reading.available)),
       ("pressure", Json.str(pressureName())),
@@ -1294,6 +1321,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val mine = resumed and s.pid == process.pid()
     for j in s.jobs
       jobs(j.id) = j
+      j.book = resumedBook(j, learned, settings())
       if not alive(j.state) then continue
       j.meter = marshal.resumedMeter(t, j.cores, 0)
       j.sampledAt = t

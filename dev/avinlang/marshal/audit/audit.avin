@@ -44,6 +44,18 @@ private flag(ev: Json, key: string) -> bool = ev.get(key).flatMap(v -> v.asBool)
 // A count the event says, -1 where it does not.
 private said(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong).getOrElse(-1)
 
+// The room event `ev` says the live check kept for the running jobs' untouched holds: its `kept`, or
+// all they had not touched (`untouched`) in a log from before that was pooled.
+private keptOf(ev: Json) -> long
+  val kept = said(ev, "kept")
+  if kept >= 0 then kept else num(ev, "untouched")
+
+// What event `ev` says the budget counted of the running jobs: its `counted`, or the whole of their
+// holds (`holds`) in a log from before the budget was pooled.
+private countedOf(ev: Json) -> long
+  val counted = said(ev, "counted")
+  if counted >= 0 then counted else num(ev, "holds")
+
 // A start while a job of a higher level was queued: whether that job `fit` by reservations
 // (`fitted`, `not fitted`, or `unknown` where no budget was given and the start logged none). A job
 // that did not fit says `because`: `memory`, `polite`, `machine` (the live reading), `pressure`,
@@ -52,7 +64,8 @@ private said(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong)
 // that one; empty where the start listed none, as an older log's).
 data Inversion(starter: long, waiting: long, fit: string, because: string = "", kind: string = "")
 
-// A start that passed a job of its own level which came first: `reason` is `borrowing`,
+// A start that passed a job of its own level which came first: `reason` is `borrowing`, `quick` (one
+// of the two is a quick job, which goes ahead of its level and may start beside a job that waits),
 // `dependency` or `held` where the earlier job could not be started, or the daemon's own WHY kind of
 // the earlier job where that kind is one of `ByDesignJumps`, else `unexplained`; `kind` as for an
 // `Inversion`.
@@ -65,16 +78,20 @@ data Jump(starter: long, earlier: long, reason: string, kind: string = "")
 val ByDesignJumps: Set[string] = {"cannot fit", "preempted", "machine"}
 
 // How long a job waited from submit to its first start (at `at`), and its last WHY before it started: empty
-// where the log did not say.
-data Wait(id: long, level: string, ms: long, why: string, at: long = 0)
+// where the log did not say. `kept` is the room the live check kept at that start for what running
+// jobs held and had not touched (`Facts`), -1 where the log did not say.
+data Wait(id: long, level: string, ms: long, why: string, at: long = 0, kept: long = -1, quick: bool = false)
 
 // What a `started` event says the scheduler judged that start against: the budget in force, what
-// running jobs held (`holds`) and had not touched, the room nominated for jobs (id, bytes), the
-// bytes available (-1 unread), whether the machine was calm and the disk had room, and the floor.
+// running jobs were `counted` at against it (`sched.counted`; their whole holds in a log from before the
+// budget was pooled), the room the live check `kept` for what they held and had not touched
+// (`sched.pooled`; the whole of it in a log from before the untouched holds were pooled), the room
+// nominated for jobs (id, bytes), the bytes available (-1 unread), whether the machine was calm and
+// the disk had room, and the floor.
 data Facts(
     budget: long,
-    holds: long,
-    untouched: long,
+    counted: long,
+    kept: long,
     nominated: Vector[(long, long)],
     available: long,
     calm: bool,
@@ -109,6 +126,7 @@ class Track(val id: long)
   var resv: long = 0
   var borrower = false
   var exclusive = false
+  var quick = false
   var external = false
   var submittedAt: long = 0
   var started = false
@@ -198,6 +216,7 @@ class Audit(val budget: long, val since: long)
     j.resv = num(ev, "resv")
     j.borrower = flag(ev, "borrower")
     j.exclusive = flag(ev, "exclusive")
+    j.quick = flag(ev, "quick")
     j.external = flag(ev, "external")
     j.submittedAt = num(ev, "submittedAt")
     if str(ev, "why").nonEmpty then j.lastWhy = str(ev, "why")
@@ -243,8 +262,8 @@ class Audit(val budget: long, val since: long)
     Some(
       Facts(
         num(ev, "budget"),
-        num(ev, "holds"),
-        num(ev, "untouched"),
+        countedOf(ev),
+        keptOf(ev),
         noms,
         ev.get("available").flatMap(v -> v.asLong).getOrElse(-1),
         str(ev, "pressure") != "warn" and str(ev, "pressure") != "critical",
@@ -265,14 +284,14 @@ class Audit(val budget: long, val since: long)
       Some(f) ->
         val others = f.nominated.filter(x -> x.0 != q.id).map(x -> x.1).sum
         val charge = if q.exclusive then f.budget else q.resv
-        val used = f.holds + others + charge
+        val used = f.counted + others + charge
         if not f.calm then return ("not fitted", "pressure")
         if not f.diskOk then return ("not fitted", "disk")
-        if q.exclusive and (n > 0 or f.holds > 0) then return ("not fitted", "exclusive")
+        if q.exclusive and (n > 0 or f.counted > 0) then return ("not fitted", "exclusive")
         if used > f.budget
           val polite = f.budget < fullBudget and used <= fullBudget
           return ("not fitted", if polite then "polite" else "memory")
-        if f.available >= 0 and f.available - f.untouched - others < q.resv + f.floor then return (
+        if f.available >= 0 and f.available - f.kept - others < q.resv + f.floor then return (
           "not fitted",
           "machine"
         )
@@ -307,7 +326,9 @@ class Audit(val budget: long, val since: long)
       elif q.state == "queued" and earlier
         val (f, _) = fit(q, held, n, facts)
         val kind = passedKind(passed, q.id)
-        val reason = if j.borrower and f != "fitted" then "borrowing" else if ByDesignJumps.contains(kind) then kind else "unexplained"
+        // a quick job goes ahead of its level, and may pass or be passed by one that does not fit yet
+        val byQuick = (j.quick and not q.quick) or ((j.quick or q.quick) and f != "fitted")
+        val reason = if byQuick then "quick" elif j.borrower and f != "fitted" then "borrowing" else if ByDesignJumps.contains(kind) then kind else "unexplained"
         if counted then jumps += Jump(j.id, q.id, reason, kind)
       elif earlier and q.state == "waiting"
         if counted then jumps += Jump(j.id, q.id, "dependency")
@@ -318,7 +339,8 @@ class Audit(val budget: long, val since: long)
       // the WHY the job started with, else the last one an event of it showed
       val why = if ev.get("why_before").isDefined then str(ev, "why_before") else j.lastWhy
       if ev.get("why_before").isEmpty and j.lastWhy.isEmpty then whyMissing += 1
-      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why, ts)
+      // (an older log's start gives no `kept`, and its cause is told from the sample alone)
+      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why, ts, said(ev, "kept"), j.quick)
 
   // Job `j` ends: how, its reservation against its peak, and a disruption it was.
   private ended(j: Track, ev: Json, ts: long, counted: bool)
@@ -484,12 +506,14 @@ nearestSample(a: Audit, at: long) -> Option[Sample]
   if (if near.ts > at then near.ts - at else at - near.ts) <= SampleReachMs then Some(near) else None
 
 // What held a job back that waited on `machine` (the live reading), by the sample nearest its start:
-// `outside` where memory used outside marshal was more than marshal's own untouched holds (what its
-// jobs hold in the books and had not yet used), `untouched` where it was less, `unknown` where there
-// is no sample, or it could not tell outside from inside.
+// `outside` where memory used outside marshal was more than the room kept for marshal's own untouched
+// holds (`Wait.kept`; from an older log, all its jobs held in the books and had not yet used),
+// `untouched` where it was less, `unknown` where there is no sample, or it could not tell outside
+// from inside.
 machineCause(a: Audit, w: Wait) -> string = nearestSample(a, w.at) match
   Some(s) if s.outside >= 0 and s.holds >= 0 and s.used >= 0 ->
-    if s.outside > (if s.holds > s.used then s.holds - s.used else 0) then "outside" else "untouched"
+    val kept = if w.kept >= 0 then w.kept elif s.holds > s.used then s.holds - s.used else 0
+    if s.outside > kept then "outside" else "untouched"
   _ -> "unknown"
 
 // The first starts that waited on `machine`, by what `machineCause` says, as (outside, untouched, unknown).
@@ -578,7 +602,7 @@ text(a: Audit) -> string
   out += "order"
   out += s"  higher level queued at a start: ${a.inversions.length} (fitted ${count(a.inversions.toVector, "fitted")}, not fitted ${count(a.inversions.toVector, "not fitted")}${notFittedWhy(a)}, unknown ${count(a.inversions.toVector, "unknown")})"
   val js = a.jumps.toVector
-  out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, cannot fit ${countJumps(js, "cannot fit")}, preempted ${countJumps(js, "preempted")}, machine ${countJumps(js, "machine")}, unexplained ${countJumps(js, "unexplained")})"
+  out += s"  same level jumped: ${js.length} (borrowing ${countJumps(js, "borrowing")}, quick ${countJumps(js, "quick")}, dependency ${countJumps(js, "dependency")}, held ${countJumps(js, "held")}, cannot fit ${countJumps(js, "cannot fit")}, preempted ${countJumps(js, "preempted")}, machine ${countJumps(js, "machine")}, unexplained ${countJumps(js, "unexplained")})"
   for i in a.inversions.filter(i -> i.fit == "fitted")
     out += s"  PROBLEM job ${i.starter} started while higher job ${i.waiting} waited and fitted${passedText(i.kind)}"
   for x in a.jumps.filter(x -> x.reason == "unexplained")
@@ -589,6 +613,9 @@ text(a: Audit) -> string
     val w = a.waitsOf(level)
     if w.nonEmpty
       out += s"  $level: ${w.length} p50 ${dur(pct(w, 50))} p90 ${dur(pct(w, 90))} max ${dur(maxOf(w))}"
+  val quickWaits = a.waits.filter(w -> w.quick).map(w -> w.ms).toVector
+  if quickWaits.nonEmpty
+    out += s"  quick: ${quickWaits.length} of them p50 ${dur(pct(quickWaits, 50))} p90 ${dur(pct(quickWaits, 90))} max ${dur(maxOf(quickWaits))}"
   if a.waits.isEmpty then out += "  no job started"
   val kinds = waitKinds(a)
   if kinds.nonEmpty then out += "  waited on: " + kinds.map(k -> s"${k.0} ${k.1}").mkString(", ")
@@ -731,6 +758,7 @@ toJson(a: Audit) -> Json = Json.obj(
         w -> Json.obj(
           ("id", Json.num(w.id)),
           ("level", Json.str(w.level)),
+          ("quick", Json.Bool(w.quick)),
           ("ms", Json.num(w.ms)),
           ("why", Json.str(w.why))
         )
