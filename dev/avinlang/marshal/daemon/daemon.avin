@@ -354,10 +354,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           )
         )
     Hello -> reply.send(Hi(reportedVersion(), process.pid()))
-    Amend(id, level, mem, deadlineMs, add, description, after, afterAny) -> reply.send(
-      amendJob(self, id, level, mem, deadlineMs, add, description, after, afterAny)
+    Amend(id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway) -> reply.send(
+      amendJob(self, id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway)
     )
-    Rerun(id) -> reply.send(rerunJob(self, id))
+    Rerun(id, anyway) -> reply.send(rerunJob(self, id, anyway))
     Polite(fraction) -> reply.send(setPolite(self, fraction))
     Kinds(owner) -> reply.send(Done(ledger.kindsText(learned, owner, settings())))
 
@@ -435,6 +435,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     if spec.owner.nonEmpty then for why in learn.ownerRefusal(spec.owner).toList do return Failed(why)
     for why in marshal.externalRefusal(spec.external, spec.mem >= 0).toList do return Failed(why)
     for why in marshal.quietRefusal(spec.quietLoad, spec.quietWaitMs, spec.exclusive).toList do return Failed(why)
+    if spec.quick then for why in deadlines.quickRefusal(spec.deadlineMs, spec.exclusive).toList do return Failed(why)
     if spec.mem > config.budget
       return Failed(
         s"--mem ${marshal.roundSize(spec.mem)} is more than the memory budget, ${marshal.roundSize(config.budget)}"
@@ -456,7 +457,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     elif spec.mem >= 0
       learn.Reservation(spec.mem, FromGiven)
     else learn.reservation(learned, key, settings())
-    val dl = deadlines.deadline(spec.deadlineMs, learn.durations(learned, key), config.defaultDeadlineMs)
+    val lasts = learn.durations(learned, key)
+    if spec.quick and not spec.quickAnyway then for why in deadlines.quickUnfit(lasts).toList do return Failed(
+      s"not submitted: as a quick job it would not finish: $why; submit it without --quick, or insist with --quick-anyway"
+    )
+    val dl = if spec.quick then deadlines.quickDeadline(spec.deadlineMs) else deadlines.deadline(spec.deadlineMs, lasts, config.defaultDeadlineMs)
     val note = submissionNote(self, owner, spec.kind, key, resv)
     val id = nextId
     nextId += 1
@@ -717,6 +722,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     if ran and j.spec.quietLoad > 0 and j.load.start.nonEmpty
       j.why = marshal.loadVerdict(j.load)
       val _ = fs.appendText(j.log, marshal.loadLogLine(j.load))
+    if ran and j.spec.quick and outcome == "timeout" and j.deadlineMs >= deadlines.QuickLimitMs
+      j.why = deadlines.QuickStopped
+      val _ = fs.appendText(j.log, s"marshal: ${deadlines.QuickStopped}\n")
     nominations = nominations.filter(n -> n.id != j.id)
     val name = if outcome == learn.Exited or outcome == learn.Signalled then "finished" else outcome
     // a kill says who asked for it, and the state the job was in: one that never ran ends with code 0
@@ -1099,7 +1107,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     // what the jobs passed over that could fit with marshal's work gone are charged (`sched.roomBeside`)
     var aheadNeed: long = 0
     val reservation = res.map(v -> sched.Reservation(v.owner, v.since))
-    for sj in sched.passOrder(waiting, reservation)
+    for sj in sched.passOrder(waiting, reservation, noms)
       // a take-slot waiter has no WHY of its own, but holds back the jobs after it
       if sj.outside
         if blocker.isEmpty then blocker = Some(sj.id)

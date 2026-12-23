@@ -17,6 +17,7 @@ import dev.avinlang.json
 import dev.avinlang.json.Json
 import dev.avinlang.marshal
 import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.deadlines
 import dev.avinlang.marshal.learn
 import dev.avinlang.marshal.ledger
 import dev.avinlang.marshal.platform
@@ -89,10 +90,10 @@ val Commands: Vector[(string, string)] = [
   ),
   ("events [--follow] [--since <t>] [<filter>]", "the logged events as JSON lines; --follow goes on until killed"),
   (
-    "amend <id> [--level <l>] [--mem <size>|learned] [--deadline [+]<t>] [--description <text>] [--after <ids>]",
+    "amend <id> [--level <l>] [--mem <size>|learned] [--deadline [+]<t>] [--description <text>] [--after <ids>] [--quick]",
     "changes a job in place: queued, any of these, keeping its place; running, only --level, --deadline, --description and --mem learned"
   ),
-  ("rerun <id>", "submits an ended job again, as it was submitted and amended; prints the new id"),
+  ("rerun <id> [--quick-anyway]", "submits an ended job again, as it was submitted and amended; prints the new id"),
   (
     "clean [--older-than <t>] [--keep <n>] [--dry-run]",
     "removes the logs of ended jobs (never one not over) and what marshal 0.5 left (runs/, steps/, typed/)"
@@ -153,6 +154,10 @@ Options of submit and run:
   --description <text>    a note for people about this run: one line of at most 80 characters
   --mem <size>      the most memory it holds, such as 20G: held until its use settles, or booked
                     below it for a kind marshal knows well (default: learned; 8G until then)
+  --quick           for a job that ends within 2 minutes: it goes ahead of the other waiting jobs of
+                    its level, and is stopped at 2m. Its memory counts as any job's does. Refused
+                    for a kind known to run longer
+  --quick-anyway    --quick, though marshal has learned that it runs longer
   --exclusive       reserve the whole budget: start once nothing runs, and nothing beside it
   --quiet-load <n>  with --exclusive, for a benchmark: once it would start, wait until the 1-minute
                     load average has stayed under n for 30s (auto: one per performance core);
@@ -247,7 +252,9 @@ main(args: Vector[string]) -> int
     "events" -> events(rest)
     "audit" -> auditCommand(rest)
     "amend" -> amend(rest)
-    "rerun" -> withId(rest, id -> rerun(id))
+    "rerun" ->
+      val anyway = rest.contains("--quick-anyway")
+      withId(rest.filter(a -> a != "--quick-anyway"), id -> rerun(id, anyway))
     "clean" -> clean(rest)
     "polite" -> polite(rest)
     "--help" | "-h" | "help" -> rest match
@@ -294,6 +301,8 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
   var mem: long = -1
   var exclusive = false
   var external = false
+  var quick = false
+  var quickAnyway = false
   var deadlineMs: long = 0
   var quietMs: long = 0
   var runDir = dir
@@ -314,6 +323,10 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
         if level.nonEmpty and level != l then return Err(s"a job has one level: --$level or $word, not both")
         level = l
       "--exclusive" -> exclusive = true
+      "--quick" -> quick = true
+      "--quick-anyway" ->
+        quick = true
+        quickAnyway = true
       "--external" -> external = true
       "--owner" ->
         owner = marshal.checkOwner(value(word)?)?
@@ -365,6 +378,7 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
   if i >= args.length or argv.isEmpty then return Err("give the command after --")
   for why in marshal.externalRefusal(external, mem >= 0).toList do return Err(why)
   for why in marshal.quietRefusal(quietLoad, quietWaitMs, exclusive).toList do return Err(why)
+  if quick then for why in deadlines.quickRefusal(deadlineMs, exclusive).toList do return Err(why)
   Ok(
     Spec(
       argv,
@@ -383,7 +397,9 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
       after,
       afterMode == "any",
       quietLoad,
-      quietWaitMs
+      quietWaitMs,
+      quick,
+      quickAnyway
     )
   )
 
@@ -435,7 +451,9 @@ withPlace(s: Spec, place: string) -> Spec =
     s.after,
     s.afterAny,
     s.quietLoad,
-    s.quietWaitMs
+    s.quietWaitMs,
+    s.quick,
+    s.quickAnyway
   )
 
 // Waits for job `id`, prints its result line and answers its exit status. A connection that drops
@@ -454,6 +472,7 @@ resultLine(j: JobView) -> string
   val how = j.outcome match
     "exit" -> s"exited ${j.code}"
     "signal" -> s"was killed by signal ${j.code}"
+    "timeout" if j.quick and j.deadlineMs >= deadlines.QuickLimitMs -> s"was ${deadlines.QuickStopped}"
     "timeout" -> s"timed out at its deadline, ${marshal.formatMillis(j.deadlineMs)}"
     "quiet" -> s"was stopped: ${marshal.quietWords(j.quietMs)}"
     "killed" -> "was killed"
@@ -463,6 +482,7 @@ resultLine(j: JobView) -> string
     "cancelled" -> "was cancelled: a job it waited for did not succeed"
     other -> other
   val load = j.load.filter(l -> l.verdict.nonEmpty).map(l -> s" (${l.verdict})").getOrElse("")
+  if j.outcome == "timeout" and j.quick then return s"job ${j.id}$ran $how"
   s"job ${j.id} $how$ran$load"
 
 // ---- listing ----
@@ -537,7 +557,7 @@ listingRow(j: JobView) -> Vector[string]
     j.id.toString(),
     if j.owner.isEmpty then "-" else j.owner,
     if j.kind.isEmpty then "-" else j.kind,
-    j.level,
+    if j.quick then s"${j.level} quick" else j.level,
     state,
     resvCell(j),
     if j.measured > 0 then marshal.roundSize(j.measured) else "-",

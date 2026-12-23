@@ -1,0 +1,49 @@
+module dev.avinlang.marshal.deadlines
+
+// Quick jobs (`--quick`): a job stopped at two minutes, which the scheduler may therefore start ahead
+// of others (`sched.Job.quick`). The limit is what makes that safe, so it is a deadline marshal keeps
+// and not a guess, and a job already known to run over it is refused.
+import dev.avinlang.marshal
+import dev.avinlang.marshal.learn
+
+// The longest a quick job runs: 2 minutes.
+val QuickLimitMs: long = 2 * Minute
+
+// The source of a deadline that is a quick job's limit.
+val FromQuick: string = "quick"
+
+// How many clean runs say how long a kind takes (`quickUnfit`).
+private val QuickMinRuns: int = 3
+
+// Why a job may not be quick with the deadline it was given (`givenMs`, 0 for none) or as an
+// `exclusive` one; None where it may. An exclusive job waits for the machine to empty, which no quick
+// job does.
+quickRefusal(givenMs: long, exclusive: bool) -> Option[string]
+  if exclusive then return Some("a job is --quick or --exclusive, not both")
+  if givenMs > QuickLimitMs then return Some(
+    s"a quick job is stopped at ${marshal.formatMillis(QuickLimitMs)}: give --deadline 2m or less, or leave out --quick"
+  )
+  None
+
+// Why a job whose key has run as `d` says will not finish within the quick limit, None where it may:
+// a run of it was stopped at a deadline of the limit or longer and none has finished cleanly since,
+// or its clean runs, at least `QuickMinRuns` of them, take longer than the limit at the median. A key
+// with too few runs is not judged, nor by its family's.
+quickUnfit(d: learn.Durations) -> Option[string]
+  val limit = marshal.formatMillis(QuickLimitMs)
+  if d.overrunMs >= QuickLimitMs then return Some(
+    s"its last run was stopped at ${marshal.formatMillis(d.overrunMs)}, and a quick job is stopped at $limit"
+  )
+  if d.fromFamily or d.durations.length < QuickMinRuns then return None
+  val typical = median(d.durations)
+  if typical > QuickLimitMs then Some(
+    s"it typically runs ${marshal.formatMillis(typical)}, and a quick job is stopped at $limit"
+  )
+  else None
+
+// The deadline of a quick job given `givenMs` (0 for none): what it was given, else the limit.
+quickDeadline(givenMs: long) -> Deadline =
+  if givenMs > 0 then Deadline(givenMs, FromGiven) else Deadline(QuickLimitMs, FromQuick)
+
+// What a quick job stopped at the limit says, in its result line, its log and `ls`.
+val QuickStopped: string = "stopped at the 2m limit of a quick job; submit it again without --quick"
