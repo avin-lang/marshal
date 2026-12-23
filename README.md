@@ -238,15 +238,23 @@ A job starts when its reservation fits the budget beside what running jobs are c
 memory has room for it plus `mem_floor`.
 When the first job in order does not fit, later jobs that do fit may still start, as **borrowers**:
 `ls` shows them `borrowing`. The moment the job they passed would fit without them, marshal
-**preempts** the fewest borrowers that make room (lowest level, then newest first): SIGTERM to the
-whole job, SIGKILL after `preempt_grace`, then back in the queue in its original place. The room is
-held for the waiting job (`nominated`) so nothing else takes it. A preempted job borrows again only
-while no job that could preempt it waits, so it is never preempted twice for work already waiting.
+**preempts** borrowers to make room, a lower level's before a higher's, and within a level those whose
+going throws away the least work (the time they have run, counted again for each time they were
+stopped before). It ends each with SIGTERM to the whole job, SIGKILL after `preempt_grace`, and puts it
+back in the queue in its original place. The room is held for the waiting job (`nominated`) so nothing
+else takes it.
 
-**A job that started normally is never killed to make room.** Only borrowers are preemptible.
-Outside a reservation a job is preempted at most once; under one, at most three times, after which
-it waits for the window to end. Nothing decides on a guessed duration: the order and the memory are
-all.
+A borrower that has run for five minutes is left to finish until the waiting job has waited 30 minutes;
+its WHY then ends `; lets #12 finish until it has waited 30m`. A critical job, and the reserving owner's
+job against another owner's, does not wait for that.
+
+A preempted job starts again wherever the largest job waiting ahead of it would still have room beside
+it. Where it fits but must wait for that, no job of a lower level starts either.
+
+**A job that started normally is never killed to make room.** Only borrowers are preemptible, and a job
+is preempted at most three times: after that it starts as a job that cannot be, or, under another
+owner's reservation, waits for the window to end. Nothing decides on a guessed duration: only on the
+order, the memory, and how long a job has run or waited so far.
 
 **Eviction.** The machine is in danger when its memory pressure is critical, when free memory falls
 below `kill_floor`, or when pressure is `warn` with free memory below `mem_floor`. marshal then evicts
@@ -304,10 +312,11 @@ why it has not started:
 | --- | --- |
 | `blocked (needs 20G, 12G free)` | its reservation does not fit the budget beside what runs |
 | `blocked (machine: 6G free)` | the budget has room, but the machine's free memory does not |
+| `blocked (needs 20G, 12G free); lets #31 finish until it has waited 30m` | it could preempt #31, but #31 has run long and is left to finish until then |
 | `blocked (cpu: 19.2 of 18 cores busy)` | a normal or low job: marshal's running jobs use `cpu_limit` cores; `; #12 not measured yet` names a job counted at the whole limit until it is measured |
 | `behind #12` | a job ahead of it waits and holds it back |
 | `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
-| `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would start as a borrower that job #12 could preempt again, so it waits until #12 no longer does |
+| `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
 | `preempted 3 times; reserved for sysl` | it has been stopped as often as a borrower may be, and waits for another owner's reservation to end |
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
 | `evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)` | it was evicted to protect the machine, and waits until its whole reservation fits; what blocks it now follows the colon |

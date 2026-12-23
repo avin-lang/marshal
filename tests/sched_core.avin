@@ -805,25 +805,40 @@ private scCheckPass(
         // I1 and I2
         assert(not evicting, s"step $step: job $id started in an eviction pass")
         assert(scFits(j, cur, [], curNoms, reading), s"step $step: job $id started without fitting")
-        // I4: a non-borrower starts only once every eligible job ahead of it has, or could not fit
-        if not borrower
+        // I4: a non-borrower starts only once every eligible job ahead of it has, or could not fit,
+        // unless it was stopped `MaxStops` times and is stopped no more (I7)
+        val again = j.noBorrow and j.stops >= sched.MaxStops
+        if not borrower and not again
           for x in eligible
             if scAheadOf(x, j, reservation) and sched.nearFit(x, running, reading, scCfg)
               assert(started.contains(x.id), s"step $step: job $id started before job ${x.id}")
+        // I7: being stopped puts no job behind one of a lower level: none starts while a higher job
+        // stopped before waits and fits
+        for x in eligible
+          if x.noBorrow and sched.rank(x.level) > sched.rank(j.level) and scAheadOf(x, j, reservation)
+            if not started.contains(x.id) and not sched.sitsOut(x, reservation)
+              assert(
+                not scFits(x, cur, [], curNoms, reading),
+                s"step $step: job $id started while job ${x.id}, stopped before, waited and fitted"
+              )
         // I7: a job stopped before borrows only while it has been stopped fewer than `MaxStops`
-        // times, and only where it, every job that could preempt it still waiting, and every job
-        // borrowing again already together fit in the room marshal could free
-        if borrower and j.noBorrow
-          assert(j.stops < sched.MaxStops, s"step $step: job $id borrowed again after ${j.stops} stops")
+        // times, and starts past a waiting job only where it, any one job that could preempt it still
+        // waiting, and every job started again this way already fit in the room marshal could free
+        if j.noBorrow and (borrower or again)
+          assert(not borrower or j.stops < sched.MaxStops, s"step $step: job $id borrowed again after ${j.stops} stops")
           var need = if j.exclusive then scCfg.budget else j.resv
+          var most: long = 0
           var waits = false
           for x in eligible
             val could = not sched.sitsOut(x, reservation) and sched.nearFit(x, running, reading, scCfg)
             if x.id != id and scAheadOf(x, j, reservation) and could and not started.contains(x.id)
               waits = true
-              need = need + (if x.exclusive then scCfg.budget else x.resv)
+              val asks = if x.exclusive then scCfg.budget else x.resv
+              if asks > most then most = asks
+          need = need + most
           for r in cur
-            if r.borrower and r.job.noBorrow and not r.stopping then need = need + sched.held(r)
+            val counts = r.borrower or r.job.stops >= sched.MaxStops
+            if counts and r.job.noBorrow and not r.stopping then need = need + sched.held(r)
           assert(
             not waits or need <= sched.roomWithout(running, reading, scCfg),
             s"step $step: job $id borrowed again in room a waiting job needs"

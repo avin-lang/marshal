@@ -3,8 +3,9 @@ module dev.avinlang.marshal.sched
 // The scheduler core: which queued jobs start now, which running jobs are preempted to make room for
 // a waiting one, and which jobs are evicted when the machine is in danger. Pure: the daemon hands it the
 // jobs, what runs, the room held for waiting jobs, a platform reading and the time as plain values,
-// and carries out the actions it answers. It reads no clock and does no I/O, and it takes no
-// duration, ETA or deadline: no decision rests on how long anything is expected to run.
+// and carries out the actions it answers. It reads no clock and does no I/O, and it takes no expected
+// duration, ETA or deadline: no decision rests on how long anything is expected to run. How long a
+// job has run or waited so far is a fact, and which borrower to stop does rest on it.
 //
 // - Order is level (critical, urgent, normal, low) then submission number, nothing else: no age.
 // - A job starts when it fits: its reservation fits the budget beside what running jobs are counted
@@ -18,8 +19,10 @@ module dev.avinlang.marshal.sched
 // - A job that starts while an eligible job ahead of it does not fit is a borrower. A borrower is
 //   preemptible by a job ahead of it that became eligible before it started.
 // - Only the first eligible job in order that does not fit may preempt, and only borrowers it can
-//   preempt: the smallest prefix of them, lowest level then newest start first, that makes it fit,
-//   then each spared again in reverse whose survival still lets it fit. The room it will take is
+//   preempt: as little as it can of the highest level, then of the next, and within a level those
+//   whose going loses the least work already done (`stopLoss`), none of which could be spared. One
+//   that has run long it leaves alone until it has itself waited `spareWait` (`spared`), unless it is
+//   critical; that bounds how long any job waits for a borrower. The room it will take is
 //   then nominated for it, so no borrower refills it while they stop. A job ending is counted to
 //   return to the machine only a quarter of what it was measured using (`returned`), which is less
 //   than a kill really returns, so no borrower is preempted for a job that would not then fit. A job
@@ -38,13 +41,14 @@ module dev.avinlang.marshal.sched
 //   could fit (`couldFit`): readings that swing by a
 //   gigabyte would otherwise let a job that started normally, never preempted, take its room in
 //   each moment it read as unable to fit.
-// - A job preempted or evicted before (`noBorrow`) starts as a borrower again only where every job
-//   that could preempt it fits beside it: every eligible job passed over earlier in the pass that could
-//   fit with marshal's work gone (blocked, held by the CPU check, or itself held back this way) is
-//   charged against the room marshal could free (`roomBeside`), with the jobs already started again
-//   this way, and it starts only in what is left. So a job waiting that will never need its room does
-//   not hold it back; under a reservation it lets another owner's preempted job use the room the
-//   reserving owner leaves idle. Once stopped `MaxStops` times it never starts as a borrower again.
+// - A job preempted or evicted before (`noBorrow`) starts past a waiting job again only where any one
+//   job that could preempt it fits beside it: the largest of the eligible jobs passed over earlier in
+//   the pass that could fit with marshal's work gone (blocked, held by the CPU check, or itself held
+//   back this way) is charged against the room marshal could free (`roomBeside`), with the jobs already
+//   started again this way, and it starts only in what is left. So a job waiting that will never need
+//   its room does not hold it back; under a reservation it lets another owner's preempted job use the
+//   room the reserving owner leaves idle. Held back though it fits, it holds back every job of a lower
+//   level. Stopped `MaxStops` times, it starts by the same rule as a non-borrower: not stopped again.
 // - An exclusive job is charged the whole budget and starts only when nothing runs; while it runs
 //   nothing starts.
 // - A job whose quiet gate is shut (`quietGate`, `--quiet-load`) does not start where it would fit:
@@ -107,7 +111,7 @@ data Job(
 )
 
 // How many times a job may be stopped (preempted or evicted) and still start as a borrower: each
-// stop throws its run away, so after this many it waits until it can start as a non-borrower.
+// stop throws its run away, so after this many it starts only as a non-borrower.
 val MaxStops: int = 3
 
 // How the reservation a running job holds in the books is sized while it runs (design 3.5, 3.6).
@@ -177,16 +181,13 @@ data Config(
     killFloor: long = 1073741824,
     cpuLimit: long = 0,
     poolPercent: long = PoolPercent,
-    spareWait: long = SpareWaitMs,
-    spareUrgent: long = SpareUrgentMs
+    spareWait: long = SpareWaitMs
 )
 
 // A borrower that has run at least `SpareRunMs` is spared by a waiting job until that job has been
-// eligible for `Config.spareWait`, or, where the waiting job is urgent and the borrower of a lower
-// level, `Config.spareUrgent` (`spared`): the bounds on what sparing it adds to a wait.
+// eligible for `Config.spareWait`, in milliseconds (`spared`): the bound on what sparing adds to a wait.
 val SpareRunMs: long = 300000
 val SpareWaitMs: long = 1800000
-val SpareUrgentMs: long = 600000
 
 // The share `pooled` keeps of the untouched holds beyond the largest, in percent (design 3.3a).
 val PoolPercent: long = 50
@@ -531,16 +532,11 @@ private leastLoss(group: Vector[Running], now: long, enough: (Vector[long]) -> b
 
 // Whether waiting job `j` leaves borrower `r` alone at `now`, as `r` has run long (`SpareRunMs`) and
 // `j` has not yet waited long: a job that has run long has much to lose, and may well end first. How
-// long `j` waits for it is bounded, by how long `j` has been eligible: `cfg.spareWait`, or
-// `cfg.spareUrgent` for an urgent job and a borrower of a lower level. A critical job spares nothing,
-// nor does the reserving owner's job another owner's borrower.
+// long `j` waits for it is bounded: once `j` has been eligible for `cfg.spareWait` it spares nothing.
+// A critical job never does, nor does the reserving owner's job another owner's borrower.
 spared(r: Running, j: Job, now: long, cfg: Config, reservation: Option[Reservation] = None) -> bool
   if j.level == Critical or reservation.exists(v -> j.owner == v.owner and r.job.owner != v.owner) then return false
-  now - r.startedAt >= SpareRunMs and now - j.eligibleSince < spareBound(r, j, cfg)
-
-// How long waiting job `j` may have been eligible and still spare borrower `r` (`spared`).
-spareBound(r: Running, j: Job, cfg: Config) -> long =
-  if j.level == Urgent and r.job.level != Urgent then cfg.spareUrgent else cfg.spareWait
+  now - r.startedAt >= SpareRunMs and now - j.eligibleSince < cfg.spareWait
 
 // The borrowers `j` waits for only because it spares them (`spared`): those of its victims, were it to
 // spare none, that it spares; none where it would preempt anyway, or could not fit by it.
@@ -555,7 +551,7 @@ sparing(
 ) -> Vector[Running]
   if not running.exists(r -> r.borrower and spared(r, j, now, cfg, reservation)) then return []
   if minimalVictims(j, running, nominated, reading, cfg, now, reservation).nonEmpty then return []
-  val none = Config(cfg.budget, cfg.memFloor, cfg.killFloor, cfg.cpuLimit, cfg.poolPercent, 0, 0)
+  val none = Config(cfg.budget, cfg.memFloor, cfg.killFloor, cfg.cpuLimit, cfg.poolPercent, 0)
   minimalVictims(j, running, nominated, reading, none, now, reservation).filter(
     r -> spared(r, j, now, cfg, reservation)
   )

@@ -1,0 +1,216 @@
+module tests
+
+// Which borrowers a waiting job preempts (design 3.2, I6): those whose going loses the least work,
+// within the order of levels; which it spares for a while as they have run long, and how long at most
+// that makes it wait; and that being stopped puts no job behind one of a lower level (I7).
+import avin.random.Random
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Config, Start, Preempt, Nominate, Action}
+import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical}
+
+private val llSec: long = 1000
+private val llMin: long = 60000
+// the clock of these tests: long enough after 0 for a job to have run for hours
+private val llNow: long = 600 * llMin
+
+private llJob(id: long, level: Level, resvG: long, since: long = 0, stops: int = 0, owner: string = "") -> Job =
+  Job(id, id, level, resvG * scG, since, noBorrow = stops > 0, owner = owner, stops = stops)
+
+// A borrower that has run for `ran` at `llNow`.
+private llRun(id: long, level: Level, resvG: long, ran: long, stops: int = 0, owner: string = "") -> Running =
+  scRun(llJob(id, level, resvG, stops = stops, owner = owner), llNow - ran, borrower = true)
+
+// A job waiting for `waited` at `llNow`, submitted before every borrower.
+private llWaits(id: long, level: Level, resvG: long, waited: long, owner: string = "") -> Job =
+  llJob(id, level, resvG, since = llNow - waited, owner = owner)
+
+private llDecide(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    reservation: Option[sched.Reservation] = None,
+    now: long = llNow
+) -> Vector[Action] = sched.decide(jobs, running, [], scCalm(), scCfg, now, 0, reservation)
+
+private llStopped(actions: Vector[Action]) -> Vector[long] = actions.flatMap(a -> a match
+  Preempt(id, _) -> [id]
+  _ -> Vector.empty[long]())
+
+@test("least loss: two short borrowers go rather than one that has run for an hour")
+llTwoShort()
+  // 32G is held; the 8G job needs the 8G one, or both of 4G
+  val long1 = llRun(2, Normal, 8, 60 * llMin)
+  val a = llRun(3, Normal, 4, 2 * llMin)
+  val b = llRun(4, Normal, 4, llMin)
+  val rest = scRun(llJob(9, Normal, 16), 0)
+  val head = llWaits(1, Urgent, 8, 90 * llMin)
+  assertEq(llDecide([head], [rest, long1, a, b]), [Preempt(4, 1), Preempt(3, 1), Nominate(1, 8 * scG)])
+  // where the one has run less than the two together, it goes
+  val short = llRun(2, Normal, 8, 2 * llMin)
+  assertEq(llStopped(llDecide([head], [rest, short, a, b])), [long(2)])
+
+@test("least loss: the newest start is not taken where an older one's going loses less in all")
+llNotNewest()
+  // newest first took the 2G and then needed the 12G too; the 4G alone makes room
+  val rest = scRun(llJob(9, Normal, 14), 0)
+  val newest = llRun(2, Normal, 2, llMin)
+  val old = llRun(3, Normal, 12, 100 * llMin)
+  val mid = llRun(4, Normal, 4, 3 * llMin)
+  assertEq(llStopped(llDecide([llWaits(1, Urgent, 4, 200 * llMin)], [rest, newest, old, mid])), [long(4)])
+
+@test("least loss: a lower level still goes first, however long it has run")
+llLevelFirst()
+  val rest = scRun(llJob(9, Normal, 16), 0)
+  val low = llRun(2, Low, 8, 100 * llMin)
+  val normal = llRun(3, Normal, 8, 10 * llSec)
+  assertEq(llStopped(llDecide([llWaits(1, Urgent, 8, 200 * llMin)], [rest, low, normal])), [long(2)])
+  // where the low one is not enough, what is lost of the normal level decides, and it is spared again
+  // if the normal one taken makes room alone
+  val head = llWaits(1, Urgent, 8, 200 * llMin)
+  val low6 = llRun(2, Low, 6, 50 * llMin)
+  assertEq(llStopped(llDecide([head], [rest, low6, normal, llRun(4, Normal, 2, 5 * llSec)])), [long(2), 4])
+  assertEq(llStopped(llDecide([head], [rest, low6, normal, llRun(4, Normal, 2, llMin)])), [long(3)])
+
+@test("least loss: a job stopped before is taken after one that was not")
+llStoppedBefore()
+  val rest = scRun(llJob(9, Normal, 16), 0)
+  val again = llRun(2, Normal, 8, 2 * llMin, stops = 1)
+  val fresh = llRun(3, Normal, 8, 3 * llMin)
+  assertEq(llStopped(llDecide([llWaits(1, Urgent, 8, 90 * llMin)], [rest, again, fresh])), [long(3)])
+  assertEq(sched.stopLoss(fresh, llNow), 3 * llMin + sched.StopCostMs)
+  assertEq(sched.stopLoss(again, llNow), 2 * (2 * llMin + sched.StopCostMs))
+  // but not where the other has run much longer
+  assertEq(llStopped(llDecide([llWaits(1, Urgent, 8, 90 * llMin)], [rest, again, llRun(3, Normal, 8, 50 * llMin)])), [
+    long(2)
+  ])
+
+@test("least loss: no choice of victims loses less, over random sets; none could be spared")
+llExhaustive()
+  val rng = Random(20261222)
+  var several = 0
+  for step in 0 ..< 300
+    val n = 2 + rng.nextInt(6)
+    val running = (0 ..< n).map(
+      i -> llRun(long(i) + 2, Normal, long(1 + rng.nextInt(7)), rng.nextLong(100 * llMin), stops = rng.nextInt(3))
+    ).toVector
+    val head = llWaits(1, Urgent, long(4 + rng.nextInt(28)), 200 * llMin)
+    val taken = sched.minimalVictims(head, running, [], scCalm(), scCfg, llNow)
+    if taken.nonEmpty
+      if taken.length > 1 then several += 1
+      val loss = taken.map(r -> sched.stopLoss(r, llNow)).sum
+      for mask in 0 ..< (1 << n)
+        val set = (0 ..< n).filter(i -> mask >> i & 1 == 1).map(i -> running(i)).toVector
+        if sched.fits(head, running, set.map(r -> r.job.id), [], scCalm(), scCfg)
+          assert(set.map(r -> sched.stopLoss(r, llNow)).sum >= loss, s"step $step: a cheaper choice stood")
+  assert(several > 50, s"only $several choices of more than one")
+
+@test("least loss: many borrowers are chosen among in bounded time, and none could be spared")
+llMany()
+  val rng = Random(7)
+  val running = (0 ..< 60).map(
+    i -> scRun(Job(long(i) + 2, long(i) + 2, Normal, scG / 2 + rng.nextLong(scG / 20), 0), llNow - rng.nextLong(90 * llMin), borrower = true)
+  ).toVector
+  val head = llWaits(1, Urgent, 20, 200 * llMin)
+  val taken = sched.minimalVictims(head, running, [], scCalm(), scCfg, llNow).map(r -> r.job.id)
+  assert(taken.nonEmpty and sched.fits(head, running, taken, [], scCalm(), scCfg), "the victims make room")
+  for id in taken
+    assert(not sched.fits(head, running, taken.filter(x -> x != id), [], scCalm(), scCfg), s"job $id need not have died")
+
+// ---- sparing a borrower that has run long, for a bounded wait ----
+
+@test("least loss: a borrower that has run long is spared by a job of its level until that job has waited 30 minutes")
+llSparesSameLevel()
+  val rest = scRun(llJob(9, Normal, 24), 0)
+  val b = llRun(5, Normal, 8, 10 * llMin)
+  assertEq(llDecide([llWaits(1, Normal, 8, 20 * llMin)], [rest, b]), [])
+  assertEq(llDecide([llWaits(1, Normal, 8, 30 * llMin - 1)], [rest, b]), [])
+  assertEq(llStopped(llDecide([llWaits(1, Normal, 8, 30 * llMin)], [rest, b])), [long(5)])
+  // one that has not run five minutes is not spared
+  assertEq(llStopped(llDecide([llWaits(1, Normal, 8, 20 * llMin)], [rest, llRun(5, Normal, 8, 5 * llMin - 1)])), [long(5)])
+  assertEq(llDecide([llWaits(1, Normal, 8, 20 * llMin)], [rest, llRun(5, Normal, 8, 5 * llMin)]), [])
+
+@test("least loss: an urgent job spares a normal borrower for the same bound, a critical job none")
+llSparesByLevel()
+  val rest = scRun(llJob(9, Normal, 24), 0)
+  val normal = llRun(5, Normal, 8, 6 * llMin)
+  assertEq(llDecide([llWaits(1, Urgent, 8, 30 * llMin - 1)], [rest, normal]), [])
+  assertEq(llStopped(llDecide([llWaits(1, Urgent, 8, 30 * llMin)], [rest, normal])), [long(5)])
+  assertEq(llStopped(llDecide([llWaits(1, Critical, 8, 6 * llMin)], [rest, normal])), [long(5)])
+
+@test("least loss: a spared borrower gives way to no one, but others that make room go at once")
+llSparesOthersGo()
+  val rest = scRun(llJob(9, Normal, 16), 0)
+  val old = llRun(5, Normal, 8, 10 * llMin)
+  val young = llRun(6, Normal, 8, llMin)
+  assertEq(llStopped(llDecide([llWaits(1, Normal, 8, 12 * llMin)], [rest, old, young])), [long(6)])
+  // the young one's going is not enough: it is not stopped for nothing
+  assertEq(llDecide([llWaits(1, Normal, 12, 12 * llMin)], [rest, old, young]), [])
+
+@test("least loss: the reserving owner's job spares no other owner's borrower")
+llReservationSparesNone()
+  val rest = scRun(llJob(9, Normal, 24, owner = "rel"), 0)
+  val b = llRun(5, Normal, 8, 10 * llMin, owner = "dev")
+  val rel = Some(sched.Reservation("rel", llNow - 60 * llMin))
+  val head = llWaits(1, Normal, 8, llMin, owner = "rel")
+  assertEq(llStopped(llDecide([head], [rest, b], rel)), [long(5)])
+
+@test("least loss: a job that waits only for borrowers it spares says for which, and for how long")
+llSparingWhy()
+  val rest = scRun(llJob(9, Normal, 24), 0)
+  val b = llRun(5, Normal, 8, 10 * llMin)
+  val head = llWaits(1, Normal, 8, 20 * llMin)
+  val spared = sched.sparing(head, [rest, b], [], scCalm(), scCfg, llNow)
+  assertEq(daemon.sparingWhy(spared, scCfg), "; lets #5 finish until it has waited 30m")
+  // nothing where it would not fit without them either, or has waited its time
+  assertEq(sched.sparing(llWaits(1, Normal, 20, 20 * llMin), [rest, b], [], scCalm(), scCfg, llNow), [])
+  assertEq(sched.sparing(llWaits(1, Normal, 8, 40 * llMin), [rest, b], [], scCalm(), scCfg, llNow), [])
+  assertEq(daemon.sparingWhy([], scCfg), "")
+
+@test("least loss: a waiting job gets its room within its bound, whatever keeps borrowing behind it")
+llBounded()
+  // 24G is held for good; an 8G job waits, and new 4G borrowers keep taking what is left
+  val bound = sched.SpareWaitMs
+  for level in [Normal, Urgent]
+    val head = llJob(1, level, 8)
+    var running = [scRun(llJob(9, Normal, 20), 0), scRun(llJob(8, Normal, 6), 0, borrower = true)]
+    var next: long = 100
+    var now: long = 1000
+    var begun: long = -1
+    while begun < 0
+      assert(now <= bound + 10 * llSec, s"still waiting after $now")
+      val actions = sched.decide([head, llJob(next, Normal, 4, since = now)], running, [], scCalm(), scCfg, now)
+      for a in actions
+        a match
+          Start(id, borrower) ->
+            if id == 1 then begun = now
+            running = running ++ [scRun(llJob(id, Normal, 4), now, borrower = borrower)]
+            next += 1
+          Preempt(id, _) -> running = running.filter(r -> r.job.id != id)
+          _ -> ()
+      now += 2000
+
+// ---- being stopped puts no job behind one of a lower level ----
+
+@test("least loss: the reported case, small normal jobs stopped once start before a low job while urgent jobs wait")
+llReportedCase()
+  // several urgent jobs wait, together more than the budget; the largest is 14G
+  val before = scRun(llJob(9, Urgent, 20), 0)
+  val waiting = [llWaits(1, Urgent, 14, llMin), llWaits(2, Urgent, 14, llMin), llWaits(3, Urgent, 13, llMin)]
+  val a = llJob(20, Normal, 1, since = llNow - llMin, stops = 1)
+  val b = llJob(21, Normal, 2, since = llNow - llMin, stops = 1)
+  val low = llJob(19, Low, 3, since = llNow - llMin)
+  assertEq(llDecide(waiting ++ [a, b, low], [before]), [Start(20, true), Start(21, true), Start(19, true)])
+
+@test("least loss: a job stopped before that fits but is held back is passed by no job of a lower level")
+llNoLowerPasses()
+  // 26G is waited for, so 6G is left: 8G stopped once is held back though 12G is free now
+  val before = scRun(llJob(9, Normal, 20), 0)
+  val head = llWaits(1, Urgent, 26, llMin)
+  val held = llJob(2, Normal, 8, since = llNow - llMin, stops = 1)
+  val low = llJob(3, Low, 2, since = llNow - llMin)
+  assertEq(llDecide([head, held, low], [before]), [])
+  // a smaller one of its own level may still borrow what is left
+  assertEq(llDecide([head, held, llJob(4, Normal, 2, since = llNow - llMin)], [before]), [Start(4, true)])
+  // one that does not fit now holds no one back: the low job takes room it could not use
+  val big = llJob(2, Normal, 13, since = llNow - llMin, stops = 1)
+  assertEq(llDecide([head, big, low], [before]), [Start(3, true)])
