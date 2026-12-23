@@ -442,6 +442,7 @@ revealsOnly(Home) = true
 revealsOnly(End) = true
 revealsOnly(Enter) = true
 revealsOnly(Char('l')) = true
+revealsOnly(Char('+')) = true
 revealsOnly(_) = false
 
 // How many pages of earlier jobs one key looks through for a job that the filter typed matches.
@@ -472,8 +473,10 @@ class App(val sock: string)
   // The dialog that asks for it, while it is open, and what Escape there puts back.
   private var typing: Option[TextDialog] = None
   private var behind: Behind = Behind("", None, true, 0)
-  // The help, the kill dialog or the filter's, while one is open.
+  // The help, the kill dialog, the filter's or the one that adds time, while one is open.
   val modals: ModalStack = ModalStack()
+  // The dialog that adds time to a deadline, while it is open.
+  private var adding: Option[AddTime] = None
   // The job the kill dialog asks about, the dialog, and its answer once given (None until then).
   var confirming: Option[JobInfo] = None
   private var dialog: Option[Confirm] = None
@@ -617,7 +620,8 @@ class App(val sock: string)
     logOf.isDefined or not modals.isEmpty() or lastKeyAt.exists(t -> now - t < hideAfter)
 
   // Whether the help is showing.
-  helpShown() -> bool = confirming.isEmpty and typing.isEmpty and not modals.isEmpty()
+  helpShown() -> bool =
+    confirming.isEmpty and typing.isEmpty and adding.isEmpty and not modals.isEmpty()
 
   // The highlight has hidden at `now`. A list scrolled down by then goes back to the top with the
   // first line selected and following the newest jobs, so the selection is not left on a row out of
@@ -637,13 +641,24 @@ class App(val sock: string)
       val hidden = not highlighted(now)
       lastKeyAt = Some(now)
       message = ""
-      if hidden and revealsOnly(k) then return Stay
-    if typing.isDefined
-      // the dialog takes every key but Ctrl-C, which ends top as a stop does; a resize redraws it
+      if hidden and revealsOnly(k)
+        // what `+` does is not undone by another key, so it is never done to a job not shown as chosen
+        if k == Char('+')
+          for j in selected().toList
+            message = s"+ again adds ${lengthText(PlusMs)} to job ${j.id}"
+        return Stay
+    if typing.isDefined or adding.isDefined
+      // a dialog with a line of text takes every key but Ctrl-C, which ends top as a stop does; a
+      // resize redraws it
       e match
         Stop(_) -> return Quit
         KeyPress(Char('c'), mods) if (mods & Ctrl) != 0 -> return Quit
         _ -> modals.handle(e)
+      // the one that adds time has closed: Enter with a time in it adds that, Escape nothing
+      if adding is Some(d) and modals.isEmpty()
+        adding = None
+        if d.added is Some(ms) then return addTime(lineOf(d.line.job).job, ms)
+        message = "no time added"
       return Stay
     if confirming is Some(j)
       // the dialog takes every key: y kills, n or Escape cancels, any other leaves it open; a
@@ -675,6 +690,8 @@ class App(val sock: string)
   key(Char('o')) = cycleOwner()
   key(Char('k')) = askKill()
   key(Char('p')) = holdOrPause()
+  key(Char('+')) = addAtOnce()
+  key(Char('d')) = askTime()
   key(Char('l')) = toggleLog()
   key(Enter) = toggleLog()
   key(Escape) = if logOf.isDefined then closeLog() elif text.nonEmpty then dropText() else Stay
@@ -806,8 +823,34 @@ class App(val sock: string)
     dialog = Some(d)
     modals.push(d)
 
-  // `j`'s line as the table lists it now, or as a running job's where it is not listed.
-  private lineOf(j: JobInfo) -> Line = shown.find(l -> l.job.id == j.id).getOrElse(Line(j, None))
+  // `j`'s line as the latest snapshot has it, whatever the filter; as `j` was where it is in none.
+  private lineOf(j: JobInfo) -> Line =
+    overview.map(
+      o -> lines(o, ShowAll)
+    ).getOrElse(shown).find(l -> l.job.id == j.id).getOrElse(Line(j, None))
+
+  // The selected job when time may be added to its deadline; otherwise the bottom line says why not.
+  private forTime() -> Option[JobInfo]
+    val j = selected()
+    message = j match
+      Some(j) -> noTimeFor(j).getOrElse("")
+      None -> "no job selected"
+    if message.isEmpty then j else None
+
+  // `+`: half an hour more for the selected job at once.
+  private addAtOnce() -> Action = forTime().map(j -> addTime(j, PlusMs)).getOrElse(Stay)
+
+  // `d`: the dialog that asks how much time to add to the selected job's deadline.
+  private askTime() -> Action
+    for j in forTime().toList
+      val d = AddTime(lineOf(j))
+      adding = Some(d)
+      modals.push(d.dialog())
+    Stay
+
+  // Asks the daemon to add `ms` to `j`'s deadline. Its refusal, if it gives one, is the bottom line.
+  private addTime(j: JobInfo, ms: long) -> Action =
+    Ask(Request.Amend(j.id, deadlineMs = ms, deadlineAdd = true), addedText(j, ms))
 
   // The kill dialog's answer: true to kill.
   private answer(yes: bool)
@@ -934,6 +977,9 @@ class App(val sock: string)
     for j in confirming.toList
       for d in dialog.toList
         d.details = killDetails(lineOf(j), since)
+    for d in adding.toList
+      d.line = lineOf(d.line.job)
+      d.since = since
     // the filter's dialog stands just above the bottom line, clear of the first jobs it leaves
     val h = minInt(FilterDialogHeight, maxInt(g.height - 1, 0))
     modals.draw(g, if typing.isDefined then Rect(0, g.height - 1 - h, g.width, h) else g.area())
@@ -1033,11 +1079,13 @@ class App(val sock: string)
     val hint = if noDaemon then "s starts one; q quits; looking again every second" else "q quits; looking again every second"
     g.text(0, 3, hint, Muted)
 
-  // The keys the bottom line names at `now`.
-  keysAt(now: long) -> Vector[(string, string)] = footerKeys
+  // The keys the bottom line names at `now` on a screen `width` columns wide.
+  keysAt(now: long, width: int) -> Vector[(string, string)] =
+    footerKeys.filter(k -> k.0 != TimeKey or width >= TimeKeyWidth)
 
   // The bottom line: the keys, the scroll position at the right end where it fits whole beside
-  // them, and the last message in the room between, cut to it.
+  // them, and the last message in the room between. A message too long for that room has the whole
+  // line until the next key, so what the daemon answered is read to its end.
   private drawFooter(g: Grid, now: long)
     if g.height < 1 then return
     val y = g.height - 1
@@ -1046,7 +1094,7 @@ class App(val sock: string)
     val x = g.keyHints(
       0,
       y,
-      keysAt(now),
+      keysAt(now, g.width),
       Style.plain().with(Bold),
       KeyStyle,
       line,
@@ -1060,7 +1108,11 @@ class App(val sock: string)
     ) <= g.width then g.width - textWidth(position) else g.width
     if right < g.width then g.text(right, y, position, Muted, line)
     val room = (if right < g.width then right - 1 else g.width) - x - 1
-    if message.nonEmpty and room > 0
+    if message.isEmpty then return
+    if textWidth(message) > room
+      g.fill(0, y, g.width, 1, Style.plain())
+      g.textIn(0, y, g.width, message, Style.fg(Yellow), clip = line)
+    else
       g.textIn(x + 1, y, room, message, Style.fg(Yellow), 1, line)
 
 // The kill dialog's rows for `l`, `since` milliseconds after the snapshot: its description, when it has
@@ -1069,11 +1121,17 @@ class App(val sock: string)
 // (`running for 25:00`, `borrowing for 3:00`).
 killDetails(l: Line, since: long) -> Vector[(string, string)]
   val j = l.job
+  val description: Vector[(string, string)] = if j.description.isEmpty then [] else [
+    ("description", j.description),
+  ]
+  description ++ [("command", j.argv.map(shortPath).mkString(" ")), ("state", stateText(l, since))]
+
+// `l`'s state as a dialog says it: the STATE column's words, with how long it has run for one that
+// runs.
+stateText(l: Line, since: long) -> string
   val (state, _) = stateOf(l)
-  val runs = j.state == "running" or j.state == "stopping"
-  val stateText = if runs then s"$state for ${clock(elapsedOf(l, since))}" else state
-  val description: Vector[(string, string)] = if j.description.isEmpty then [] else [("description", j.description)]
-  description ++ [("command", j.argv.map(shortPath).mkString(" ")), ("state", stateText)]
+  val runs = l.job.state == "running" or l.job.state == "stopping"
+  if runs then s"$state for ${clock(elapsedOf(l, since))}" else state
 
 // A path of more than two parts as `…/` and its last two (`…/train/train373.zsh`); any other word as
 // it is.
@@ -1123,12 +1181,17 @@ val WordGap: int = 3
 // The width of the log pane header's descriptions (`kind`, `command`) and the space after them.
 val LogHeadWidth: string = "command "
 
+// The key that asks for time to add to a deadline, and the narrowest screen whose bottom line names it.
+val TimeKey: string = "d"
+val TimeKeyWidth: int = 100
+
 // The keys the bottom line names, each with its word.
 val footerKeys: Vector[(string, string)] = [
   ("h", "Help "),
   ("Enter", "Log "),
   ("k", "Kill "),
   ("p", "Hold "),
+  (TimeKey, "Time "),
   ("f", "Filter "),
   ("o", "Owner "),
   ("/", "Match "),
@@ -1141,12 +1204,12 @@ val helpLines: Vector[string] = [
   "                (after 5 seconds without a key the highlight hides; the first",
   "                such key or Enter only shows it again, on the same job)",
   "                Down or PgDn on the last job loads earlier ones from the",
-  "                event log; End goes to the very oldest; the bottom line",
-  "                says which jobs show, `jobs 41–60 of 1,234`",
+  "                event log; End goes to the oldest; the bottom line says which",
   "Enter  l        the selected job's log, following its end",
   "                (open: PgUp PgDn Home End scroll it, Esc closes)",
   "k               kill the selected job: a dialog asks, y kills, n or Esc doesn't",
   "p               hold a queued job, or release a held one (p again undoes it)",
+  "+  d            add 30 minutes to the job's deadline; d asks how much to add",
   "f  o            all, running, queued or finished jobs; o: one owner's, then all",
   "/  F4           type a filter: only jobs with every word of it in their",
   "                number, owner, kind, level, state, description or command;",

@@ -269,6 +269,52 @@ topSessionXterm()
 topSessionScreen()
   session("screen")
 
+@test(
+  "top adds time to a running job's deadline: + at once, d as much as is typed; a quick job's refusal is the daemon's words"
+)
+topAddsTime()
+  if process.os() != MacOS then return
+  val home = newHome()
+  defer cleanUp(home)
+  assertEq(m(home, "run", "--", "true").code, 0)
+  val id = submitted(home, "--deadline", "2h", "--", "sleep", "300")
+  assert(runningSoon(home, id))
+  // the first + only shows the hidden highlight; a filter is typed and dropped again, and another
+  // typed after F4, whose text would follow the first's had Escape left it; q ends top once the
+  // terminal has been resized
+  val keys = ["+", "+"]
+    ++ ["/", "t", "e", "\\r", "\\033"]
+    ++ ["\\033OS", "s", "l", "e", "e", "p", "\\r"]
+    ++ ["d", "4", "5", "m", "\\r"]
+  val feed = "sleep 2.5; "
+    + keys.map(k -> s"printf '$k'; sleep 0.4").mkString("; ")
+    + s"; sleep 1; touch $home/resize; sleep 2; printf q; sleep 1"
+  val inner = "stty cols 100 rows 24; \"$M\" top; echo STATUS=$?; stty -a"
+  val resize = s"(until [ -e $home/resize ]; do sleep 0.1; done; stty cols 160 rows 30 < /dev/tty) & "
+  val raw = ptyIn(home, "xterm-256color", feed, resize + inner)
+  val shown = plainText(raw)
+  assert(shown.contains("STATUS=0") and restored(raw), shown)
+  assert(shown.contains("Filter jobs"), shown)
+  assert(shown.contains(s"Add time to job $id's deadline"), shown)
+  assertEq(jobOf(home, id).deadlineMs, long(195 * 60000))
+  val screen = lastFullFrame(raw, 160, 30)
+  val text = screen.mkString("\n")
+  assert(screen(0).endsWith("filter: sleep  1 of 2 jobs"), text)
+  assert(screen.exists(r -> r.contains("running") and r.contains("sleep 300")), text)
+  assert(screen(29).startsWith("hHelp EnterLog kKill pHold dTime fFilter oOwner /Match qQuit"), text)
+  assertEq(m(home, "kill", id.toString()).code, 0)
+  val quick = submitted(home, "--quick", "--", "sleep", "100")
+  assert(runningSoon(home, quick))
+  val refusal = plainText(
+    ptyIn(
+      home,
+      "xterm-256color",
+      "sleep 2.5; printf +; sleep 0.4; printf +; sleep 1; printf q; sleep 1",
+      inner,
+    )
+  )
+  assert(refusal.contains("is a quick job, stopped at 2m00s"), refusal)
+
 // top sent `sig` once it has drawn, under `term`: everything the pty showed.
 stoppedBy(sig: string, term: string) -> string
   val home = newHome()

@@ -1101,6 +1101,10 @@ What makes the CLI good over ssh:
     End forms); PgUp/PgDn as `ESC [ 5~` and `ESC [ 6~`.
   - A lone ESC is recognised after 50ms, matching tmux's `escape-time`. Every action also has a
     plain-letter key; no mouse, function key or Alt chord is required.
+  - `+` adds 30 minutes to the selected job's deadline and `d` asks how much to add: both send
+    `amend <id> --deadline +<t>`. No key takes time away, so a slip never ends a job. The daemon
+    refuses a new deadline for a job already being stopped, unless it is preempted or evicted and
+    will run again.
   - Colour is 16- or 256-colour, never 24-bit-only, and readable under `TERM=screen` or
     `tmux-256color`.
 - **Disconnects** never touch jobs (I10). `run` is submit plus wait; `wait <id>` resumes.

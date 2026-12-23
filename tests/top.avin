@@ -6,7 +6,7 @@ import avin.fs
 import dev.avinlang.marshal.cli
 import dev.avinlang.marshal.protocol.{JobView, NominationView, ReservationView, StatusView, Request}
 import dev.avinlang.marshal.top
-import dev.avinlang.marshal.top.{App, Ask, KillJob, Overview, Page, Quit, Stay}
+import dev.avinlang.marshal.top.{Action, App, Ask, KillJob, Overview, Page, Quit, Stay}
 
 import dev.avinlang.tui.{
   Backspace, Char, Ctrl, Delete, Down, End, Enter, Escape, F, Grid, Home, Key, KeyPress, Left,
@@ -149,6 +149,231 @@ killKey()
   assertEq(app.handle(KeyPress(Char('k'), 0)), Stay)
   val _ = drawn(app)
   assertEq(app.handle(KeyPress(Char('y'), 0)), KillJob(1))
+
+// A job running for `ran` minutes of a deadline of `deadline` minutes.
+timed(id: long, ran: long, deadline: long) -> JobView =
+  tj(id, "running") with {
+    elapsedMs = ran * 60000,
+    deadlineMs = deadline * 60000,
+    description = "unit tests",
+  }
+
+// top showing `jobs`, drawn once, with the highlight on the first.
+showing(jobs: Vector[JobView]) -> App
+  val app = withOverview(top.overviewOf(jobs, st()))
+  app.touch(0)
+  val _ = drawn(app)
+  app
+
+pressed(app: App, keys: string) -> Action = keys.chars.foldLeft(
+  Stay,
+  (_, c) -> app.handle(KeyPress(Char(c), 0)),
+)
+
+// Checks that `a` asks to add `minutes` to job `id`'s deadline, and nothing else, and says `said`.
+asksFor(a: Action, id: long, minutes: long, said: string) = a match
+  Ask(Request.Amend(job, level, mem, ms, add, description, after, _, quick, _), text) ->
+    assertEq((job, ms, add, text), (id, minutes * 60000, true, said))
+    assertEq((level, mem, description, after, quick), ("", long(-1), None, None, false))
+  other -> fail(s"not a deadline amended: $other")
+
+@test(
+  "top: + adds 30 minutes to the selected job's deadline, each press another 30; - does nothing"
+)
+plusKey()
+  val app = showing([timed(1234, 72, 120)])
+  asksFor(pressed(app, "+"), 1234, 30, "deadline of 1234: 2h → 2h30m")
+  app.update(top.overviewOf([timed(1234, 72, 150)], st()))
+  asksFor(pressed(app, "+"), 1234, 30, "deadline of 1234: 2h30m → 3h")
+  assertEq(pressed(app, "-"), Stay)
+  assertEq(app.message, "")
+
+@test("top: + for a queued job, whose highlight a key has moved to")
+plusQueued()
+  val app = showing([timed(1, 1, 60), tj(2, "queued") with {deadlineMs = 2700000}])
+  val _ = app.handle(KeyPress(Down, 0))
+  asksFor(pressed(app, "+"), 2, 30, "deadline of 2: 45m → 1h15m")
+
+@test("top: + with the highlight hidden only shows it and says what a second press does")
+plusHidden()
+  val app = withOverview(top.overviewOf([timed(7, 1, 60)], st()))
+  val _ = drawn(app)
+  assertEq(pressed(app, "+"), Stay)
+  assertEq(app.message, "+ again adds 30m to job 7")
+  asksFor(pressed(app, "+"), 7, 30, "deadline of 7: 1h → 1h30m")
+
+@test("top: + and d on an ended job, a job with no deadline, and no job say why nothing is added")
+noTimeAdded()
+  for key in ["+", "d"]
+    for (jobs, why) in [
+      ([tj(5, "ended", outcome = "exit")], "job 5 has already ended"),
+      ([tj(6, "running")], "job 6 has no deadline to add time to"),
+      ([], "no job selected"),
+    ]
+      val app = showing(jobs)
+      assertEq(pressed(app, key), Stay)
+      assertEq(app.message, why)
+      assert(app.modals.isEmpty(), why)
+
+@test(
+  "top: d opens a dialog with the job, its run time, its deadline, and what it becomes as one types; Enter adds it"
+)
+timeDialog()
+  val app = showing([timed(1234, 72, 120)])
+  assertEq(pressed(app, "d"), Stay)
+  val opened = screen(drawn(app))
+  for words in [
+    "Add time to job 1234's deadline",
+    "unit tests",
+    "running for 1:12:00",
+    "2h, 48:00 left",
+  ]
+    assert(opened.contains(words), s"$words in $opened")
+  assertEq(pressed(app, "45"), Stay)
+  assert(screen(drawn(app)).contains("2h45m, 1:33:00 left"), screen(drawn(app)))
+  // the unit counts, and what was typed can be taken back
+  assertEq(pressed(app, "s"), Stay)
+  assert(screen(drawn(app)).contains("2h00m45s, 48:45 left"), screen(drawn(app)))
+  assertEq(app.handle(KeyPress(Backspace, 0)), Stay)
+  asksFor(app.handle(KeyPress(Enter, 0)), 1234, 45, "deadline of 1234: 2h → 2h45m")
+  assert(app.modals.isEmpty(), "closed")
+
+@test(
+  "top: the dialog takes 45, 45m, 2h and 90s, and a paste; other keys, q and k among them, do nothing"
+)
+timeDialogUnits()
+  for (typed, ms) in [
+    ("45", 2700000),
+    ("45m", 2700000),
+    ("2h", 7200000),
+    ("90s", 90000),
+    ("q+4k -5", 2700000),
+  ]
+    val app = showing([timed(1, 1, 60)])
+    val _ = pressed(app, "d")
+    assertEq(pressed(app, typed), Stay)
+    app.handle(KeyPress(Enter, 0)) match
+      Ask(Request.Amend(_, _, _, added, _, _, _, _, _, _), _) -> assertEq(added, long(ms))
+      other -> fail(s"$typed: $other")
+  val app = showing([timed(1, 1, 60)])
+  val _ = pressed(app, "d")
+  assertEq(app.handle(Paste("2h\n")), Stay)
+  asksFor(app.handle(KeyPress(Enter, 0)), 1, 120, "deadline of 1: 1h → 3h")
+
+@test(
+  "top: Enter on an empty field or no time leaves the dialog open; Escape closes it and adds nothing"
+)
+timeDialogRefuses()
+  val app = showing([timed(1, 1, 60)])
+  val _ = pressed(app, "d")
+  for typed in ["", "0", "m"]
+    assertEq(pressed(app, typed), Stay)
+    assertEq(app.handle(KeyPress(Enter, 0)), Stay)
+    assert(not app.modals.isEmpty(), s"open after `$typed`")
+  assert(screen(drawn(app)).contains("not a time"), screen(drawn(app)))
+  assertEq(app.handle(Resize(100, 20)), Stay)
+  assert(not app.modals.isEmpty(), "a resize leaves it open")
+  // Ctrl-H is Backspace on some terminals
+  for _ in 1..2 do assertEq(app.handle(KeyPress(Char('h'), Ctrl)), Stay)
+  assert(screen(drawn(app)).contains("type 45"), screen(drawn(app)))
+  assertEq(app.handle(KeyPress(Escape, 0)), Stay)
+  assert(app.modals.isEmpty(), "closed")
+  assertEq(app.message, "no time added")
+  assertEq(pressed(app, "q"), Quit)
+
+@test(
+  "top: the open dialog follows its job from one snapshot to the next, whatever the filter, and marks an amended deadline"
+)
+timeDialogFollows()
+  val app = showing([timed(1, 10, 60)])
+  // only running jobs are listed
+  val _ = pressed(app, "fd")
+  app.update(top.overviewOf([timed(1, 20, 90) with {deadlineFrom = "amended"}], st()))
+  val text = screen(drawn(app))
+  assert(
+    text.contains("running for 20:00") and text.contains("1h30m, 1:10:00 left (amended)"),
+    text,
+  )
+  // it ends while the dialog is open: that shows, and Enter leaves the answer to the daemon
+  app.update(top.overviewOf([timed(1, 21, 90) with {state = "ended", outcome = "exit"}], st()))
+  assert(screen(drawn(app)).contains("exit 0"), screen(drawn(app)))
+  assertEq(pressed(app, "5"), Stay)
+  asksFor(app.handle(KeyPress(Enter, 0)), 1, 5, "deadline of 1: 1h30m → 1h35m")
+
+@test("top: on a short screen the dialog keeps its field, what the deadline becomes, and its keys")
+timeDialogShort()
+  val app = showing([timed(1, 72, 120)])
+  val _ = pressed(app, "d45")
+  val text = screen(drawn(app, 60, 5))
+  for words in ["add", "becomes", "2h45m, 1:33:00 left", "Enter add  Esc cancel"]
+    assert(text.contains(words), s"$words in $text")
+
+@test("top: the time in the dialog is edited at its cursor, and Ctrl-C there ends top")
+timeDialogEdits()
+  val app = showing([timed(1, 1, 60)])
+  val _ = pressed(app, "d5m")
+  val _ = app.handle(KeyPress(Home, 0))
+  val _ = pressed(app, "4")
+  asksFor(app.handle(KeyPress(Enter, 0)), 1, 45, "deadline of 1: 1h → 1h45m")
+  val _ = pressed(app, "d")
+  assertEq(app.handle(KeyPress(Char('c'), Ctrl)), Quit)
+
+@test("top: a filter and the dialog that adds time work beside each other")
+timeWithFilter()
+  val app = showing([timed(1, 1, 60), timed(2, 1, 60) with {description = "docs"}])
+  val _ = pressed(app, "/docs")
+  val _ = app.handle(KeyPress(Enter, 0))
+  val _ = pressed(app, "d+/45")
+  assertEq(app.text, "docs")
+  assert(screen(drawn(app)).contains("Add time to job 2's deadline"), screen(drawn(app)))
+  asksFor(app.handle(KeyPress(Enter, 0)), 2, 45, "deadline of 2: 1h → 1h45m")
+  // in the filter's dialog the keys that add time are text
+  assertEq(pressed(app, "/+d"), Stay)
+  assertEq(app.text, "docs+d")
+
+@test("top: the bottom line names every key whole at 80 columns but d, and all of them at 100")
+bottomLineKeys()
+  val app = showing([timed(1, 1, 60)])
+  val narrow = drawn(app, 80, 12).rowText(11)
+  val wide = drawn(app, 100, 12).rowText(11)
+  for (key, word) in top.footerKeys
+    assert(wide.contains(key + word.trim), wide)
+    if key != top.TimeKey then assert(narrow.contains(key + word.trim), narrow)
+
+@test("top: a deadline is written with no part that is nothing")
+lengthTexts()
+  for (ms, text) in [
+    (7200000, "2h"),
+    (9000000, "2h30m"),
+    (7500000, "2h05m"),
+    (2700000, "45m"),
+    (90000, "1m30s"),
+    (45000, "45s"),
+    (3737000, "1h02m17s"),
+    (3605000, "1h00m05s"),
+    (0, "0s"),
+  ] do assertEq(top.lengthText(long(ms)), text)
+
+@test(
+  "top: a message too long for the room beside the keys has the whole bottom line until the next key"
+)
+longMessage()
+  val app = showing([timed(1, 1, 60)])
+  app.message = "job 1 is already being stopped (timeout): a new deadline comes too late"
+  val g = drawn(app, 80, 12)
+  assertEq(g.rowText(11).trim, app.message)
+  val _ = app.handle(KeyPress(Down, 0))
+  assert(drawn(app, 80, 12).rowText(11).startsWith("hHelp"), "the keys are back")
+
+@test("top: the bottom line names d from 100 columns, and the help names + and d at every width")
+timeKeysNamed()
+  val app = showing([timed(1, 1, 60)])
+  assert(drawn(app, 100, 12).rowText(11).contains("dTime"), drawn(app, 100, 12).rowText(11))
+  assert(not drawn(app, 80, 12).rowText(11).contains("dTime"), drawn(app, 80, 12).rowText(11))
+  val named = top.helpLines.filter(l -> l.startsWith("+  d "))
+  assertEq(named.length, 1)
+  // whole in the help's box at 80 columns: a border and a blank column at each side
+  assert(named(0).charCount <= 76, named(0))
 
 @test("top: an ended job is not killed")
 killEnded()
@@ -565,7 +790,8 @@ filterHistoryFromNothing()
 filterHelp()
   val help = top.helpLines.mkString("\n")
   assert(help.contains("/  F4"), help)
-  assert(cli.commandHelp("top").get.contains(help), "top --help")
+  val said = cli.commandHelp("top").get
+  for l in top.helpLines do assert(said.contains(l), s"top --help: $l")
   // whole on a screen of 80 columns, inside the help's border
   val from = top.helpLines.indexWhere(l -> l.startsWith("/  F4"))
   for l in top.helpLines.slice(from, from + 4) do assert(l.charCount <= 77, l)
