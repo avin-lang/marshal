@@ -174,7 +174,12 @@ data Config(
     memFloor: long = 2147483648,
     killFloor: long = 1073741824,
     cpuLimit: long = 0,
-    poolPercent: long = PoolPercent
+    poolPercent: long = PoolPercent,
+    spareRun: long = 0,
+    spareWait: long = 0,
+    spareHigher: bool = false,
+    mode: int = 2,
+    weigh: bool = true
 )
 
 // The share `pooled` keeps of the untouched holds beyond the largest, in percent (design 3.3a).
@@ -332,6 +337,13 @@ roomBeside(running: Vector[Running], reading: Reading, cfg: Config, ahead: long)
   val again = running.filter(r -> r.borrower and r.job.noBorrow and not r.stopping and not r.outside)
   roomWithout(running, reading, cfg) - ahead - again.map(r -> held(r)).sum
 
+// The room a job stopped `MaxStops` times may take beside the waiting jobs ahead of it.
+roomAside(running: Vector[Running], reading: Reading, cfg: Config, most: long, all: bool = false) -> long
+  val again = running.filter(
+    r -> (if all then r.job.noBorrow else r.job.stops >= MaxStops) and not r.stopping and not r.outside
+  )
+  roomWithout(running, reading, cfg) - most - again.map(r -> held(r)).sum
+
 // Whether `j` sits out `reservation`: stopped `MaxStops` times, it may not borrow, and another owner's
 // job starts only as a borrower while the window stands, so it starts after the window and, until
 // then, neither preempts nor holds back any job (it is passed over as if not there).
@@ -458,49 +470,89 @@ fitSlack(resv: long) -> long = larger(FitSlackMin, resv / FitSlackPart)
 val FitSlackMin: long = 1024 * 1024 * 1024
 val FitSlackPart: long = 20
 
-// The order preemption victims are taken in: lowest level first, then newest start first.
+// The order a pass lists the victims it takes in: lowest level first, then newest start first.
 victimOrder(a: Running, b: Running) -> int
   if a.job.level != b.job.level then return rank(a.job.level) - rank(b.job.level)
   if a.startedAt != b.startedAt then return if a.startedAt > b.startedAt then -1 else 1
   if a.job.seq > b.job.seq then -1 else if a.job.seq < b.job.seq then 1 else 0
 
-// The running jobs to preempt so that `j` fits, or none (empty) when it needs none or none would do.
-// Jobs already stopping count as gone: they are on their way out, so while they stop `j` asks for no
-// more victims when their going makes it fit. The set is a prefix of the jobs preemptible by `j` in
-// `victimOrder`, the shortest that makes `j` fit; then, in reverse, each victim whose survival still
-// lets `j` fit is spared. Since the fit is monotone in what is gone, no victim left in the set could
-// survive with `j` still fitting.
+// What stopping a running job costs beside the work it throws away: the grace it may take to end.
+val StopCostMs: long = 15000
+
+// What stopping running job `r` at `now` loses: the time it has run since it started, all of it work
+// to do again, and `StopCostMs`, once more for each time it was stopped before (`stops`), so that a
+// job stopped already is the likelier to finish its next run. How long it has run is a fact; how long
+// it has left is not asked (design I5).
+stopLoss(r: Running, now: long) -> long = (larger(0, now - r.startedAt) + StopCostMs) * (long(r.job.stops) + 1)
+
+// How many choices `leastLoss` tries at most for one level's jobs, so that a pass stays short however
+// many borrowers run. It tries sparing the costliest first, so what it has by then is already good.
+val VictimTries: int = 1000
+
+// The members of `group` to stop, losing the least (`stopLoss`, summed) with `enough` true of their
+// ids. `enough` is true of the whole group, and of any set that holds one it is true of; so the set
+// found holds none that could be spared.
+private leastLoss(group: Vector[Running], now: long, enough: (Vector[long]) -> bool) -> Vector[Running]
+  val costly = group.sortWith(
+    (a, b) -> if stopLoss(a, now) > stopLoss(b, now) then -1
+      else if stopLoss(a, now) < stopLoss(b, now) then 1
+      else victimOrder(b, a)
+  )
+  var best = costly
+  var bestLoss = costly.map(r -> stopLoss(r, now)).sum
+  var tries = 0
+  // decides the jobs from the `i`th on, those in `taken` being stopped at a loss of `loss`
+  choose(i: int, taken: Vector[Running], loss: long) -> unit
+    if loss >= bestLoss then return
+    if i == costly.length
+      best = taken
+      bestLoss = loss
+      return
+    if tries >= VictimTries then return
+    tries = tries + 1
+    if enough((taken ++ costly.drop(i + 1)).map(r -> r.job.id)) then choose(i + 1, taken, loss)
+    choose(i + 1, taken ++ [costly(i)], loss + stopLoss(costly(i), now))
+  choose(0, [], 0)
+  best
+
+// Whether waiting job `j` leaves running job `r` alone for now.
+spared(r: Running, j: Job, now: long, cfg: Config) -> bool =
+  (r.job.level == j.level or cfg.spareHigher) and now - r.startedAt >= cfg.spareRun
+    and now - j.eligibleSince < cfg.spareWait
+
+// The running jobs to preempt at `now` so that `j` fits, or none (empty) when it needs none or none
+// would do. Jobs already stopping count as gone: they are on their way out, so while they stop `j`
+// asks for no more victims when their going makes it fit. Of the jobs preemptible by `j` it stops as
+// little as it can of the highest level first, then of the next (a lower level's jobs all go before
+// one of a higher), and within a level those that lose the least (`leastLoss`). Since the fit is
+// monotone in what is gone, no victim could survive with `j` still fitting.
 minimalVictims(
     j: Job,
     running: Vector[Running],
     nominated: Vector[Nomination],
     reading: Reading,
     cfg: Config,
+    now: long,
     reservation: Option[Reservation] = None,
     startedNow: Vector[long] = []
 ) -> Vector[Running]
   val stopping = running.filter(r -> r.stopping).map(r -> r.job.id)
-  if fits(j, running, stopping, nominated, reading, cfg) then return []
+  val enough = (gone: Vector[long]) -> fits(j, running, stopping ++ gone, nominated, reading, cfg)
+  if enough([]) then return []
   // a job the same pass started is never a victim: starting it to stop it is only churn
   val candidates = running.filter(
-    r -> not r.stopping and not r.outside and not startedNow.contains(r.job.id) and preemptibleUnder(r, j, reservation)
-  ).sortWith(victimOrder)
-  var k = 1
-  while k <= candidates.length and not fits(
-    j,
-    running,
-    stopping ++ candidates.take(k).map(r -> r.job.id),
-    nominated,
-    reading,
-    cfg
+    r -> not r.stopping and not r.outside and not startedNow.contains(r.job.id)
+      and preemptibleUnder(r, j, reservation) and not spared(r, j, now, cfg)
   )
-    k = k + 1
-  if k > candidates.length then return []
-  var kept = candidates.take(k).map(r -> r.job.id)
-  for v in candidates.take(k).reverse
-    val without = kept.filter(id -> id != v.job.id)
-    if fits(j, running, stopping ++ without, nominated, reading, cfg) then kept = without
-  candidates.take(k).filter(r -> kept.contains(r.job.id))
+  if candidates.isEmpty or not enough(candidates.map(r -> r.job.id)) then return []
+  var victims = candidates
+  for level in [Critical, Urgent, Normal, Low]
+    val group = victims.filter(r -> r.job.level == level)
+    if group.nonEmpty
+      val rest = victims.filter(r -> r.job.level != level)
+      val ids = rest.map(r -> r.job.id)
+      victims = rest ++ leastLoss(group, now, gone -> enough(ids ++ gone))
+  victims.sortWith(victimOrder)
 
 // Whether the machine is in danger, so that marshal's own jobs are evicted (design 3.5): critical
 // pressure, free memory below `killFloor`, or warn pressure with free memory below `memFloor`.
@@ -613,6 +665,9 @@ decide(
   // what every eligible job passed over earlier in the pass that could fit with marshal's work gone
   // is charged: the room a job stopped before leaves them (`roomBeside`)
   var aheadNeed: long = 0
+  var aheadMost: long = 0
+  var exclusiveAhead = false
+  var barred = false
   // some eligible job ahead is held by the CPU check: only the first such may keep a nomination
   var cpuAhead = false
   // the one job whose nomination stands after this pass
@@ -626,9 +681,30 @@ decide(
     val standing = nearFit(j, live, reading, cfg) and not sitsOut(j, reservation)
     // a job preempted or evicted before borrows only where every job that could preempt it fits
     // beside it
-    if j.noBorrow and borrowing and not reborrows(j, preemptorWaits, roomBeside(live, reading, cfg, aheadNeed), cfg)
+    var atBound = false
+    if cfg.mode == 2
+      if borrowing and (j.noBorrow or barred)
+        if sitsOut(j, reservation) then continue
+        val tight = charge(j, cfg) > roomAside(live, reading, cfg, aheadMost, true)
+        if tight or (j.stops >= MaxStops and exclusiveAhead)
+          if tight then barred = true
+          if standing
+            if j.exclusive then exclusiveAhead = true else aheadMost = larger(aheadMost, charge(j, cfg))
+          continue
+        atBound = j.stops >= MaxStops
+    elif cfg.mode == 1
+      if j.stops >= MaxStops and borrowing
+        if sitsOut(j, reservation) or charge(j, cfg) > roomAside(live, reading, cfg, aheadMost)
+          if standing
+            aheadNeed = aheadNeed + charge(j, cfg)
+            aheadMost = larger(aheadMost, charge(j, cfg))
+          continue
+        atBound = true
+    elif j.noBorrow and borrowing and not reborrows(j, preemptorWaits, roomBeside(live, reading, cfg, aheadNeed), cfg)
       if standing then aheadNeed = aheadNeed + charge(j, cfg)
       continue
+    if standing and (cpuHeld(j, live, cfg) or not fits(j, live, [], noms, reading, cfg))
+      if j.exclusive and cfg.mode == 2 then exclusiveAhead = true else aheadMost = larger(aheadMost, charge(j, cfg))
     // the soft CPU check holds every normal and low job alike, so none after it starts either; it
     // preempts nothing and nominates nothing, and a room already nominated for it stands as long as
     // it would for a job blocked by memory, so that it starts first once cores free up
@@ -647,10 +723,10 @@ decide(
       if j.quietGate
         out += AwaitQuiet(j.id)
         break
-      out += Start(j.id, borrowing)
+      out += Start(j.id, borrowing and not atBound)
       startedNow += j.id
       // counted at its learned cores (or the whole limit) until measured: the CPU check's bound
-      live = live ++ [Running(j, now, 0, borrowing, false, false, 0, Fixed, j.cores)]
+      live = live ++ [Running(j, now, 0, borrowing and not atBound,false, false, 0, Fixed, j.cores)]
       noms = noms.filter(n -> n.id != j.id)
       continue
     if blockedAhead
@@ -671,7 +747,7 @@ decide(
       preemptorWaits = true
       aheadNeed = aheadNeed + charge(j, cfg)
       continue
-    val victims = minimalVictims(j, live, noms, reading, cfg, reservation, startedNow.toVector)
+    val victims = minimalVictims(j, live, noms, reading, cfg, now, reservation, startedNow.toVector)
     if victims.nonEmpty
       for v in victims do out += Preempt(v.job.id, j.id)
       // The nomination is the room `j` takes when it starts, not the memory its victims hold. Once
