@@ -137,14 +137,16 @@ waitsForOwner(
 // The terms waiting job `j` is judged on: `room`, what it must leave free (the rooms nominated for other
 // jobs, and `kept` bytes a share keeps from it); `limits`, what it could ever fit in; `borrows`, whether
 // it starts as a borrower though no job waits ahead of it; `past`, whether it is larger than all a share
-// leaves (`pastRest`); and `claim`, the reservation it may stop other owners' borrowers by.
+// leaves (`pastRest`); `claim`, the reservation it may stop other owners' borrowers by; and `beside`, the
+// reservation for a share that it is another owner's job beside.
 data Terms(
     room: Vector[Nomination],
     kept: long,
     limits: Config,
     borrows: bool,
     past: bool,
-    claim: Option[Reservation]
+    claim: Option[Reservation],
+    beside: Option[Reservation] = None
 )
 
 // The terms of `j` in a pass that takes the jobs `first` first (`takenFirst`), of which those `waiting`
@@ -169,8 +171,33 @@ termsOf(
     val onlyLent = past or j.exclusive
     val lent = onlyLent or (not goes(room(false)) and goes(room(true)))
     val kept = room(lent)
-    Terms(roomFor(nominated, kept), kept, if onlyLent then cfg else besideShare(v, cfg), lent, past, None)
+    Terms(roomFor(nominated, kept), kept, if onlyLent then cfg else besideShare(v, cfg), lent, past, None, Some(v))
   _ -> Terms(nominated, 0, cfg, reservation.exists(v -> j.owner != v.owner), false, reservation)
+
+// The jobs to stop so that `j` fits on its `terms` (`minimalVictims`). Beside a share, stopping one of
+// the owner's own borrowers gives the share back its room, which is then kept from `j`: where `j` would
+// not fit without that room, none of the owner's jobs is stopped for it.
+victimsOn(
+    terms: Terms,
+    j: Job,
+    waiting: Vector[Job],
+    running: Vector[Running],
+    nominated: Vector[Nomination],
+    reading: Reading,
+    cfg: Config,
+    now: long,
+    startedNow: Vector[long]
+) -> Vector[Running]
+  val found = minimalVictims(j, running, terms.room, reading, cfg, now, terms.claim, startedNow)
+  val v = terms.beside match
+    Some(x) if found.exists(r -> r.job.owner == x.owner) -> x
+    _ -> return found
+  val gone = running.filter(r -> r.stopping).map(r -> r.job.id) ++ found.map(r -> r.job.id)
+  val left = running.filter(r -> not gone.contains(r.job.id))
+  val kept = keptFrom(j, v, false, waiting, nominated, left, reading, cfg)
+  if fits(j, running, gone, roomFor(nominated, kept), reading, cfg) then return found
+  val own = running.filter(r -> r.job.owner == v.owner).map(r -> r.job.id)
+  minimalVictims(j, running, terms.room, reading, cfg, now, terms.claim, startedNow ++ own)
 
 // Whether running job `r` is a borrower that any job of the owner of `v` may stop: another owner's,
 // started inside the window.

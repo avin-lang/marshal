@@ -143,6 +143,18 @@ rsBlockedInRest()
     [Nominate(4, 12 * scG)]
   )
 
+@test("reserve share: another owner's job stops the owner's borrower only where it fits without the room that gives the share back")
+rsOwnersBorrower()
+  // the owner's 8G job started as a borrower, over the share then; it is what the share holds now
+  val own = scRun(rsJob(7, Low, 8, "rel"), 95, borrower = true)
+  val c = scRun(rsJob(8, Normal, 16, "c"), 60)
+  // 8G is free, 4G of it the share's: the owner's job gone, 12G would be kept, and 4G left for 8G
+  val j = rsJob(1, Urgent, 9, "a", since = 90)
+  assertEq(rsDecide([j], [own, c]), [])
+  // with 20G of the owner's running besides, its share stays full without the borrower
+  val more = scRun(rsJob(9, Normal, 20, "rel"), 60)
+  assertEq(rsDecide([j], [own, more]), [Preempt(7, 1), Nominate(1, 9 * scG)])
+
 @test("reserve share property: with the owner using its whole share, the others are scheduled as with no reservation")
 rsPropertyRest()
   val rng = Random(20261223)
@@ -152,10 +164,10 @@ rsPropertyRest()
   for step in 0 ..< 3000
     val full = scRun(rsJob(1, Normal, 12, "rel"), 60)
     val running = (0 ..< rng.nextInt(4)).map(i ->
-      val j = rsJob(10 + i, levels(rng.nextInt(5)), sizes(rng.nextInt(4)), "b")
-      scRun(j, 60 + rng.nextInt(40), borrower = rng.nextInt(2) == 0)).toVector
+      val j = rsJob(long(10 + i), levels(rng.nextInt(5)), sizes(rng.nextInt(4)), "b")
+      scRun(j, 60 + rng.nextLong(40),borrower = rng.nextInt(2) == 0)).toVector
     val jobs = (0 ..< rng.nextInt(6)).map(i ->
-      rsJob(20 + i, levels(rng.nextInt(5)), sizes(rng.nextInt(8)), "a", since = 50 + rng.nextInt(50))).toVector
+      rsJob(long(20 + i), levels(rng.nextInt(5)), sizes(rng.nextInt(8)), "a", since = 50 + rng.nextLong(50))).toVector
     val shared = rsDecide(jobs, [full] ++ running)
     val plain = sched.decide(jobs, [full] ++ running, [], scCalm(), scCfg, 100)
     assertEq(shared, plain, s"step $step")
@@ -178,13 +190,14 @@ rsPropertyShare()
   for step in 0 ..< 4000
     now += 1
     if rng.nextInt(2) == 0
-      jobs = jobs ++ [
-        Job(step + 1, step + 1, levels(rng.nextInt(5)), sizes(rng.nextInt(8)) * scG, now, owner = owners(rng.nextInt(3)))
-      ]
+      val id = long(step + 1)
+      val owner = owners(rng.nextInt(3))
+      jobs = jobs ++ [Job(id, id, levels(rng.nextInt(5)), sizes(rng.nextInt(8)) * scG, now, owner = owner)]
     elif running.nonEmpty
       val gone = running(rng.nextInt(running.length)).job.id
       running = running.filter(r -> r.job.id != gone and not r.stopping)
     var live = running
+    val taken = sched.takenFirst(jobs, running, scCalm(200), scCfg, rsShare(12))
     for a in sched.decide(jobs, running, noms, scCalm(200), scCfg, now, 0, rsShare(12))
       a match
         Start(id, borrower) ->
@@ -205,7 +218,18 @@ rsPropertyShare()
         sched.Unnominate(id) -> noms = noms.filter(n -> n.id != id)
         _ -> assert(false, s"step $step: $a")
     running = live
-    assert(noms.length <= 2, s"step $step: ${noms.length} nominations stand")  assert(normal > 200, s"only $normal normal starts")
+    assert(noms.length <= 2, s"step $step: ${noms.length} nominations stand")
+    // a job the share takes starts at once, or once jobs that are stopping have gone: every job here
+    // started inside the window, and none was stopped three times
+    val left = taken.filter(id -> jobs.exists(j -> j.id == id))
+    assert(left.isEmpty or running.exists(r -> r.stopping), s"step $step: ${left.mkString(", ")} wait in the share")
+    // the room nominated for another owner's job leaves the share free once the jobs stopping have gone
+    for n in noms
+      if jobs.exists(j -> j.id == n.id and j.owner != "rel")
+        val rest = running.filter(r -> not r.stopping)
+        val needs = sched.counted(rest, scCfg) + n.memory + sched.shareFree(v, rest, scCfg)
+        assert(needs <= scCfg.budget, s"step $step: job ${n.id} is nominated room of the share")
+  assert(normal > 200, s"only $normal normal starts")
   assert(preempted > 50, s"only $preempted preemptions")
 
 @test("reserve share WHY: the room kept is named, and a job larger than the rest says what it waits for")

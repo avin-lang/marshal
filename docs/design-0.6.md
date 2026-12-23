@@ -98,7 +98,7 @@ clock, and the e2e ones against a real daemon.
   already started again this way hold, and it starts only in what is left (`roomBeside`). Where it fits
   but is held back by this, no job of a lower level starts in that pass. A job is preempted at most
   `MaxStops` (3) times; after that it starts by the same rule as a non-borrower, and under another
-  owner's reservation it sits out the window (3.2).
+  owner's reservation only beside all of that owner's waiting jobs (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
   Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (5.2).
 - **I9 Deadlines.** A job still running at its deadline gets SIGTERM within one tick and SIGKILL
@@ -220,7 +220,7 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
   passable = low                                     // the level below which nothing starts (I7)
   for J in eligible jobs, by pass order:             // the reserving owner's first (3.4)
       borrowing = blockedAhead or (reservation and J.owner != its owner)
-      if borrowing and sitsOut(J): continue          // stopped MaxStops times, under a reservation
+      if waitsForOwner(J): continue                  // stopped MaxStops times, under a reservation
       refused = J.noBorrow and borrowing and aheadMost > 0 and charge(J) > roomBeside(aheadMost)
       if refused or J.level < passable:
           if refused and fits(J): passable = max(passable, J.level)
@@ -335,17 +335,27 @@ than it had before the change (557 minutes against 406).
 **The bound: `MaxStops` = 3.** Each preemption throws away the victim's run. Under a release
 reservation the owner submits job after job, so a long borrower could otherwise be killed each time
 a new one does not fit. After three stops (preemptions and evictions together) a job no longer
-borrows: under a reservation of another owner it sits out the window (`sched.sitsOut`), passed over
-as if not there. It preempts nothing and holds nothing back, since it could not start if it won the
-room. Three keeps the waste to at most three runs. The job still gets two retries of room the owner
-leaves idle. The owner dislikes killing work that has taken time, and once a job has been killed
-three times, waiting for the window to end is cheaper than a fourth kill. Outside a reservation it
-starts wherever a job stopped once would (`reborrows`), but as a non-borrower, so no fourth stop
-follows. Kept behind every blocked job instead, a long low-level job waited for hours. The cost: a
+borrows: it starts wherever a job stopped once would (`reborrows`), but as a non-borrower, so no fourth
+stop follows. Three keeps the waste to at most three runs.
+
+Under another owner's reservation for the whole machine, one more thing is asked of it, as the owner's
+jobs cannot stop it: **a job stopped three times starts once it fits with the room every waiting job of
+the owner needs still free, and is not stopped again** (`sched.waitsForOwner`). The room is judged with
+the borrowers the owner may stop gone. So with none of the owner's jobs waiting it starts wherever it
+fits, and the machine is not idle. And as none starts in the way of a waiting job of the owner, that job
+waits only for those already running when it came. They run side by side, so it waits no longer than one
+such job takes. The owner's waiting jobs are summed here, where `roomBeside` takes the largest:
+with the largest alone, such jobs could follow one another and keep the owner's second job waiting.
+While it waits so, the job is passed over as if not there, preempting nothing and holding nothing back.
+Before 0.6.21 it waited for the window to end: on 2026-12-23, an hour into a 12-hour reservation, 25 of
+77 waiting jobs were parked for the other 11 hours, with 29G of the machine available.
+
+Outside a reservation the job is not kept behind every blocked job, which held a long low-level job for
+hours. The cost: a
 waiting job J cannot take that room, so it may wait for one more of the jobs that were running before it
 to end; `roomBeside` keeps J's room beside all such jobs together. A held job's WHY names
-what it waits on: `preempted once; waits while #20167 (rel0201) waits`, or, at the bound,
-`preempted 3 times; reserved for rel0201` (WHY kind `preempted`).
+what it waits on: `preempted once; waits while #20167 (rel0201) waits`, or, under a reservation at the bound,
+`preempted 3 times; starts once it fits beside rel0201's 2 waiting jobs (31G)` (WHY kind `preempted`).
 
 ### 3.2a The soft CPU check
 
@@ -529,13 +539,25 @@ delay, as an enforced time limit does for backfill (section 2).
   one owner's work, such as a release. While it stands, every job of another owner that *starts*
   starts as a borrower: preemptible, marked so from its start, and shown as borrowing in `ls` and
   `top`. The reserving owner's jobs then preempt those borrowers as they would any other. So the
-  machine stays busy in the gaps between a release's jobs, and a release job never waits on another
-  owner's job. Jobs already running when the window opens are not borrowers and finish normally.
-  A job the owner's work preempted borrows again once none of the owner's jobs waits, at most
-  `MaxStops` times (3.2, I7). Precedent: Slurm reservations, made preemptible rather than
+  machine stays busy in the gaps between a release's jobs, and a release job waits on another owner's
+  job only where that one ran before the window opened, or has been stopped `MaxStops` times already
+  (3.2, I7). Jobs already running when the window opens are not borrowers and finish normally.
+  A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. Precedent: Slurm reservations, made preemptible rather than
   exclusive. **Outside a reservation, no job that started normally is ever killed to make room.**
   Only jobs that began as borrowers are preemptible. The owner does not want work that has taken time on the machine killed (the reason
   open point 6 is decided no).
+- **A share reserved (`reserve --mem`, 2026-12-23; `sched/reserve.avin`).** `--mem 20G` keeps 20G of the
+  budget, and of the machine's memory, for the owner; the rest is scheduled as though there were no
+  reservation. The pass has two parts. First come the owner's jobs that fit together, in their order, in
+  what its running jobs leave of the share (`takenFirst`); they stop borrowers as under a whole-machine
+  reservation. Then every other job, the owner's further ones among them, by the plain rules: a share
+  job that waits makes no borrower of them and takes no turn. What the share still keeps is charged to
+  other owners' jobs (`keptFrom`). One that does not fit in the rest starts in what the owner leaves
+  unused, as a borrower the owner's share jobs may stop. One larger than the whole rest (`pastRest`) can
+  start only so, and holds back nothing while it waits. A job stopped `MaxStops` times that starts in
+  the unused share is not stopped again, so the owner may wait for it, as above. `reserve` given again
+  for the same owner changes the reservation in place; without `--mem`, or with the whole budget or
+  more, it is for the whole machine.
 - **Exclusive.** `--exclusive` reserves the whole budget and starts only when nothing runs; while
   it runs nothing starts. It is ordered like any job of its level, so a normal exclusive job waits
   behind urgent work and ahead of later normal work.
@@ -1099,7 +1121,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `pause` / `resume` with no id | keep | holds or releases the whole queue, for maintenance |
 | `pause <id>` / `resume <id>` | drop | SIGSTOP frees no memory; preemption is the honest form |
 | `polite` | keep | now scales only the memory budget; `polite_schedule` kept |
-| `reserve`, `unreserve` | keep, changed | while a reservation stands, other owners' jobs start only as preemptible borrowers (3.4), instead of not at all |
+| `reserve`, `unreserve` | keep, changed | while a reservation stands, other owners' jobs start only as preemptible borrowers (3.4), instead of not at all; `--mem` reserves a share alone |
 | `tail`, `grep` | keep | |
 | `status` | keep | drops units; adds pressure, available, containment mode, nominations |
 | `history`, `stats` | keep | `--level` added, `--kind` filters by the new kind; `stats` groups by learning key (owner/kind, or the command when there is no kind) |
