@@ -454,7 +454,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val resv = if spec.external
       learn.Reservation(spec.mem, "external")
     elif spec.mem >= 0
-      learn.Reservation(spec.mem, "given")
+      learn.Reservation(spec.mem, FromGiven)
     else learn.reservation(learned, key, settings())
     val dl = deadlines.deadline(spec.deadlineMs, learn.durations(learned, key), config.defaultDeadlineMs)
     val note = submissionNote(self, owner, spec.kind, key, resv)
@@ -467,22 +467,25 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.state = if spec.after.isEmpty then "queued" else "waiting"
     j.eligibleSince = t
     // a job of a well-known kind is booked below its reservation (design 3.6a; `booked` asks the rest)
-    j.book = if resv.from == learn.FromOwn then learn.booking(learned, key, settings()) else 0
+    j.book = bookingOf(learned, key, resv.bytes, resv.from, settings())
     jobs(id) = j
     record("submitted", j)
-    val warning = memWarning(spec, id)
+    val warning = memWarning(j)
     Submitted(view(j), if note.isEmpty then warning else if warning.isEmpty then note else s"$note\n$warning")
 
-  // The warning for a `--mem` more than marshal could free now with all its own jobs gone
-  // (`sched.roomWithout`): the job is queued all the same, and waits, holding nothing back, until it
-  // could fit. Empty for none.
-  memWarning(spec: Spec, id: long) -> string
-    if spec.mem < 0 then return ""
+  // The warning for a job given a `--mem` that is admitted at (`admittedAt`) more than marshal could
+  // free now with all its own jobs gone (`sched.roomWithout`): the job is queued all the same, and
+  // waits, holding nothing back, until it could fit. Empty for none.
+  memWarning(j: Job) -> string
+    if j.spec.mem < 0 then return ""
     val cfg = schedConfig()
     val room = sched.roomWithout(schedRunningAll(), schedReading(), cfg)
-    if spec.mem <= room then return ""
+    if admittedAt(j) <= room then return ""
     val most = marshal.roundSize(larger(room, 0))
-    s"marshal: warning: --mem ${marshal.roundSize(spec.mem)} is more than marshal could free now (at most $most); job $id waits until it fits"
+    val what = if booked(j)
+      s"the ${marshal.roundSize(j.book)} its kind is booked at"
+    else s"--mem ${marshal.roundSize(j.spec.mem)}"
+    s"marshal: warning: $what is more than marshal could free now (at most $most); job ${j.id} waits until it fits"
 
   // ---- starting, stopping, ending ----
 
@@ -525,7 +528,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.measured = 0
     j.peak = 0
     j.settledPeak = 0
-    j.wellKnown = not j.learnKey.isEmpty and j.resvFrom == learn.FromOwn and learn.wellKnown(learned, j.learnKey)
+    val ofKind = j.resvFrom == learn.FromOwn or j.resvFrom == FromGiven
+    j.wellKnown = not j.learnKey.isEmpty and ofKind and learn.wellKnown(learned, j.learnKey)
     j.evictedRanMs = 0
     j.peaks = []
     j.cores = -1
@@ -1210,13 +1214,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   startFacts(j: Job) -> Vector[(string, Json)]
     val running = schedRunningAll()
     val r = schedReading()
-    val untouched = running.map(x -> larger(0, sched.holding(x) - x.measured)).sum
+    val untouched = running.map(x -> sched.untouched(x)).sum
     val noms = nominations.map(n -> Json.obj(("id", Json.num(n.id)), ("memory", Json.num(n.memory))))
     [
       ("why_before", Json.str(j.why)),
       ("budget", Json.num(budgetNow(self))),
       ("holds", Json.num(running.map(x -> sched.held(x)).sum)),
       ("untouched", Json.num(untouched)),
+      // the room the live check kept for them (`sched.pooled`)
+      ("kept", Json.num(sched.pooled(running, schedConfig()))),
       ("nominated", Json.Arr(noms)),
       ("available", Json.num(if reading.available < 0 then -1 else reading.available)),
       ("pressure", Json.str(pressureName())),
@@ -1294,6 +1300,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val mine = resumed and s.pid == process.pid()
     for j in s.jobs
       jobs(j.id) = j
+      j.book = resumedBook(j, learned, settings())
       if not alive(j.state) then continue
       j.meter = marshal.resumedMeter(t, j.cores, 0)
       j.sampledAt = t

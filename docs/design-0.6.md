@@ -19,16 +19,16 @@ clock, and the e2e ones against a real daemon.
 
 - **I1 Memory fit.** No job starts unless `Σ held(running) + Σ nominated + resv(J) ≤ budget` and the
   live check (3.3) passes. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
-  now: its reservation, or, for a job without `--mem` once it has settled, twice its peak, 1.1 times
-  for a well-known kind (at least 1G, and for a learned job at most its learned reservation) (3.6).
+  now: its reservation, or, once it has settled, twice its peak, 1.1 times for a well-known kind (at
+  least 1G, and at most its `--mem` or learned reservation) (3.6), or its booking (3.6a).
 - **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
 - **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
   for longer than one scheduler tick plus the preemption grace. (Such a job is a borrower of J and
   is preempted the moment J would fit without it.) This binds while J **could fit**: while
   `J.resv ≤ room₀`, where `room₀` is the most any one job could reserve with every job marshal
   started gone and nothing nominated — the budget less what take-slot's runs hold, and the
-  available memory plus what ending marshal's jobs would return (`returned`, I6), less what take-slot's runs
-  reserved but have not touched and less `mem_floor` (`sched.roomWithout`). A J that could not fit
+  available memory plus what ending marshal's jobs would return (`returned`, I6), less the room kept for what
+  take-slot's runs hold but have not touched (`pooled`, 3.3a) and less `mem_floor` (`sched.roomWithout`). A J that could not fit
   waits on memory marshal cannot free, so it holds back nothing: it blocks no job behind it (they
   start as non-borrowers), preempts nothing, holds no nomination, and its WHY reads
   `cannot fit now (needs 40G, at most 34G could be freed)`. The moment the memory outside marshal
@@ -113,11 +113,11 @@ clock, and the e2e ones against a real daemon.
     file read is kept as `state.v7.json.bad`. Only a file that is not JSON at all is set aside.
   - Job ids never go back: at start `nextId` is above the state's, the highest id in
     `events.v7.jsonl` and the highest `jobs/<id>.log`, so no job's log is ever overwritten.
-- **I14 A hold tracks real use, and falls only once.** A running job without `--mem`,
-  `--external` or `--exclusive` holds its reservation (learned or default) until it settles, falls
-  once to `max(peak × 2, 1G)` (at most its learned reservation), and from then on only rises with
-  its peak. A `--mem` is held as given all the run. A job of a well-known kind with learned averages
-  is booked below its peak instead (3.6a) and never holds less than 1.1 × what it uses now. A settled
+- **I14 A hold tracks real use, and falls only once.** A running job that is not `--external` or
+  `--exclusive` holds its reservation (its `--mem`, learned or default) until it settles, falls
+  once to `max(peak × 2, 1G)` (at most its `--mem` or learned reservation), and from then on only
+  rises with its peak. A job of a well-known kind with learned averages is booked below its peak
+  instead (3.6a) and never holds less than 1.1 × what it uses now, or its `--mem` where that is less. A settled
   job that grows past what it held when it settled and is then preempted or evicted is counted by
   `marshal audit`; an evicted job is requeued holding its reservation all its next run.
 - **I15 Eviction protects the machine, youngest first, and is minimal.** Only in danger (critical
@@ -348,10 +348,10 @@ IDEs, VMs):
 ```
 live(J) = reading.pressure == normal
       and reading.available + returned(reading.returning)
-          - Σ_running max(0, hold(R) - measured(R)) ≥ J.resv + cfg.memFloor
+          - pooled(running) ≥ J.resv + cfg.memFloor
 ```
 
-The subtraction keeps room for what running jobs have reserved but not yet touched.
+`pooled` (3.3a) keeps room for what running jobs hold but have not yet touched.
 `reading.returning` is what the jobs that ended since the reading was taken were last measured
 using; the daemon drops each once a reading taken after its end arrives. With running jobs counted
 gone (preemption, I6), `returned` of their measured memory is added the same way. The live check
@@ -364,6 +364,32 @@ sampled on the owner's machine over a working day. If `warn` holds for more than
 the time while free memory is ample, the live check uses `critical` and the available-memory sum
 alone on macOS, and the record says so.
 
+### 3.3a The pooled room for untouched holds (owner, 2026-12-22)
+
+```
+untouched(R)    = max(0, hold(R) - measured(R))
+pooled(running) = largest + (Σ untouched(R) - largest) × poolPercent / 100
+                  largest = max untouched(R);  poolPercent = 50
+```
+
+The live check first kept every untouched hold whole, which assumes that every running job reaches
+its hold at the same moment. Over 24h of real load jobs held 562 GiB-hours and used 198; 617 of the
+1001 waits on the machine were for marshal's own untouched holds, with no eviction and 8 minutes of
+`warn`. At one moment 26G was available, six jobs held 47G and used 19G, and 19 jobs waited on
+`machine: 0 free`. So the room is pooled: the largest untouched hold in full, so whichever one job
+grows to its hold finds its room above `memFloor`, and a share of the others. Where several grow at
+once, eviction in danger (3.5) is the backstop, as for the booking (3.6a).
+
+- **One rule, `sched.pooled`,** wherever untouched holds are counted: `fits` (so preemption's victims
+  and nominations too), `room₀` for take-slot's runs, the WHY `blocked (machine: …)`, and the `kept`
+  the event log records (3.7).
+- **Monotone.** A job leaving never makes `pooled` larger: losing the largest, m₁, leaves the next,
+  m₂ ≤ m₁, counted whole instead of in part, and that adds at most m₁'s place. So a fit still only
+  grows as jobs go, which `minimalVictims` rests on (I6).
+- **Not pooled.** Room nominated for a waiting job is promised to it, and stays whole. The budget
+  (`accounting`) counts every hold whole: it caused 142 of the 1422 refusals of a higher job, the
+  machine 1280.
+@@REPLAY@@
 ### 3.4 Cases
 
 - **Larger than the machine.** `--mem` above the budget is refused at submit (exit 2). A learned
@@ -445,7 +471,7 @@ alone on macOS, and the record says so.
 
 A job may use more than it holds. Admission charges it `held = max(hold, measured)` at once, so
 new starts see the real figure; `hold` is its reservation, or, for a job sizing itself in its run
-(learned or defaulted, no `--mem`), less once it has settled (3.6). Kubernetes behaves the same
+(given a `--mem`, learned or defaulted), less once it has settled (3.6). Kubernetes behaves the same
 way for a pod over its request. What happens next depends on the platform:
 
 - **Linux with cgroups.** Each job has `memory.max = min(budget, max(2 × resv, resv + 8G))` once its
@@ -500,12 +526,12 @@ runs of a broad kind are far smaller. So a learned job settles the same way, and
 reservation becomes what it holds before it settles and the most it holds after.
 
 ```
-sizing(R) = Fixed            --mem, --external, --exclusive, raised by eviction
-          | Settling         reserved default_mem or what its key learned (own or family), no --mem;
-                             not yet settled
-          | Settled(p, cap)  settled with peak p; cap = its learned reservation, 0 (none) for a
-                             defaulted one
-hold(R)   = Fixed, Settling  : resv(R)                     // the default or the learned figure
+sizing(R) = Fixed            --external, --exclusive, evicted before
+          | Settling         reserved its --mem, default_mem or what its key learned (own or
+                             family); not yet settled
+          | Settled(p, cap)  settled with peak p; cap = its --mem or learned reservation, 0 (none)
+                             for a defaulted one
+hold(R)   = Fixed, Settling  : resv(R)                     // the given, default or learned figure
             Settled(_, cap)  : min(max(peak(R) × 2, 1G), cap if cap > 0)   // peak so far: only rises
 basis(R)  = Settled(p, cap)  : min(max(p × 2, 1G), cap if cap > 0)   // what it held when it settled
             otherwise        : resv(R)
@@ -519,29 +545,31 @@ held(R)   = max(hold(R), measured(R))                       // what I1 charges
 - **Settled.** From the settle point it holds twice its peak so far, at least 1G; for a well-known
   kind (its own record counts at least 5 runs and its peaks are not spread-flagged, 3.5) it holds 1.1
   times its peak, nothing added. That figure follows the peak upward and never falls; the settle
-  point is the only time a hold falls. A learned job's hold never goes above its learned
+  point is the only time a hold falls. A job given a `--mem` never holds more than it: the size is a
+  ceiling and a first estimate (owner, 2026-12-22; it was held as given all the run, and 5 of 6
+  running jobs had one). A learned job's hold never goes above its learned
   reservation: its key's runs say it may need that much, so past it the job is charged what it
   measures (`held`), as any job over its reservation is. A defaulted job's hold has no cap: the
   default says nothing of its size. Freed room lets queued jobs
   start on the next pass (a measurement runs one), with I1, I2, I4 and the live check unchanged:
   admission still asks for live available memory plus `memFloor`, the live check keeps
   `hold(R) − measured(R)` for each running job, and nothing starts under pressure.
-- **Fixed.** Given and external reservations, and one raised by an eviction, hold exactly what they
-  reserved at start, and a job over its reservation is charged `measured` as in 3.5
-  (`held = max(resv, measured)`). A `--mem` is the user's word and is never settled down. An
+- **Fixed.** An external reservation, whose work marshal cannot measure, and that of a job evicted
+  before hold exactly what they reserved at start, and a job over its reservation is charged
+  `measured` as in 3.5 (`held = max(resv, measured)`). An
   exclusive job is charged the whole budget as before.
 - **Polite** (`marshal polite`) is the budget in `accounting`, so it caps the sum of holds, not the
   start-time placeholders. Its WHY reads `polite: blocked (needs 8.0G; 16G of the 17G polite budget
   in use)`.
 - **Shown.** `ls` and `top` show a running job's hold as RESV, with `?` after it while a defaulted
   job settles (`8.0G?`); the protocol's `resvFrom` is `settling` while a defaulted job settles,
-  stays `learned` or `family` while a learned one does (it holds what it learned), and is `settled`
+  stays `given`, `learned` or `family` while such a one does (it holds that size), and is `settled`
   once either has. `status`'s `held`
   is `Σ held(R)` and its `reserved` `Σ hold(R)`. The settle point is an event, `settled`.
 - **Safety net.** The one 3.5 already has. A settled job that outgrows memory brings danger, and
   eviction (youngest first) handles it. A settled job "grew after settling" when it measures more
   than it held at its settle point (`basis`). A defaulted job that had settled is requeued with `peak × 1.25` (at least 1G, even below the default:
-  its size was measured); one evicted before it settled, and a learned one, with the larger of that and
+  its size was measured); one evicted before it settled, and a given or learned one, with the larger of that and
   its reservation, since evictions take the young, whose peak so far says little. All
   are `Fixed` from then on. Each preemption or eviction of a settled job that had grown past its
   `basis` is marked on its `stopping` event (`grew_after_settling`), and `marshal audit` counts
@@ -572,15 +600,17 @@ book(key) = avg + (peak − avg) / 2,   avg = p90 of the last 10 averages,
                                       peak = p90 of the last 10 peaks (an avg above it counts as it)
             rounded up to 256M, at most the key's reservation
 sizing(R) = Booked(book)   a well-known kind (its own record: >= 5 counted runs, peaks not
-                           spread-flagged) with at least one average learned, no --mem,
-                           --external or --exclusive, reserving from its own record
+                           spread-flagged) with at least one average learned, not --external
+                           or --exclusive, reserving from its own record or its --mem
 admitted at: book          (the queued job's resv the core sees; accounting and live check)
+            with a --mem, at most the --mem
 hold(R)   = max(book, measured(R) × 1.1)   // never below what it uses now; follows it up and down
+            with a --mem, at most the --mem; over that it is charged what it measures (`held`)
 ```
 
-- **Who is booked.** Only a job reserving from its own key's record (`resvFrom` `learned`) whose key
-  is well known (`learn.wellKnown`, the same test as the 1.1× settled hold of 3.6) and has averages.
-  Unlearned, defaulted, family's, `--mem`, `--external`, `--exclusive`, spread-flagged and evicted
+- **Who is booked.** Only a job reserving from its own key's record (`resvFrom` `learned`) or its
+  `--mem` (`given`) whose key is well known (`learn.wellKnown`, the same test as the 1.1× settled hold of 3.6) and has averages.
+  Unlearned, defaulted, family's, `--external`, `--exclusive`, spread-flagged and evicted
   jobs keep the sizing of 3.6 exactly. A well-known kind without averages yet (its record predates
   them) settles at 1.1× its peak (3.6) until a counted run teaches one.
 - **No settling.** A booked job does not settle: its kind's runs already say what it uses. The
@@ -597,7 +627,8 @@ hold(R)   = max(book, measured(R) × 1.1)   // never below what it uses now; fol
   hold. `marshal audit` counts what the bet costs: the evictions in danger (kill cause `protect`),
   their jobs and the run time they lost (3.7).
 - **Saved state.** `Job.book` (0 none) and `Job.evictedRanMs` default when absent, so a state file
-  from before reads strictly; the learned file keeps version 7 and reads a key without `avgs` as
+  from before reads strictly; a queued job given a `--mem` by a version that did not book it is
+  booked as it is taken over (`resumedBook`), and a running one settles; the learned file keeps version 7 and reads a key without `avgs` as
   none learned.
 
 ### 3.7 What the event log records for the audit
@@ -613,7 +644,7 @@ says, so the daemon logs the numbers it decided by and who caused each end, not 
   …]` for each running job. About 200 bytes and 20 per job: some 2 MB a day. Swap is
   `vm.swapusage`; compressed memory is `compressor_page_count` of `vm_statistics64`.
 - **`waiting`**, written when the WHY's kind changes, carries the members a `started` event carries
-  for admission (`budget`, `holds`, `untouched`, `nominated`, `available`, `pressure`, `mem_floor`,
+  for admission (`budget`, `holds`, `untouched`, `kept` (3.3a), `nominated`, `available`, `pressure`, `mem_floor`,
   `disk_ok`) beside `why_kind`.
 - **`preempted`** has `by`, the id of the job the pass preempted it for. **`killed`** has `cause`
   (`kill`: `marshal kill <id>` or `top`; `kill_many`: `--owner`, `--description`, `--all`; `stop_force`:
@@ -764,11 +795,10 @@ percentile, as Autopilot's is, with the same 1.25 margin:
 **Self-correction.** A measured peak above the reservation does three things at once: it raises
 the live charge (3.5), it is recorded as a lower bound even if the run is later killed, and so the
 next run of the key reserves more (with fewer than five peaks at least `peak × 1.25`; from five,
-as the peak moves the 90th percentile). **Within a run** (3.6), a job without `--mem` holds its
-reservation (`default_mem`, or what its key learned) only until its peak settles (30s, and under
+as the peak moves the 90th percentile). **Within a run** (3.6), a job holds its
+reservation (its `--mem`, `default_mem`, or what its key learned) only until its peak settles (30s, and under
 10% growth over the last three samples), then `max(peak × 2, 1G)`, following the peak upward and,
-for a learned job, at most its learned reservation; given and external reservations are held
-unchanged. Downward, the reservation falls as old peaks leave the 10-run window. Among ten runs a
+for a given or learned job, at most its reservation; external reservations are held unchanged. Downward, the reservation falls as old peaks leave the 10-run window. Among ten runs a
 single spike counts a tenth of its excess, and it is forgotten after 10 runs; a real drop takes
 effect after 10 runs. `--external` jobs reserve exactly `--mem` and are never learned.
 
@@ -931,8 +961,8 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `--quiet-load`, `--quiet-wait` | **new form** (after 0.6.4), with `--exclusive` only | 0.5's open-ended wait on outside load blocked every job behind it for a reason marshal cannot control, so 0.6.0 dropped it. The new form bounds that wait (`--quiet-wait`, 10m) and then starts the job marked noisy, and it records the run's load so a benchmark says whether it can be trusted (3.4, I3, I4) |
 | `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
 | `--units`, `--units-exact` | drop: unknown option (section 9) | CPU is never declared or reserved: a soft share by level, and the soft CPU check (after 0.6.5, 3.2a), which reads only measured use and never holds an urgent or critical job |
-| `--mem` | change: the reservation exactly, for this job | still learned from; one meaning instead of a "ceiling" |
-| `--mem-exact` | drop: unknown option (section 9) | `--mem` is exact now |
+| `--mem` | keep: a ceiling and a first estimate | exact from 0.6.0 to 0.6.16, which held 65% of the memory it reserved idle (3.3a, 3.6); still learned from |
+| `--mem-exact` | drop: unknown option (section 9) | only `--external` and `--exclusive` need an exact hold |
 | `--external` | keep | work outside the tree reserves exactly `--mem` |
 | `--dir`, `--label`, `--owner` | keep | owner and label stay description only |
 | `--deadline`, `--quiet-timeout` | keep | measured limits, not guesses |

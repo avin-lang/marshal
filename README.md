@@ -108,7 +108,7 @@ no runs   : default_mem (8G)
 3–4 runs  : max(peaks) × 1.25, at least max + 512M
 5+ runs   : p90(peaks) × 1.25, at least p90 + 512M   (p90 interpolated: of ten, the ninth
             plus a tenth of the way to the highest)
-then      : rounded up to 256M, capped at the budget; --mem replaces it for this job
+then      : rounded up to 256M, capped at the budget; --mem replaces it for this job (below)
 ```
 
 So one big run among ten adds a tenth of its excess (nine 1G runs and one 20G reserve 3.75G, not
@@ -116,14 +116,19 @@ So one big run among ten adds a tenth of its excess (nine 1G runs and one 20G re
 reservation at once. `--external` jobs reserve exactly `--mem` and are never learned. What is
 learned is kept in `memory.v7.json`.
 
-**What a running job holds.** A job without `--mem` holds its reservation (learned, or `default_mem`)
+**What a running job holds.** A job holds its reservation (its `--mem`, learned, or `default_mem`)
 only until its memory settles: after `settle_window` (30s), once its peak has grown under 10% over
 the last three 2s samples. From then on it holds twice its peak so far (1.1 times for a well-known
 kind: at least 5 counted runs, peaks not spread widely), at least 1G, following the peak upward and
-never falling; a learned job never holds more than its learned reservation, and is charged what it
+never falling; a job never holds more than its `--mem` or learned reservation, and is charged what it
 measures if it goes past that. So a broad kind's small runs free their room within
-a minute. A `--mem` is your word and is held as given all the run. `marshal audit` counts settled
-jobs that grew past what they settled at and were then stopped (`settled then grew`).
+a minute. `marshal audit` counts settled jobs that grew past what they settled at and were then
+stopped (`settled then grew`).
+
+**`--mem` is a ceiling and a first estimate, not a fixed hold.** A job of a well-known kind is booked
+as below with a `--mem` or without one, but never above it. Any other job holds its `--mem` until it
+settles, so a size guessed too high costs room only until then. Only `--external` and
+`--exclusive` jobs, and a job marshal evicted, hold exactly what they reserve all their run.
 
 **A well-known kind is booked below its peak.** Most runs use far less on average than at their peak,
 so once a well-known kind has also learned its runs' average memory (from its next counted run), its
@@ -131,8 +136,14 @@ jobs are admitted at, and hold, `average + (peak − average) / 2`: each figure 
 runs, the result rounded up to 256M and never above the reservation. A kind averaging 0.8G with a
 2.1G peak books 1.5G. While the job runs it holds at least 1.1 times what it uses now, so the hold
 follows its use up, and back down to the booking. More jobs run at once this way, and now and then
-their peaks coincide; **eviction** (below) is what protects the machine then. Jobs with `--mem`,
-`--external` or `--exclusive`, and kinds with few runs or widely spread peaks, are never booked.
+their peaks coincide; **eviction** (below) is what protects the machine then. Jobs with `--external`
+or `--exclusive`, and kinds with few runs or widely spread peaks, are never booked.
+
+**Room for what running jobs have not used yet.** A job starts only where the machine's available
+memory covers it, `mem_floor`, and room for what the running jobs hold and have not touched. Jobs
+seldom all reach their holds at the same moment, so that room is pooled: the largest untouched hold
+in full, and half of the others together. Whichever one job grows to its hold finds its room; if
+several do at once, eviction protects the machine. The memory budget still counts every hold whole.
 
 ## Install
 
@@ -187,7 +198,7 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `--owner <name>` | the project the work is for |
 | `--kind <k>` | the type of work; with the owner, what marshal learns from |
 | `--description <text>` | a note for people about this run: one line, at most 80 characters |
-| `--mem <size>` | the reservation, exactly (`20G`, `512M`); still learned from |
+| `--mem <size>` | the most it holds (`20G`, `512M`): held until its memory settles, or, for a well-known kind, booked below it ([how](#how-marshal-learns)); still learned from |
 | `--exclusive` | reserves the whole budget: starts once nothing runs, and nothing starts beside it (benchmarks) |
 | `--quiet-load auto\|<n>` | with `--exclusive`: once it would start, waits for the 1-minute load average to stay under `n` for 30s, and records the run's load (see Benchmarks) |
 | `--quiet-wait <t>` | the longest `--quiet-load` waits (default `10m`); then it starts, marked noisy |
@@ -390,8 +401,9 @@ What lets it name a cause, not only an outcome:
   day): memory available, pressure, swap, compressed memory, what marshal's jobs hold and are measured
   using, memory used outside marshal, and each running job's bytes. For jobs that waited on the live
   reading (`machine`), audit uses the nearest sample to say whether memory used outside marshal or
-  marshal's own untouched holds kept them out (`machine waits: 3 (memory used outside marshal 2, ...)`).
-  A `waiting` event carries the same admission numbers a `started` event does.
+  the room kept for marshal's own untouched holds kept them out (`machine waits: 3 (memory used outside
+  marshal 2, ...)`). A `waiting` event carries the same admission numbers a `started` event does, `untouched`
+  (all the running jobs hold and have not used) and `kept` (the pooled room kept for it) among them.
 - **Kills.** A `killed` event says its `cause`: `kill` (`marshal kill <id>`), `kill_many` (`--owner`,
   `--description`, `--all`), `stop_force`, `terminated` (the daemon was told to end) or `restart` (the
   stop began under an earlier daemon image), with `by_pid` for the asking process and `was`, the state it

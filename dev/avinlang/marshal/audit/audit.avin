@@ -44,6 +44,12 @@ private flag(ev: Json, key: string) -> bool = ev.get(key).flatMap(v -> v.asBool)
 // A count the event says, -1 where it does not.
 private said(ev: Json, key: string) -> long = ev.get(key).flatMap(v -> v.asLong).getOrElse(-1)
 
+// The room event `ev` says the live check kept for the running jobs' untouched holds: its `kept`, or
+// all they had not touched (`untouched`) in a log from before that was pooled.
+private keptOf(ev: Json) -> long
+  val kept = said(ev, "kept")
+  if kept >= 0 then kept else num(ev, "untouched")
+
 // A start while a job of a higher level was queued: whether that job `fit` by reservations
 // (`fitted`, `not fitted`, or `unknown` where no budget was given and the start logged none). A job
 // that did not fit says `because`: `memory`, `polite`, `machine` (the live reading), `pressure`,
@@ -65,16 +71,19 @@ data Jump(starter: long, earlier: long, reason: string, kind: string = "")
 val ByDesignJumps: Set[string] = {"cannot fit", "preempted", "machine"}
 
 // How long a job waited from submit to its first start (at `at`), and its last WHY before it started: empty
-// where the log did not say.
-data Wait(id: long, level: string, ms: long, why: string, at: long = 0)
+// where the log did not say. `kept` is the room the live check kept at that start for what running
+// jobs held and had not touched (`Facts`), -1 where the log did not say.
+data Wait(id: long, level: string, ms: long, why: string, at: long = 0, kept: long = -1)
 
 // What a `started` event says the scheduler judged that start against: the budget in force, what
-// running jobs held (`holds`) and had not touched, the room nominated for jobs (id, bytes), the
-// bytes available (-1 unread), whether the machine was calm and the disk had room, and the floor.
+// running jobs held (`holds`), the room the live check `kept` for what they held and had not touched
+// (`sched.pooled`; the whole of it in a log from before the untouched holds were pooled), the room
+// nominated for jobs (id, bytes), the bytes available (-1 unread), whether the machine was calm and
+// the disk had room, and the floor.
 data Facts(
     budget: long,
     holds: long,
-    untouched: long,
+    kept: long,
     nominated: Vector[(long, long)],
     available: long,
     calm: bool,
@@ -244,7 +253,7 @@ class Audit(val budget: long, val since: long)
       Facts(
         num(ev, "budget"),
         num(ev, "holds"),
-        num(ev, "untouched"),
+        keptOf(ev),
         noms,
         ev.get("available").flatMap(v -> v.asLong).getOrElse(-1),
         str(ev, "pressure") != "warn" and str(ev, "pressure") != "critical",
@@ -272,7 +281,7 @@ class Audit(val budget: long, val since: long)
         if used > f.budget
           val polite = f.budget < fullBudget and used <= fullBudget
           return ("not fitted", if polite then "polite" else "memory")
-        if f.available >= 0 and f.available - f.untouched - others < q.resv + f.floor then return (
+        if f.available >= 0 and f.available - f.kept - others < q.resv + f.floor then return (
           "not fitted",
           "machine"
         )
@@ -318,7 +327,8 @@ class Audit(val budget: long, val since: long)
       // the WHY the job started with, else the last one an event of it showed
       val why = if ev.get("why_before").isDefined then str(ev, "why_before") else j.lastWhy
       if ev.get("why_before").isEmpty and j.lastWhy.isEmpty then whyMissing += 1
-      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why, ts)
+      // (an older log's start gives no `kept`, and its cause is told from the sample alone)
+      waits += Wait(j.id, j.level, if ts > from then ts - from else 0, why, ts, said(ev, "kept"))
 
   // Job `j` ends: how, its reservation against its peak, and a disruption it was.
   private ended(j: Track, ev: Json, ts: long, counted: bool)
@@ -484,12 +494,14 @@ nearestSample(a: Audit, at: long) -> Option[Sample]
   if (if near.ts > at then near.ts - at else at - near.ts) <= SampleReachMs then Some(near) else None
 
 // What held a job back that waited on `machine` (the live reading), by the sample nearest its start:
-// `outside` where memory used outside marshal was more than marshal's own untouched holds (what its
-// jobs hold in the books and had not yet used), `untouched` where it was less, `unknown` where there
-// is no sample, or it could not tell outside from inside.
+// `outside` where memory used outside marshal was more than the room kept for marshal's own untouched
+// holds (`Wait.kept`; from an older log, all its jobs held in the books and had not yet used),
+// `untouched` where it was less, `unknown` where there is no sample, or it could not tell outside
+// from inside.
 machineCause(a: Audit, w: Wait) -> string = nearestSample(a, w.at) match
   Some(s) if s.outside >= 0 and s.holds >= 0 and s.used >= 0 ->
-    if s.outside > (if s.holds > s.used then s.holds - s.used else 0) then "outside" else "untouched"
+    val kept = if w.kept >= 0 then w.kept elif s.holds > s.used then s.holds - s.used else 0
+    if s.outside > kept then "outside" else "untouched"
   _ -> "unknown"
 
 // The first starts that waited on `machine`, by what `machineCause` says, as (outside, untouched, unknown).

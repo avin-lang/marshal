@@ -1,0 +1,182 @@
+module tests
+
+// The pooled room the live check keeps for what running jobs hold and have not touched (design 3.3a),
+// without a daemon: what is kept, that a job leaving never makes it larger, what it lets start, that
+// a queued job's WHY says the same as admission, that eviction covers jobs growing together, and that
+// a large waiting job still gets its room.
+import avin.random.Random
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Action, Level, Start, Evict, Settled}
+import dev.avinlang.marshal.sched.{Low, Normal, Urgent, Critical, PressureNormal}
+
+private val phG: long = 1073741824
+
+private val phCfg: Config = Config(56 * phG)
+
+private phJob(id: long, resvG: long, level: Level = Normal, since: long = 0) -> Job =
+  Job(id, id, level, resvG * phG, since)
+
+// Job `id` holding `holdG` gigabytes and measured using `measuredG`, running since `at`.
+private phRun(id: long, holdG: long, measuredG: long, level: Level = Normal, at: long = 0, borrower: bool = false) -> Running =
+  Running(phJob(id, holdG, level), at, measuredG * phG, borrower)
+
+private phFree(availG: long) -> Reading = Reading(PressureNormal, availG * phG)
+
+@test("pool: the largest untouched hold is kept in full, and half of the others together")
+phPooled()
+  assertEq(sched.pooled([], phCfg), 0)
+  // one job: all of what it has not touched
+  assertEq(sched.pooled([phRun(1, 10, 2)], phCfg), 8 * phG)
+  // 8G in full, and half of 4G + 2G, in whatever order they come
+  val three = [phRun(1, 4, 0), phRun(2, 10, 2), phRun(3, 3, 1)]
+  assertEq(sched.pooled(three, phCfg), 11 * phG)
+  assertEq(sched.pooled(three.reverse, phCfg), 11 * phG)
+  // a job at or over its hold has touched all of it
+  assertEq(sched.pooled([phRun(1, 4, 4), phRun(2, 4, 9), phRun(3, 5, 2)], phCfg), 3 * phG)
+  // a settled job counts what it holds now, not what it reserved
+  val settled = Running(phJob(1, 20), 0, phG, false, false, false, 2 * phG, Settled(2 * phG, 20 * phG))
+  assertEq(sched.pooled([settled], phCfg), 3 * phG)
+  // the whole of the others at a share of 100
+  assertEq(sched.pooled(three, Config(56 * phG, poolPercent = 100)), 14 * phG)
+
+@test("pool: a job leaving never makes the kept room larger, so a fit only grows as jobs end")
+phMonotone()
+  val rng = Random(20261222)
+  for step in 0 ..< 2000
+    val n = 1 + rng.nextInt(8)
+    val running = (0 ..< n).toVector.map(
+      i -> Running(Job(long(i) + 1, long(i) + 1, Normal, rng.nextLong(12 * phG), 0), 0, rng.nextLong(12 * phG), true)
+    )
+    val out = long(rng.nextInt(n)) + 1
+    val left = running.filter(r -> r.job.id != out)
+    assert(sched.pooled(left, phCfg) <= sched.pooled(running, phCfg), s"step $step: job $out left and more was kept")
+    val j = Job(99, 99, Urgent, rng.nextLong(20 * phG), 0)
+    val reading = Reading(PressureNormal, rng.nextLong(50 * phG))
+    if sched.fits(j, running, [], [], reading, phCfg)
+      assert(sched.fits(j, running, [out], [], reading, phCfg), s"step $step: the fit was lost as job $out ended")
+
+@test("pool: 26G available and six jobs holding 47G of which they use 19G no longer read as nothing free")
+phLiveIncident()
+  // untouched: 8 + 6 + 5 + 4 + 3 + 2 = 28G, more than the machine has available
+  val running = [
+    phRun(1, 12, 4), phRun(2, 9, 3), phRun(3, 8, 3), phRun(4, 7, 3), phRun(5, 6, 3), phRun(6, 5, 3)
+  ]
+  assertEq(running.map(r -> sched.holding(r)).sum, 47 * phG)
+  assertEq(running.map(r -> r.measured).sum, 19 * phG)
+  val next = phJob(7, 5)
+  // kept: 8G and half of 20G, so 8G is free, 5G and the 2G floor within it
+  assertEq(sched.decide([next], running, [], phFree(26), phCfg, 10), [Start(7, false)])
+  // the next one waits: the floor is still kept
+  assertEq(sched.decide([next, phJob(8, 5)], running, [], phFree(26), phCfg, 10), [Start(7, false)])
+  // the budget still counts every hold whole: 47G + 10G is over 56G
+  assertEq(sched.decide([phJob(9, 10)], running, [], phFree(64), phCfg, 10), [])
+
+@test("pool: whichever single job grows to its hold finds its room above the floor")
+phOneGrows()
+  val rng = Random(7)
+  var starts = 0
+  for step in 0 ..< 2000
+    val running = (0 ..< 1 + rng.nextInt(6)).toVector.map(
+      i -> Running(Job(long(i) + 1, long(i) + 1, Normal, rng.nextLong(8 * phG), 0), 0, rng.nextLong(6 * phG), false)
+    )
+    val available = rng.nextLong(40 * phG)
+    val j = Job(99, 99, Normal, rng.nextLong(8 * phG), 0)
+    if sched.fits(j, running, [], [], Reading(PressureNormal, available), phCfg)
+      starts += 1
+      for r in running
+        // it grows to its hold beside the job just started, grown to its own
+        assert(available - sched.untouched(r) - j.resv >= phCfg.memFloor, s"step $step: job ${r.job.id} has no room")
+  assert(starts > 100, s"only $starts starts")
+
+@test("pool: a queued job's WHY names the machine exactly where admission refuses it for the machine")
+phWhyAgrees()
+  val rng = Random(11)
+  var blocked = 0
+  var started = 0
+  for step in 0 ..< 3000
+    val running = (0 ..< rng.nextInt(7)).toVector.map(
+      i -> Running(Job(long(i) + 1, long(i) + 1, Normal, rng.nextLong(8 * phG), 0), 0, rng.nextLong(6 * phG), false)
+    )
+    val j = Job(99, 99, Normal, phG + rng.nextLong(6 * phG), 0)
+    val reading = Reading(PressureNormal, 9 * phG + rng.nextLong(30 * phG), returning = rng.nextLong(8 * phG))
+    val why = daemon.whyOf(j, "queued", None, false, reading, running, [], None, phCfg, None, None)
+    val starts = sched.decide([j], running, [], reading, phCfg, 10) == [Start(99, false)]
+    if starts then started += 1
+    if daemon.whyKind(why) == "machine" then blocked += 1
+    assertEq(why == "starting", starts)
+  assert(blocked > 100 and started > 100, s"$blocked blocked, $started started")
+
+@test("pool: jobs that all grow to their holds at once end in evictions of the youngest, never the critical one first")
+phAllGrow()
+  // a 40G machine: a critical job and small starts of 6G jobs until the live check refuses one
+  val total = 40 * phG
+  var running = [phRun(1, 6, 1, Critical, at = 1)]
+  var next: long = 2
+  var now: long = 10
+  var admitting = true
+  while admitting
+    val available = total - running.map(r -> r.measured).sum
+    sched.decide([phJob(next, 6)], running, [], Reading(PressureNormal, available), phCfg, now) match
+      [Start(_, _)] ->
+        running = running ++ [phRun(next, 6, 1, at = now)]
+        next += 1
+        now += 10
+      _ -> admitting = false
+  // the bet: together they hold more than the machine has beside its floor
+  assert(running.map(r -> sched.holding(r)).sum > total - phCfg.memFloor, s"only ${running.length} jobs started")
+  val held = running.length
+  val oldest = running.find(r -> r.job.id == 2).get
+  // all grow a gigabyte at a time to their holds; each pass in danger evicts at once
+  var evicted: Vector[long] = []
+  for g in 2 ..< 7
+    running = running.map(r -> Running(r.job, r.startedAt, long(g) * phG, r.borrower))
+    val reading = Reading(PressureNormal, total - running.map(r -> r.measured).sum)
+    now += 10
+    val out = sched.decide([], running, [], reading, phCfg, now).flatMap(a -> a match
+      Evict(id) -> [id]
+      _ -> Vector.empty[long]())
+    if sched.danger(reading, phCfg) then assert(out.nonEmpty, s"at ${g}G each: in danger, nothing evicted")
+    for id in out
+      // no job younger than one evicted is left running
+      val at = running.find(r -> r.job.id == id).get.startedAt
+      assert(running.forall(r -> r.startedAt <= at or out.contains(r.job.id)), s"job $id went before a younger one")
+    evicted = evicted ++ out
+    running = running.filter(r -> not out.contains(r.job.id))
+    val left = total - running.map(r -> r.measured).sum
+    assert(left >= phCfg.killFloor, s"at ${g}G each: ${left / phG}G left")
+    if out.nonEmpty then assert(left >= phCfg.memFloor, s"at ${g}G each: the evictions left ${left / phG}G")
+  assert(evicted.nonEmpty and evicted.length < held, s"${evicted.length} of $held evicted")
+  assert(not evicted.contains(1), "the critical job was evicted")
+  assert(not evicted.contains(oldest.job.id), "the oldest normal job was evicted")
+
+@test("pool: a large job gets its room while small ones keep arriving")
+phLargeNotStarved()
+  // a 40G machine of 4G jobs that each run 5 steps; the 24G job arrives at step 10
+  val total = 40 * phG
+  val big = phJob(1000, 24, since = 10)
+  var running: Vector[Running] = []
+  var waiting: Vector[Job] = []
+  var noms: Vector[sched.Nomination] = []
+  var started: long = -1
+  var step: long = 0
+  while step < 60 and started < 0
+    running = running.filter(r -> not r.stopping and step - r.startedAt < 5)
+    waiting = waiting ++ [Job(step + 1, step + 1, Normal, 4 * phG, step), Job(step + 501, step + 101, Normal, 4 * phG, step)]
+    if step == 10 then waiting = waiting ++ [Job(1000, 11, Normal, big.resv, 10)]
+    val reading = Reading(PressureNormal, total - running.map(r -> r.measured).sum)
+    for a in sched.decide(waiting, running, noms, reading, phCfg, step)
+      a match
+        Start(id, borrower) ->
+          val j = waiting.find(x -> x.id == id).get
+          waiting = waiting.filter(x -> x.id != id)
+          noms = noms.filter(n -> n.id != id)
+          running = running ++ [Running(j, step, 2 * phG, borrower)]
+          if id == 1000 then started = step
+        sched.Preempt(id, _) ->
+          running = running.map(r -> if r.job.id == id then sched.stopped(r) else r)
+        sched.Nominate(id, memory) -> noms = noms.filter(n -> n.id != id) ++ [sched.Nomination(id, memory)]
+        sched.Unnominate(id) -> noms = noms.filter(n -> n.id != id)
+        _ -> ()
+    step += 1
+  assert(started >= 10 and started <= 17, s"the 24G job started at step $started")
