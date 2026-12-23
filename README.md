@@ -545,10 +545,18 @@ passes; `--follow` goes on until killed. `--since` looks back from a job id, a t
 `marshal top` is the live view for people: meters for the memory counted, reserved and available on
 the machine, the jobs, and the selected job's log. `h` lists its keys: the arrows, PgUp/PgDn and
 Home/End select a job; Enter or `l` opens its log; `k` kills it (after asking); `p` holds or
-releases it; `f` and `o` filter by state and owner; `q` quits. Every action has a plain-letter key,
-so it works over ssh and inside tmux: the arrows are read in both the CSI and the SS3 form, a lone
-Esc is taken after 50ms (tmux's `escape-time`), a resize redraws at the new size, and Ctrl-C,
-SIGTERM and a dropped ssh session (SIGHUP) all put the terminal back.
+releases it; `f` and `o` filter by state and owner; `/` takes a filter one types; `q` quits. Every
+action has a plain key, so it works over ssh and inside tmux: the arrows are read in both the CSI
+and the SS3 form, a lone Esc is taken after 50ms (tmux's `escape-time`), a resize redraws at the new
+size, and Ctrl-C, SIGTERM and a dropped ssh session (SIGHUP) all put the terminal back.
+
+`/` (or F4) opens a dialog for the filter, and the table narrows as you type. A job matches when
+every word is found, upper and lower case alike, in its number, owner, kind, level, state,
+description or command: `train marshal` lists the jobs that have both. Enter keeps the filter (an
+empty one shows every job again); Esc puts back the one before. While it is in force the header says
+so, `filter: train  3 of 12 jobs`, on top of what `f` and `o` choose, and with the dialog and the log
+closed Esc drops it. PgDn on the last job goes on to the earlier jobs that match, looking through at
+most 2,000 of them for the next match at each press; End looks through them all.
 
 The listings (`ls`, `status`, `kinds`, `history`, `stats`, `events`) never write an escape sequence.
 Piped, they print whole rows; on a terminal, a row wider than it is cut at its width with `…`. The

@@ -3,10 +3,15 @@ module tests
 // `marshal top` without a terminal: the overview made from a listing, the header's memory and
 // machine lines, the STATE cells, the keys, and paging back through the event log.
 import avin.fs
+import dev.avinlang.marshal.cli
 import dev.avinlang.marshal.protocol.{JobView, NominationView, ReservationView, StatusView, Request}
 import dev.avinlang.marshal.top
-import dev.avinlang.marshal.top.{App, Ask, KillJob, Overview, Page, Stay}
-import dev.avinlang.tui.{Char, Down, End, Grid, KeyPress}
+import dev.avinlang.marshal.top.{App, Ask, KillJob, Overview, Page, Quit, Stay}
+
+import dev.avinlang.tui.{
+  Backspace, Char, Ctrl, Delete, Down, End, Enter, Escape, F, Grid, Home, Key, KeyPress, Left,
+  PageDown, Paste, Resize, Right, Stop
+}
 
 // A job of the listing: `state`, at `level`, with `extra` changes made by the caller.
 tj(id: long, state: string, level: string = "normal", outcome: string = "", why: string = "") -> JobView =
@@ -195,3 +200,372 @@ endLoadsHistory()
   val _ = app.handle(KeyPress(End, 0))
   val _ = drawn(app)
   assertEq(app.selected().map(j -> j.id), Some(long(7)))
+
+// Jobs with their own owners, kinds, descriptions and commands, for the filter typed with `/`.
+named() -> Vector[JobView] = [
+  tj(1, "running") with {owner = "avin", kind = "gate", description = "Merge TRAIN 82"},
+  tj(2, "running", "urgent") with {
+    owner = "sysl",
+    kind = "stage2-build",
+    description = "train: stage 2",
+  },
+  tj(3, "queued", why = "blocked (needs 8G, 4G free)") with {
+    owner = "avin",
+    kind = "lint",
+    description = "Übersicht café",
+  },
+  tj(4, "ended", outcome = "timeout") with {
+    owner = "avin",
+    kind = "docs",
+    argv = ["make", "train-docs"],
+  },
+  tj(5, "ended", outcome = "exit") with {owner = "texish", kind = "docs", code = 3},
+]
+
+press(app: App, k: Key)
+  assertEq(app.handle(KeyPress(k, 0)), Stay)
+
+typeText(app: App, text: string)
+  for c in text.chars do press(app, Char(c))
+
+// `app` with the dialog opened, `text` typed and kept.
+filterBy(app: App, text: string)
+  press(app, Char('/'))
+  typeText(app, text)
+  press(app, Enter)
+
+shownIds(app: App) -> Vector[long] = app.shown.map(l -> l.job.id)
+
+// The jobs shown of `jobs` once `text` is typed.
+matching(jobs: Vector[JobView], text: string) -> Vector[long]
+  val app = withOverview(top.overviewOf(jobs, st()))
+  filterBy(app, text)
+  shownIds(app)
+
+@test(
+  "top filter: a word matches a job's number, owner, kind, level, state, description or command, in any case"
+)
+filterFields()
+  assertEq(matching(named(), "train"), [long(1), long(2), long(4)])
+  assertEq(matching(named(), "TRAIN"), [long(1), long(2), long(4)])
+  assertEq(matching(named(), "texish"), [long(5)])
+  assertEq(matching(named(), "stage2"), [long(2)])
+  assertEq(matching(named(), "urgent"), [long(2)])
+  assertEq(matching(named(), "train-docs"), [long(4)])
+  assertEq(matching([tj(17, "running"), tj(18, "running")], "17"), [long(17)])
+  // the state: as the daemon names it, and as the STATE column says it
+  assertEq(matching(named(), "ended"), [long(5), long(4)])
+  assertEq(matching(named(), "timeout"), [long(4)])
+  assertEq(matching(named(), "blocked"), [long(3)])
+  assertEq(matching(listing(), "borrowing"), [long(4)])
+  // a queued job's place in the queue is not its number
+  assertEq(matching(listing(), "#"), [])
+
+@test(
+  "top filter: every word must be found, each anywhere, in any order; blanks around them do not count"
+)
+filterWords()
+  assertEq(matching(named(), "train avin"), [long(1), long(4)])
+  assertEq(matching(named(), "  avin   TRAIN docs "), [long(4)])
+  assertEq(matching(named(), "train texish"), [])
+  assertEq(matching(named(), "   "), [long(1), long(2), long(3), long(5), long(4)])
+  // no pattern language, and a word is not found across two fields
+  assertEq(matching(named(), "tra.n"), [])
+  assertEq(matching(named(), "*"), [])
+  assertEq(matching(named(), "avingate"), [])
+
+@test("top filter: text beyond ASCII matches in either case and however its accents are encoded")
+filterNonAscii()
+  assertEq(matching(named(), "über"), [long(3)])
+  assertEq(matching(named(), "CAFÉ"), [long(3)])
+  assertEq(matching(named(), "cafe\u{301}"), [long(3)])
+  val greek = [
+    tj(1, "running") with {description = "ΟΔΟΣ"},
+    tj(2, "running") with {description = "漢字 build"},
+  ]
+  assertEq(matching(greek, "οδοσ"), [long(1)])
+  assertEq(matching(greek, "字"), [long(2)])
+
+@test(
+  "top filter: the table narrows at each key; Backspace, Delete, the arrows, Home, End and Ctrl-U edit the text"
+)
+filterEditing()
+  val app = withOverview(top.overviewOf(named(), st()))
+  press(app, Char('/'))
+  assertEq(shownIds(app).length, 5)
+  typeText(app, "do")
+  assertEq(shownIds(app), [long(5), long(4)])
+  typeText(app, "x")
+  assertEq(shownIds(app), [])
+  press(app, Backspace)
+  assertEq(app.text, "do")
+  assertEq(shownIds(app), [long(5), long(4)])
+  press(app, Home)
+  typeText(app, "é")
+  assertEq(app.text, "édo")
+  press(app, Right)
+  press(app, Left)
+  press(app, Left)
+  press(app, Delete)
+  assertEq(app.text, "do")
+  press(app, End)
+  typeText(app, "cs")
+  assertEq(app.text, "docs")
+  // an accent goes with its letter
+  typeText(app, "e\u{301}")
+  press(app, Backspace)
+  assertEq(app.text, "docs")
+  assertEq(app.handle(KeyPress(Char('u'), Ctrl)), Stay)
+  assertEq(app.text, "")
+  assertEq(shownIds(app).length, 5)
+  // nothing to erase, and keys that edit nothing
+  press(app, Backspace)
+  press(app, Delete)
+  press(app, Down)
+  assertEq(app.handle(KeyPress(Char('x'), Ctrl)), Stay)
+  assertEq(app.text, "")
+  // a paste is one line
+  assertEq(app.handle(Paste("avin\ntrain")), Stay)
+  assertEq(app.text, "avin train")
+  assertEq(shownIds(app), [long(1), long(4)])
+
+@test("top filter: letters that are keys of the table go into the text while the dialog is open")
+filterTakesEveryKey()
+  val app = withOverview(top.overviewOf(named(), st()))
+  press(app, F(4))
+  typeText(app, "qkfophls/?")
+  assertEq(app.text, "qkfophls/?")
+  assertEq(app.filter, top.ShowAll)
+  assertEq(app.owner, None)
+  assert(not app.helpShown())
+  // a resize leaves the dialog open; Ctrl-C and a stop end top
+  assertEq(app.handle(Resize(100, 30)), Stay)
+  typeText(app, "!")
+  assertEq(app.text, "qkfophls/?!")
+  assertEq(app.handle(KeyPress(Char('c'), Ctrl)), Quit)
+  assertEq(app.handle(Stop(15)), Quit)
+
+@test(
+  "top filter: Enter keeps the text, the dialog opens on it again, and Escape there puts it and the highlight back"
+)
+filterKeepAndCancel()
+  val app = withOverview(top.overviewOf(named(), st()))
+  filterBy(app, "train")
+  press(app, Down)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  press(app, Char('/'))
+  typeText(app, " docs")
+  assertEq(shownIds(app), [long(4)])
+  assertEq(app.selected().map(j -> j.id), Some(long(4)))
+  press(app, Escape)
+  assertEq(app.text, "train")
+  assertEq(shownIds(app), [long(1), long(2), long(4)])
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  // an empty text and Enter removes it
+  press(app, Char('/'))
+  for _ in 0..<5 do press(app, Backspace)
+  press(app, Enter)
+  assertEq(app.text, "")
+  assertEq(shownIds(app).length, 5)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+
+@test(
+  "top filter: Escape closes an open log first, then drops the filter, the highlight staying on its job"
+)
+filterEscapeDrops()
+  val app = withOverview(top.overviewOf(named(), st()))
+  filterBy(app, "docs")
+  press(app, Down)
+  press(app, Enter)
+  assertEq(app.logOf.map(j -> j.id), Some(long(4)))
+  press(app, Escape)
+  assertEq(app.logOf, None)
+  assertEq(app.text, "docs")
+  press(app, Escape)
+  assertEq(app.text, "")
+  assertEq(shownIds(app).length, 5)
+  assertEq(app.selected().map(j -> j.id), Some(long(4)))
+  press(app, Escape)
+  assertEq(shownIds(app).length, 5)
+
+@test(
+  "top filter: the highlight stays on its job while the job matches, through a text that matches nothing too"
+)
+filterHighlight()
+  val app = withOverview(top.overviewOf(named(), st()))
+  press(app, Down)
+  press(app, Down)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  press(app, Char('/'))
+  typeText(app, "train")
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  typeText(app, "zz")
+  assertEq(app.selected(), None)
+  press(app, Backspace)
+  press(app, Backspace)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+
+@test("top filter: it holds beside f and o, which keep their meaning")
+filterWithStatesAndOwners()
+  val app = withOverview(top.overviewOf(named(), st()))
+  filterBy(app, "train")
+  press(app, Char('f'))
+  assertEq(app.filter, top.ShowRunning)
+  assertEq(shownIds(app), [long(1), long(2)])
+  // the first owner of all the jobs there are, matching or not
+  press(app, Char('o'))
+  assertEq(app.owner, Some("avin"))
+  assertEq(shownIds(app), [long(1)])
+  assert(
+    screen(drawn(app)).contains("filter: running, train  owner: avin  1 of 1 job"),
+    screen(drawn(app)),
+  )
+  press(app, Char('f'))
+  assertEq(shownIds(app), [])
+  assert(screen(drawn(app)).contains("no queued job of avin matches `train`"), screen(drawn(app)))
+  press(app, Escape)
+  assertEq(app.filter, top.ShowQueued)
+  assertEq(app.owner, Some("avin"))
+  assertEq(shownIds(app), [long(3)])
+
+@test(
+  "top filter: a refresh brings in jobs that match and drops those gone, the highlight on its job, and none that do not"
+)
+filterRefresh()
+  val app = withOverview(top.overviewOf(named(), st()))
+  filterBy(app, "train")
+  press(app, Down)
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  val more = [
+    tj(8, "running") with {description = "train 9"},
+    tj(9, "running") with {description = "other"},
+  ]
+  app.update(top.overviewOf(more ++ named().drop(1), st()))
+  assertEq(shownIds(app), [long(8), long(2), long(4)])
+  assertEq(app.selected().map(j -> j.id), Some(long(2)))
+  // every match goes, and one comes back
+  app.update(top.overviewOf([tj(9, "running")], st()))
+  assertEq(shownIds(app), [])
+  assertEq(app.selected(), None)
+  assertEq(app.handle(KeyPress(Char('k'), 0)), Stay)
+  assertEq(app.message, "no job selected")
+  app.update(top.overviewOf(more, st()))
+  assertEq(app.selected().map(j -> j.id), Some(long(8)))
+  // the dialog's text holds across a refresh too
+  press(app, Char('/'))
+  typeText(app, " 9")
+  app.update(top.overviewOf(more ++ named(), st()))
+  assertEq(shownIds(app), [long(8)])
+
+@test("top filter: k kills the highlighted job of those shown, never one hidden")
+filterKill()
+  val app = withOverview(top.overviewOf(named(), st()))
+  val _ = drawn(app)
+  // the highlight is on job 1, which the filter hides
+  filterBy(app, "stage")
+  val _ = drawn(app)
+  press(app, Char('k'))
+  assertEq(app.confirming.map(j -> j.id), Some(long(2)))
+  assertEq(app.handle(KeyPress(Char('y'), 0)), KillJob(2))
+  // with nothing shown there is nothing to kill
+  filterBy(app, "nothing-such")
+  val _ = drawn(app)
+  press(app, Char('k'))
+  assertEq(app.confirming, None)
+  assertEq(app.message, "no job selected")
+
+@test(
+  "top filter: the screen says what is in force and how many jobs match, and when none does, at 40 columns too"
+)
+filterShown()
+  val app = withOverview(top.overviewOf(named(), st()))
+  assert(screen(drawn(app)).contains("filter: all"), screen(drawn(app)))
+  filterBy(app, "train")
+  assert(drawn(app).rowText(0).endsWith("filter: train  3 of 5 jobs"), drawn(app).rowText(0))
+  for w in [40, 60, 80]
+    val text = screen(drawn(app, w))
+    assert(text.contains("filter: train  3 of 5 jobs"), text)
+  filterBy(app, " no such text")
+  for w in [40, 60, 80, 120]
+    val text = screen(drawn(app, w))
+    assert(text.contains("0 of 5 jobs"), text)
+    assert(text.contains("no job matches `train no such text`"), text)
+  // the count shows whole beside a text too long for the line
+  filterBy(app, "x" repeat 100)
+  assert(screen(drawn(app, 40)).contains("…  0 of 5 jobs"), screen(drawn(app, 40)))
+  // the dialog fits any screen
+  press(app, Char('/'))
+  for w in 1..12
+    for h in 1..12
+      val _ = drawn(app, w, h)
+
+@test(
+  "top filter: PgDn goes on to the earlier jobs that match, 2,000 looked through at a press, and End to the oldest"
+)
+filterHistory()
+  val app = withOverview(top.overviewOf(named(), st()))
+  // jobs 6000 down to 1001, one of them, 1500, in a train
+  val old = (6000..1001 by -1).map(
+    i -> tj(long(i), "ended", outcome = "exit") with {
+      description = if i == 1500 then "old train" else "plain",
+    }
+  ).toVector
+  var pages = 0
+  app.history = Some(
+    (before, limit) ->
+      pages += 1
+      Ok(top.pageOf(old, before, limit))
+  )
+  filterBy(app, "train")
+  press(app, End)
+  assertEq(shownIds(app), [long(1), long(2), long(4), long(1500)])
+  assertEq(app.selected().map(j -> j.id), Some(long(1500)))
+  assertEq(pages, 50)
+  assertEq(app.among, 5005)
+  // `f` round to all again forgets the pages; PgDn then looks through a bounded number at a time
+  for _ in 0..<4 do press(app, Char('f'))
+  assertEq(shownIds(app), [long(1), long(2), long(4)])
+  press(app, Home)
+  for _ in 0..<2 do press(app, Down)
+  for n in 1..2
+    pages = 0
+    press(app, PageDown)
+    assertEq(app.message, "no match in 2,000 earlier jobs; PgDn looks further")
+    assertEq(pages, top.SearchPages)
+    assertEq(app.among, 5 + 2000 * n)
+    assertEq(app.selected().map(j -> j.id), Some(long(4)))
+  press(app, PageDown)
+  assertEq(app.selected().map(j -> j.id), Some(long(1500)))
+  press(app, PageDown)
+  assertEq(app.message, "no earlier job matches")
+  // the pages loaded are there without the filter, each job once
+  press(app, Escape)
+  assertEq(shownIds(app).length, 5005)
+  assertEq(shownIds(app).distinct.length, 5005)
+
+@test("top filter: the first match among earlier jobs is found when none of the snapshot's matches")
+filterHistoryFromNothing()
+  val app = withOverview(top.overviewOf(named(), st()))
+  val old = (90..10 by -1).map(i -> tj(long(i), "ended", outcome = "exit")).toVector
+  // the log holds the snapshot's ended jobs too
+  val log = named().filter(j -> j.state == "ended").reverse ++ old
+  app.history = Some((before, limit) -> Ok(top.pageOf(log, before, limit)))
+  filterBy(app, "42")
+  assert(
+    screen(drawn(app)).contains("no job matches `42`; PgDn looks through earlier ones"),
+    screen(drawn(app)),
+  )
+  press(app, PageDown)
+  assertEq(shownIds(app), [long(42)])
+  assertEq(app.selected().map(j -> j.id), Some(long(42)))
+  press(app, Escape)
+  assertEq(shownIds(app).distinct.length, shownIds(app).length)
+
+@test("top filter: the help and `marshal top --help` name its keys")
+filterHelp()
+  val help = top.helpLines.mkString("\n")
+  assert(help.contains("/  F4"), help)
+  assert(cli.commandHelp("top").get.contains(help), "top --help")
+  // whole on a screen of 80 columns, inside the help's border
+  val from = top.helpLines.indexWhere(l -> l.startsWith("/  F4"))
+  for l in top.helpLines.slice(from, from + 4) do assert(l.charCount <= 77, l)
