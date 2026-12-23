@@ -88,8 +88,9 @@ class Job(
   var stopByPid: long = 0
   var stopWas: string = ""
 
-// An owner reservation: for whom, opened at `since`, standing until `until` (wall clock).
-data SavedReservation(owner: string, since: long, until: long) derives JsonEncoder, JsonDecoder
+// An owner reservation: for whom, opened at `since`, standing until `until` (wall clock), and the bytes
+// of the budget it is for, 0 for the whole machine.
+data SavedReservation(owner: string, since: long, until: long, mem: long = 0) derives JsonEncoder, JsonDecoder
 
 // What the daemon saves after every change, and reads when it starts: the pid of the process that
 // wrote it, the next job's id, whether the queue is paused, the reservation standing, the instant
@@ -480,17 +481,26 @@ sparingWhy(spared: Vector[sched.Running], cfg: sched.Config) -> string
   if spared.isEmpty then return ""
   s"; lets ${spared.map(r -> s"#${r.job.id}").mkString(", ")} finish until it has waited ${ledger.shortDuration(cfg.spareWait)}"
 
+// What a job that waits for the reserving `owner`'s jobs waits for: `starts once it fits beside rel's
+// waiting job (20G)`, or `… beside rel's 3 waiting jobs (31G)`, `n` of them needing `bytes` in all.
+ownerWaitsText(owner: string, n: int, bytes: long) -> string
+  val jobs = if n == 1 then "waiting job" else s"$n waiting jobs"
+  s"starts once it fits beside $owner's $jobs (${sizeText(bytes)})"
+
 // Why queued job `j` has not started, after a pass that did not start it: `ls`'s WHY. `held` and
 // `paused` are the job's hold and the queue's; `firstAfter` the first of its `after` jobs not ended;
 // `nomination` the room held for it, with the jobs it preempted; `blocker` the first eligible job
-// ahead of it that did not start; `reservedFor` the owner of the reservation standing, if any;
+// ahead of it that did not start; `reservedFor` the owner the whole machine is reserved for, if any;
 // `polite` whether `cfg.budget` is polite mode's share, which a job blocked by it is told against
 // what running jobs are counted at now (`sched.counted`), not what they reserved when they started.
 // `blockerOwner` is the blocker's owner, and `stopped` how a job stopped before was stopped
 // (`stopsPhrase`; by `j.stops` as preemptions where empty): a job stopped before that is held back
 // names the first job waiting ahead of it (`sched.reborrows`); `beside` is the room it may take beside
 // any one of the jobs waiting ahead (`sched.roomBeside`), so one that would fit there is not told to
-// wait for them.
+// wait for them. `ownerWaits` is what a job stopped `sched.MaxStops` times waits for under a reservation
+// (`ownerWaitsText`; empty where it does not). Beside a share reserved, `kept` is the room it keeps from
+// the job for the owner `keptFor` (`sched.keptFrom`), and `past` the reservation where the job is larger
+// than all it leaves (`sched.pastRest`).
 whyOf(
     j: sched.Job,
     state: string,
@@ -506,7 +516,11 @@ whyOf(
     polite: bool = false,
     blockerOwner: string = "",
     stopped: string = "",
-    beside: long = 0
+    beside: long = 0,
+    ownerWaits: string = "",
+    kept: long = 0,
+    keptFor: string = "",
+    past: Option[sched.Reservation] = None
 ) -> string
   if state == "held" then return "held"
   for id in firstAfter.toList do return s"after #$id"
@@ -529,6 +543,8 @@ whyOf(
     val ts = if tsHeld > 0 then s"; take-slot holds ${sizeText(tsHeld)}" else ""
     val politely = if polite then "polite: " else ""
     return s"${politely}cannot fit now (needs ${sizeText(j.resv)}, at most ${sizeText(room)} could be freed$ts)"
+  // larger than all a share leaves (`sched.pastRest`): it waits for the share to be unused
+  for v in past.toList do return s"cannot fit beside the ${sizeText(v.mem)} reserved for ${v.owner} (needs ${sizeText(j.resv)}); borrows what ${v.owner} leaves unused"
   for r in running.filter(r -> r.job.exclusive).headOption.toList do return s"exclusive #${r.job.id} running"
   if j.exclusive and running.nonEmpty
     val outside = running.count(r -> r.outside)
@@ -539,9 +555,8 @@ whyOf(
   val borrows = not j.quick and (blocker.isDefined or reservedFor.exists(o -> o != j.owner))
   if j.noBorrow and borrows
     val was = if stopped.nonEmpty then stopped else stopsPhrase(j.stops, 0)
-    // stopped as often as a borrower may be, it waits another owner's reservation out (`sched.sitsOut`)
-    if j.stops >= sched.MaxStops
-      for o in reservedFor.toList do if o != j.owner then return s"$was; reserved for $o"
+    // stopped as often as a borrower may be, it waits for the reserving owner's (`sched.waitsForOwner`)
+    if ownerWaits.nonEmpty then return s"$was; $ownerWaits"
     // the job passed over that needs the room it would take
     if not sched.reborrows(j, blocker.isDefined, beside, cfg)
       for b in blocker.toList
@@ -549,16 +564,18 @@ whyOf(
         return s"$was; waits while #$b$whose waits"
   val counted = sched.counted(running, cfg)
   val others = noms.filter(n -> n.id != j.id).map(n -> n.memory).sum
-  val free = cfg.budget - counted - others
+  val free = cfg.budget - counted - others - kept
   val outsideHeld = running.filter(r -> r.outside).map(r -> sched.held(r)).sum
-  val takeSlot = if outsideHeld > 0 then s"; take-slot holds ${sizeText(outsideHeld)}" else ""
+  val takeSlot = (if kept > 0 then s"; ${sizeText(kept)} kept for $keptFor" else "") + (
+    if outsideHeld > 0 then s"; take-slot holds ${sizeText(outsideHeld)}" else ""
+  )
   val needs = sched.charge(j, cfg)
   if needs > free
     return if polite
       s"polite: blocked (needs ${sizeText(needs)}; ${sizeText(counted + others)} of the ${sizeText(cfg.budget)} polite budget in use$takeSlot)"
     else s"blocked (needs ${sizeText(needs)}, ${sizeText(free)} free$takeSlot)"
   // what the live check (`sched.fits`) leaves of the reading, its floor aside
-  val machine = reading.available + sched.returned(reading.returning) - sched.pooled(running, cfg) - others
+  val machine = reading.available + sched.returned(reading.returning) - sched.pooled(running, cfg) - others - kept
   if machine < j.resv + cfg.memFloor then return s"blocked (machine: ${sizeText(machine)} free$takeSlot)"
   // the soft CPU check is named last of the reasons: memory is the hard limit, and a job held by both
   // says memory, so that a new job's first unmeasured seconds do not flip every queued job's WHY

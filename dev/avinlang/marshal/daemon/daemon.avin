@@ -302,16 +302,21 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       paused = false
       dirty = true
       reply.send(Done("marshal: the queue is released"))
-    Reserve(owner, forMs) ->
+    Reserve(owner, forMs, mem) ->
       if owner.isEmpty then return reply.send(Failed("reserve needs --owner <name>"))
       if forMs <= 0 or forMs > MaxReserveMs then return reply.send(Failed("reserve needs --for <t>, at most 24h"))
+      if mem < 0 then return reply.send(Failed("reserve needs --mem <size>, or none for the whole machine"))
       val t = now()
-      reservation = Some(SavedReservation(owner, t, t + forMs))
+      // changed in place, an owner's reservation goes on from when it opened
+      val since = standing().filter(r -> r.owner == owner).map(r -> r.since).getOrElse(t)
+      // a share of the whole budget or more is the whole machine
+      val share = if mem >= config.budget then 0 else mem
+      reservation = Some(SavedReservation(owner, since, t + forMs, share))
       dirty = true
+      val means = if share == 0 then "other owners' jobs start only as borrowers"
+        else s"other owners' jobs run in the rest, and borrow what $owner leaves unused"
       reply.send(
-        Done(
-          s"marshal: reserved for $owner for ${marshal.formatMillis(forMs)}: other owners' jobs start only as borrowers"
-        )
+        Done(s"marshal: ${marshal.reservedText(owner, share)} for ${marshal.formatMillis(forMs)}: $means")
       )
     Unreserve ->
       val was = reservation
@@ -388,7 +393,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       reading.swapUsed,
       Native.containment(),
       paused,
-      standing().map(r -> ReservationView(r.owner, r.until, r.until - t)),
+      standing().map(r -> ReservationView(r.owner, r.until, r.until - t, r.mem)),
       nominations,
       running.length,
       queued.length,
@@ -976,7 +981,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       cfg,
       t,
       evictAfter,
-      res.map(v -> sched.Reservation(v.owner, v.since))
+      res.map(v -> sched.Reservation(v.owner, v.since, v.mem))
     )
     val victims = MutableMap[long, Vector[long]]()
     val awaited = Buffer[long]()
@@ -1109,14 +1114,28 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     var aheadMost: long = 0
     // the highest-level job stopped before that fits but is held back, and so holds back lower levels
     var refused: Option[sched.Job] = None
-    val reservation = res.map(v -> sched.Reservation(v.owner, v.since))
-    for sj in sched.passOrder(waiting, reservation, noms)
+    val reservation = res.map(v -> sched.Reservation(v.owner, v.since, v.mem))
+    val whole = sched.wholeOf(reservation, cfg)
+    val share = sched.shareOf(reservation, cfg)
+    val first = sched.takenFirst(waiting, running, r, cfg, reservation)
+    val waitingFirst = waiting.filter(x -> first.contains(x.id))
+    var pastFirst = false
+    for sj in sched.passOrder(waiting, first, noms)
+      // the jobs in a share hold back none of the jobs after them
+      if share.isDefined and not pastFirst and not first.contains(sj.id)
+        pastFirst = true
+        blocker = None
+        blockerOwner = ""
+        aheadMost = 0
+        refused = None
       // a take-slot waiter has no WHY of its own, but holds back the jobs after it
       if sj.outside
         if blocker.isEmpty then blocker = Some(sj.id)
         continue
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
+      val terms = sched.termsOf(sj, first, waitingFirst, running, noms, r, cfg, reservation)
+      val awaitsOwner = sched.waitsForOwner(sj, waitingFirst, running, r, cfg, reservation)
       val plain = whyOf(
         sj,
         j.state,
@@ -1128,21 +1147,27 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         nominations.find(n -> n.id == sj.id),
         cfg,
         blocker,
-        res.map(v -> v.owner),
+        whole.map(v -> v.owner),
         cfg.budget < config.budget,
         blockerOwner,
         stopsPhrase(j.preemptions, j.evictions),
-        sched.roomBeside(running, r, cfg, aheadMost)
+        sched.roomBeside(running, r, terms.limits, aheadMost),
+        if awaitsOwner then whole.map(
+          v -> ownerWaitsText(v.owner, waitingFirst.length, sched.owedTo(waitingFirst, [], running, r, cfg))
+        ).getOrElse("") else "",
+        terms.kept,
+        share.map(v -> v.owner).getOrElse(""),
+        if terms.past then share else None
       )
       val t = now()
       val said = refused match
         Some(x) if whyKind(plain) == "behind higher" and sched.rank(sj.level) < sched.rank(x.level) -> s"behind #${x.id}"
         // only the first job blocked may preempt, so only it waits for a borrower it spares
         _ if blocker.isEmpty and (whyKind(plain) == "memory" or whyKind(plain) == "machine") ->
-          plain + sparingWhy(sched.sparing(sj, running, noms, r, cfg, t, reservation), cfg)
+          plain + sparingWhy(sched.sparing(sj, running, terms.room, r, cfg, t, terms.claim), cfg)
         _ -> plain
-      if refused.isEmpty and whyKind(plain) == "preempted" and not sched.sitsOut(sj, reservation)
-        if sched.fits(sj, running, [], noms, r, cfg) then refused = Some(sj)
+      if refused.isEmpty and whyKind(plain) == "preempted" and not awaitsOwner
+        if sched.fits(sj, running, [], terms.room, r, cfg) then refused = Some(sj)
       // a job that would start but waits at its quiet gate says how its wait stands
       val why = if said == "starting" and atGate(j)
         marshal.gateWhy(j.gate, t, j.spec.quietLoad, config.quietSettleMs, quietWaitOf(j.spec))
@@ -1159,9 +1184,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           [("why_kind", Json.str(kind))] ++ startFacts(j).filter(x -> x.0 != "why_before")
         )
       // a job not even near fitting holds back nothing (`sched.nearFit`)
-      // nor does one that sits out the reservation (`sched.sitsOut`)
-      val standing = sched.eligible(sj) and not sched.sitsOut(sj, reservation)
-      if standing and sched.nearFit(sj, running, r, cfg)
+      // nor does one that waits for the reserving owner, or is larger than all a share leaves
+      val standing = sched.eligible(sj) and not awaitsOwner and not terms.past
+      if standing and sched.nearFit(sj, running, r, terms.limits)
         if sched.charge(sj, cfg) > aheadMost then aheadMost = sched.charge(sj, cfg)
         if blocker.isEmpty
           blocker = Some(sj.id)
