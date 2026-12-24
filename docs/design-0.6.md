@@ -602,7 +602,7 @@ delay, as an enforced time limit does for backfill (section 2).
   job only where that one ran before the window opened, or has been stopped `MaxStops` times already
   (3.2, I7). Jobs already running when the window opens are not borrowers and finish normally, but that an
   urgent or critical job of the owner stops low ones as it does outside a window. Another owner's job stops
-  none of the owner's low jobs.
+  none of the owner's jobs but a borrower that started past it.
   A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. Precedent: Slurm reservations, made preemptible rather than
   exclusive. **No job that started normally is killed to make room, but a low one for an urgent or
   critical job** (open point 6): work that has taken time on the machine is worth keeping, and `--low`
