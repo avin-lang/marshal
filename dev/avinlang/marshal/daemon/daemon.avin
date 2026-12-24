@@ -1318,10 +1318,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val running = schedRunningAll()
     val noms = nominations.map(n -> sched.Nomination(n.id, n.memory))
     val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector ++ schedWaiters()
-    var blocker: Option[long] = None
-    var blockerOwner = ""
-    // the most any one job passed over that could fit with marshal's work gone is charged (`sched.roomBeside`)
-    var aheadMost: long = 0
+    // the jobs passed over that could fit with marshal's work gone, and take-slot's waiters
+    var passed: Vector[sched.Job] = []
     // the highest-level job stopped before that fits but is held back, and so holds back lower levels
     var refused: Option[sched.Job] = None
     val reservation = res.map(v -> sched.Reservation(v.owner, v.since, v.mem))
@@ -1335,14 +1333,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       // the jobs in a share hold back none of the jobs after them
       if share.isDefined and not pastFirst and not first.contains(sj.id)
         pastFirst = true
-        blocker = None
-        blockerOwner = ""
-        aheadMost = 0
+        passed = []
         refused = None
       // a take-slot waiter has no WHY of its own, but holds back the jobs after it
       if sj.outside
-        if blocker.isEmpty then blocker = Some(sj.id)
+        passed = passed ++ [sj]
         continue
+      val blocker = passed.find(x -> x.outside or sched.holdsBack(x, sj))
+      val aheadMost = sched.mostAhead(passed.filter(x -> not x.outside), sj, cfg)
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
       val terms = sched.termsOf(sj, first, waitingFirst, running, noms, r, cfg, reservation)
@@ -1358,14 +1356,16 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         noms,
         nominations.find(n -> n.id == sj.id),
         cfg,
-        blocker,
+        blocker.map(x -> x.id),
         whole.map(v -> v.owner),
         cfg.budget < config.budget,
-        blockerOwner,
+        blocker.map(x -> x.owner).getOrElse(""),
         stopsPhrase(j.preemptions, j.evictions),
         sched.roomBeside(running, r, terms.limits, aheadMost),
         if awaitsOwner then whole.map(
-          v -> ownerWaitsText(v.owner, waitingFirst.length, sched.owedTo(waitingFirst, [], running, r, cfg))
+          v ->
+            val ahead = sched.keepingFrom(sj, waitingFirst)
+            ownerWaitsText(v.owner, ahead.length, sched.owedTo(ahead, [], running, r, cfg))
         ).getOrElse("") else "",
         terms.kept,
         share.map(v -> v.owner).getOrElse(""),
@@ -1375,9 +1375,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val t = now()
       val said = refused match
         Some(x) if whyKind(plain) == "behind higher" and sched.rank(sj.level) < sched.rank(x.level) -> s"behind #${x.id}"
-        // only the first job blocked may preempt, so only it waits for a borrower it spares
+        // only the first job blocked may preempt, so only it waits for a borrower it spares, or may not stop
         _ if blocker.isEmpty and (whyKind(plain) == "memory" or whyKind(plain) == "machine") ->
           plain + sparingWhy(sched.sparing(sj, running, terms.room, r, cfg, t, terms.claim), cfg)
+            + aboveWhy(sched.heldAbove(sj, running, terms.room, r, cfg, t, terms.claim))
         _ -> plain
       if refused.isEmpty and whyKind(plain) == "preempted" and not awaitsOwner
         if sched.fits(sj, running, [], terms.room, r, cfg) then refused = Some(sj)
@@ -1400,10 +1401,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       // nor does one that waits for the reserving owner or a quick slot, or is larger than all a share leaves
       val standing = sched.eligible(sj) and not awaitsOwner and not terms.past and waitsForSlot.isEmpty
       if standing and sched.nearFit(sj, running, r, terms.limits)
-        if sched.charge(sj, cfg) > aheadMost then aheadMost = sched.charge(sj, cfg)
-        if blocker.isEmpty
-          blocker = Some(sj.id)
-          blockerOwner = sj.owner
+        passed = passed ++ [sj]
 
   // A `stop --wait` once nothing runs, and a `restart --wait` once no critical or exclusive job runs.
   // One at a time: the other's client asks the next image, or finds the daemon stopped.

@@ -9,7 +9,7 @@ module tests
 // though each would have fit in the room left beside it.
 import dev.avinlang.marshal.daemon
 import dev.avinlang.marshal.sched
-import dev.avinlang.marshal.sched.{Job, Running, Config, Start, Preempt, Nominate}
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, PressureNormal, Start, Preempt, Nominate}
 import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical}
 
 // A job of `owner`, stopped `stops` times before (so with `noBorrow`) where `stops` is above 0.
@@ -56,8 +56,8 @@ rbHeldWhileOwnerWaits()
   assertEq(rbDecide([owner, back], [before]), [])
   // a fresh job of the same size borrows: only a job stopped before is held
   assertEq(rbDecide([owner, rbJob(3, Normal, 14, "dev", since = 90)], [before]), [Start(3, true)])
-  // a critical job stopped before is held the same: the owner's job of any level could preempt it
-  assertEq(rbDecide([owner, rbJob(4, Critical, 14, "dev", since = 90, stops = 1)], [before]), [])
+  // a critical job stopped before borrows too: the owner's normal job could not preempt it
+  assertEq(rbDecide([owner, rbJob(4, Critical, 14, "dev", since = 90, stops = 1)], [before]), [Start(4, true)])
   // one that fits beside the owner's job borrows: the owner's job never needs its room
   assertEq(rbDecide([owner, rbJob(6, Normal, 4, "dev", since = 90, stops = 1)], [before]), [Start(6, true)])
 
@@ -109,16 +109,16 @@ rbOutsideReservation()
   // the owner of a standing reservation is not a borrower either, whatever its stops
   assertEq(rbDecide([rbJob(2, Normal, 4, "rel", since = 90, stops = 5)], [before]), [Start(2, false)])
 
-@test("reborrow: an owner's job the CPU check holds holds back an urgent job stopped before")
+@test("reborrow: an owner's normal job the CPU check holds does not hold back an urgent job stopped before")
 rbOwnerCpuHeld()
   val cfg = Config(32 * scG, cpuLimit = 1800)
   // a 2G job of another owner, from before the window, is counted using all 18 cores
   val busy = Running(rbJob(9, Normal, 2, "x"), 10, 0, false, cores = 1800)
   val owner = rbJob(5, Normal, 26, "rel", since = 80)
   val back = rbJob(2, Urgent, 8, "dev", since = 90, stops = 1)
-  // urgent jobs ignore the CPU check, but once cores free up the owner's job may preempt it: 6G of
-  // the 32G is left beside it
-  assertEq(rbDecide([owner, back], [busy], cfg = cfg), [])
+  // urgent jobs ignore the CPU check, and once cores free up the owner's job may not preempt it, though
+  // only 6G of the 32G is left beside that
+  assertEq(rbDecide([owner, back], [busy], cfg = cfg), [Start(2, true)])
   assertEq(rbDecide([back], [busy], cfg = cfg), [Start(2, true)])
   // one that fits beside the owner's job borrows
   assertEq(rbDecide([owner, rbJob(3, Urgent, 4, "dev", since = 90, stops = 1)], [busy], cfg = cfg), [Start(3, true)])
@@ -257,22 +257,23 @@ rbBound()
 
 @test("reborrow: a job stopped MaxStops times needs the room of all the owner's waiting jobs, and holds nothing back meanwhile")
 rbBoundOwnerWaits()
-  // the owner's normal jobs wait for cores alone; an urgent job does not wait for cores
-  val cfg = Config(32 * scG, cpuLimit = 100)
-  val busy = Running(rbJob(9, Normal, 4, "x"), 10, 0, false, cores = 100)
-  val o1 = rbJob(5, Normal, 12, "rel", since = 80)
-  val o2 = rbJob(6, Normal, 12, "rel", since = 81)
+  // the owner's critical jobs wait for the landing lane alone; an urgent job does not
+  val lane = Reading(PressureNormal, 64 * scG, landingFree = false)
+  val pass = (jobs: Vector[Job]) ->
+    sched.decide(jobs, [scRun(rbJob(9, Normal, 4, "x"), 10)], [], lane, scCfg, 100, 0, rbRel)
+  val o1 = rbJob(5, Critical, 12, "rel", since = 80)
+  val o2 = rbJob(6, Critical, 12, "rel", since = 81)
   // 4 + 12 + 12 leaves 4G: a job of 4G starts, one of 5G waits, though it fits beside either alone
-  assertEq(rbDecide([o1, o2, rbJob(2, Urgent, 4, "dev", since = 90, stops = 3)], [busy], cfg = cfg), [Start(2, false)])
+  assertEq(pass([o1, o2, rbJob(2, Urgent, 4, "dev", since = 90, stops = 3)]), [Start(2, false)])
   val big = rbJob(2, Urgent, 5, "dev", since = 90, stops = 3)
-  assertEq(rbDecide([o1, o2, big], [busy], cfg = cfg), [])
-  assertEq(rbDecide([o1, big], [busy], cfg = cfg), [Start(2, false)])
+  assertEq(pass([o1, o2, big]), [])
+  assertEq(pass([o1, big]), [Start(2, false)])
   // meanwhile it holds nothing back: a job behind it borrows the room
-  assertEq(rbDecide([o1, o2, big, rbJob(3, Urgent, 5, "dev", since = 95)], [busy], cfg = cfg), [Start(3, true)])
+  assertEq(pass([o1, o2, big, rbJob(3, Urgent, 5, "dev", since = 95)]), [Start(3, true)])
   // a held job of the owner, and one that could never fit, need no room
   val held = Job(o2.id, o2.seq, o2.level, o2.resv, 80, held = true, owner = "rel")
-  assertEq(rbDecide([o1, held, big], [busy], cfg = cfg), [Start(2, false)])
-  assertEq(rbDecide([o1, rbJob(6, Normal, 60, "rel", since = 81), big], [busy], cfg = cfg), [Start(2, false)])
+  assertEq(pass([o1, held, big]), [Start(2, false)])
+  assertEq(pass([o1, rbJob(6, Critical, 60, "rel", since = 81), big]), [Start(2, false)])
 
 @test("reborrow: a job stopped MaxStops times that does not fit takes its turn as any other job of its owner does")
 rbBoundTakesItsTurn()
