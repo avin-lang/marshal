@@ -1062,7 +1062,7 @@ after a timeout of this key: next deadline ≥ 1.5 × the deadline hit, until a 
 The duration only ever sets this limit and the ETA. Nothing else reads it (I5).
 
 **What kills, and when.** The daemon's deadline timer is the only time-based killer. At the
-deadline it takes a stack sample (6.2), sends SIGTERM to the whole job, and sends SIGKILL after
+deadline it takes a stack sample (6.1), sends SIGTERM to the whole job, and sends SIGKILL after
 `kill_grace` (30s). The outcome is `timeout`. `--quiet-timeout` kills the same way when the log has
 been silent for that long (outcome `quiet`). The other killers are preemption (3.2), eviction and
 OOM (3.5), the memory limit (5.2), a runaway's stop (5.3) and `marshal kill`. Each is a distinct
