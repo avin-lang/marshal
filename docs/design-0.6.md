@@ -28,6 +28,9 @@ clock, and the e2e ones against a real daemon.
   is preempted the moment J would fit without it.) Two waits are longer, and both bounded: J leaves a
   borrower of its own level that has run long alone until J has been eligible for `spareWait`, 30 minutes (I6), and a
   job stopped `MaxStops` times is not stopped again, but starts only where J fits beside it (I7).
+  Under a reservation the owner's jobs come first in the pass whatever their level, and "behind" keeps its
+  meaning by level: a job of the owner may wait on others' borrowers of a higher level (3.4), and holds
+  back no job of a higher level than its own.
   This binds while J **could fit**: while
   `J.resv ≤ room₀`, where `room₀` is the most any one job could reserve with every job marshal
   started gone and nothing nominated — the budget less what take-slot's runs hold, and the
@@ -56,7 +59,8 @@ clock, and the e2e ones against a real daemon.
   J and ignore it), and J starts first once cores free up. That wait is bounded by marshal's own
   running work.
 - **I3a No standing nomination.** A nomination exists only for the first eligible job in order that
-  could fit and does not fit, and only while it would fit once the jobs already stopping are gone.
+  could fit and does not fit (under a reservation also for the first one of a higher level than the
+  owner's that waits), and only while it would fit once the jobs already stopping are gone.
   A job held, made unready, killed, started or ended, a job no longer first, and a job whose victims
   have gone while it still does not fit lose theirs in the next pass. A victim that has ended counts
   as gone with what it returns still counted (`reading.returning`, I6) until a machine reading taken
@@ -82,7 +86,8 @@ clock, and the e2e ones against a real daemon.
   level goes before a higher one; within a level the victims are those that lose the least work
   (`stopLoss`, 3.2). A borrower of J's own level that has run at least 5 minutes is spared until J has been
   eligible for 30 (`spared`); a J of a higher level spares none, nor does the reserving owner's J another
-  owner's borrower.
+  owner's borrower. No J stops a job of a higher level than its own, the reserving owner's J included
+  (`borrowsFrom`).
   "Makes J fit" counts for the
   live check only what a kill returns to the machine, `returned(measured) = measured / 4`, never the
   victims' whole measured footprint: a footprint counts compressed pages at their whole size and
@@ -101,7 +106,7 @@ clock, and the e2e ones against a real daemon.
   but is held back by this, no job of a lower level starts in that pass. A job is preempted at most
   `MaxStops` (3) times; after that it starts by the same rule as a non-borrower, no urgent job stops it
   though it is low, and under another
-  owner's reservation only beside all of that owner's waiting jobs (3.2).
+  owner's reservation only beside all of that owner's waiting jobs of its level or a higher one (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
   Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (5.2).
 - **I9 Deadlines.** A job still running at its deadline gets SIGTERM within one tick and SIGKILL
@@ -261,6 +266,7 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
   if reading.pressure == warn: return []             // I2
   blockedAhead = false                               // some eligible job ahead does not fit
   aheadMost = 0                                      // the most any job passed over that could fit is charged (I7)
+                                                     // both count only jobs of J's level or higher (`holdsBack`)
   passable = low                                     // the level below which nothing starts (I7)
   for J in eligible jobs, by pass order:             // the reserving owner's first (3.4)
       borrowing = blockedAhead or (reservation and J.owner != its owner)
@@ -311,7 +317,8 @@ spared(R, J) = now - R.startedAt ≥ 5m and now - J.eligibleSince < 30m
 ```
 
 Only the first blocked job in order may preempt in a pass. A later blocked job waits for the next
-pass, so two waiting jobs never kill on one another's behalf.
+pass, so two waiting jobs never kill on one another's behalf. Under a reservation a job of a higher
+level than the owner's blocked one has its own turn in the same pass, beside any room nominated for that one.
 
 **The choice of victims.** Level comes first, so a low probe goes before a normal build: a low job that
 started normally goes before a normal borrower, however long it has run, as low work is what an urgent job
@@ -348,7 +355,7 @@ preempted job for the whole window: live, a `--for 8h` release reservation left 
 queued with `reserved for rel0201` while the owner's jobs all ran and 39G stood free. The rule now
 asks who could actually preempt the job if it started now. That is a waiting job ahead of it
 (`preemptible`: every job waiting now became eligible before the start) or, under a reservation, a
-waiting job of the reserving owner (`preemptibleUnder`). Each comes earlier in the pass order, and
+waiting job of the reserving owner of its level or a higher one (`preemptibleUnder`). Each comes earlier in the pass order, and
 one that could not fit even with marshal's work gone preempts nothing (I3).
 
 As first fixed, a `noBorrow` job borrowed only while no such job waited at all. Live, a 26G urgent
@@ -386,10 +393,10 @@ stop follows. Three keeps the waste to at most three runs.
 
 Under another owner's reservation for the whole machine, one more thing is asked of it, as the owner's
 jobs cannot stop it: **a job stopped three times starts once it fits with the room every waiting job of
-the owner needs still free, and is not stopped again** (`sched.waitsForOwner`). The room is judged with
-the borrowers the owner may stop gone. So with none of the owner's jobs waiting it starts wherever it
-fits, and the machine is not idle. And as none starts in the way of a waiting job of the owner, that job
-waits only for those already running when it came. They run side by side, so it waits no longer than one
+the owner needs still free, and is not stopped again** (`sched.waitsForOwner`). Only the owner's jobs of
+its level or a higher one count, and the room is judged with the borrowers each of those may stop gone. So with none of the owner's jobs waiting it starts wherever it
+fits, and the machine is not idle. And as none of its level or a lower one starts in the way of a waiting
+job of the owner, that job waits only for those already running when it came. They run side by side, so it waits no longer than one
 such job takes. The owner's waiting jobs are summed here, where `roomBeside` takes the largest:
 with the largest alone, such jobs could follow one another and keep the owner's second job waiting.
 While it waits so, the job is passed over as if not there, preempting nothing and holding nothing back.
@@ -597,24 +604,44 @@ delay, as an enforced time limit does for backfill (section 2).
 - **Reservations (owner, 2026-12-12).** `marshal reserve --owner o --for t` declares a window for
   one owner's work, such as a release. While it stands, every job of another owner that *starts*
   starts as a borrower: preemptible, marked so from its start, and shown as borrowing in `ls` and
-  `top`. The reserving owner's jobs then preempt those borrowers as they would any other. So the
+  `top`. The reserving owner's jobs then preempt those of their own level or a lower one, whichever
+  came first. So the
   machine stays busy in the gaps between a release's jobs, and a release job waits on another owner's
-  job only where that one ran before the window opened, or has been stopped `MaxStops` times already
-  (3.2, I7). Jobs already running when the window opens are not borrowers and finish normally, but that an
+  job only where that one is of a higher level, ran before the window opened, or has been stopped
+  `MaxStops` times already (3.2, I7). Jobs already running when the window opens are not borrowers and finish normally, but that an
   urgent or critical job of the owner stops low ones as it does outside a window. Another owner's job stops
   none of the owner's jobs but a borrower that started past it.
   A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. Precedent: Slurm reservations, made preemptible rather than
   exclusive. **No job that started normally is killed to make room, but a low one for an urgent or
   critical job** (open point 6): work that has taken time on the machine is worth keeping, and `--low`
   is how a job says it may be stopped.
+- **Levels hold under a reservation (owner, 2026-12-24).** A job of the reserving owner stops no job of a
+  higher level than its own (`borrowsFrom`), under one for the whole machine or for a share: critical,
+  urgent, normal, low, as with none. The reservation decides between jobs of one level, and who takes free
+  room first. An owner's job that such a borrower keeps out waits. It is nominated nothing, and stops no
+  lower borrower either where that would not make it fit. Its WHY names whom it waits for
+  (`sched.heldAbove`): `blocked (needs 9.0G, 2.0G free); waits for #42224 (sysl, urgent), of a higher level`.
+  It holds back only jobs of its own level and lower ones (`holdsBack`, `keepingFrom`): one of a higher
+  level takes its turn, borrows the unused share, and starts again after a stop as if the owner's job
+  were not there. That is so also where the owner's job waits for cores or for a job from before the
+  window, since it could not take the room back.
+
+  **Proposed: higher-level borrowers keep entering while an owner's job waits.** So the wait of the
+  owner's normal job has no bound while others keep the room full of urgent jobs, just as a normal job's has
+  none behind urgent ones with no reservation. It starts the moment its room is free at once, before any
+  other job is asked, so what can keep it out is a run of urgent borrowers that overlap. An owner whose work
+  must not wait submits it `--urgent`, and then waits for critical borrowers alone. The alternative is to
+  keep a waiting normal job's room from new urgent borrowers: its wait would be bounded by the longest
+  borrower running when it came, but an urgent job would then stand behind a normal one, with room idle.
 - **A share reserved (`reserve --mem`, 2026-12-23; `sched/reserve.avin`).** `--mem 20G` keeps 20G of the
   budget, and of the machine's memory, for the owner; the rest is scheduled as though there were no
   reservation. The pass has two parts. First come the owner's jobs that fit together, in their order, in
-  what its running jobs leave of the share (`takenFirst`); they stop borrowers as under a whole-machine
-  reservation. Then every other job, the owner's further ones among them, by the plain rules: a share
+  what its running jobs leave of the share (`takenFirst`); they stop borrowers of no higher level than
+  their own, as under a whole-machine reservation. Then every other job, the owner's further ones among them, by the plain rules: a share
   job that waits makes no borrower of them and takes no turn. What the share still keeps is charged to
   other owners' jobs (`keptFrom`). One that does not fit in the rest starts in what the owner leaves
-  unused, as a borrower the owner's share jobs may stop. Another owner's urgent job stops a low
+  unused, as a borrower the owner's share jobs of its level or a higher one may stop; the room of the
+  owner's waiting jobs of those levels is not lent to it. Another owner's urgent job stops a low
   job of the owner only where it then fits beside the room the share gets back (`victimsOn`). One larger
   than the whole rest (`pastRest`) can
   start only so, and holds back nothing while it waits. That is judged with every job outside the share

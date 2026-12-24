@@ -1,0 +1,202 @@
+module tests
+
+// The levels under a reservation (`sched.borrowsFrom`, `sched.holdsBack`, `sched.keepingFrom`): a job of
+// the reserving owner stops no borrower of a higher level than its own, waits for it and says so, and
+// holds back no job of a higher level while it waits. The live case: under a 24G share reserved for avin
+// a low job of its stopped sysl's urgent job, 12 minutes into its run.
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Config, Action, Start, Preempt, Nominate}
+import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical}
+
+private rlJob(
+    id: long,
+    level: Level,
+    resvG: long,
+    owner: string,
+    since: long = 0,
+    stops: int = 0,
+) -> Job =
+  Job(id, id, level, resvG * scG, since, noBorrow = stops > 0, owner = owner, stops = stops)
+
+// The whole machine, and 12G of it, reserved for `rel` since 50.
+private val rlWhole: Option[sched.Reservation] = Some(sched.Reservation("rel", 50))
+private val rlShare: Option[sched.Reservation] = Some(sched.Reservation("rel", 50, 12 * scG))
+
+private rlDecide(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    reservation: Option[sched.Reservation],
+    cfg: Config = scCfg,
+) -> Vector[Action] = sched.decide(jobs, running, [], scCalm(), cfg, 100, 0, reservation)
+
+@test("reserve levels: the live case, a low job of the share's owner leaves another owner's urgent borrower running")
+rlLiveCase()
+  // 56G, 24G of it reserved: 2G of the share in use, the rest full, and 14G of the share lent
+  val cfg = Config(56 * scG)
+  val share = Some(sched.Reservation("avin", 50, 24 * scG))
+  val gate = scRun(rlJob(42224, Urgent, 14, "sysl"), 60, borrower = true)
+  val running = [
+    scRun(rlJob(9, Normal, 2, "avin"), 55),
+    scRun(rlJob(8, Normal, 32, "course"), 40),
+    gate,
+  ]
+  assertEq(rlDecide([rlJob(41657, Low, 9, "avin")], running, share, cfg), [])
+  // an urgent job of the owner stops it, though it came later
+  val urgent = rlJob(42300, Urgent, 9, "avin", since = 90)
+  assertEq(
+    rlDecide([urgent], running, share, cfg),
+    [Preempt(42224, 42300), Nominate(42300, 9 * scG)],
+  )
+
+@test("reserve levels: the owner's job stops a borrower of its own level or a lower one, and no other")
+rlEachLevel()
+  val levels: Vector[Level] = [Low, Normal, Urgent, Critical]
+  for reservation in [rlWhole, rlShare]
+    for mine in levels
+      for theirs in levels
+        val b = scRun(rlJob(1, theirs, 24, "a"), 60, borrower = true)
+        val actions = rlDecide([rlJob(2, mine, 12, "rel", since = 80)], [b], reservation)
+        val stops = if sched.rank(theirs) <= sched.rank(mine) then [
+          Preempt(1, 2),
+          Nominate(2, 12 * scG),
+        ] else []
+        assertEq(actions, stops, s"$mine against $theirs")
+
+@test("reserve levels: the owner's waiting job stops lower borrowers only where that makes it fit")
+rlNoUselessStop()
+  // 10G free, 6G more with the low borrower gone, 16G more with the urgent one
+  val running = [
+    scRun(rlJob(1, Urgent, 16, "a"), 60, borrower = true),
+    scRun(rlJob(3, Low, 6, "b"), 61, borrower = true),
+  ]
+  assertEq(rlDecide([rlJob(2, Normal, 17, "rel", since = 80)], running, rlWhole), [])
+  assertEq(
+    rlDecide([rlJob(2, Normal, 16, "rel", since = 80)], running, rlWhole),
+    [Preempt(3, 2), Nominate(2, 16 * scG)],
+  )
+
+@test("reserve levels: while the owner's job waits, others' jobs of a higher level borrow, and start again after a stop")
+rlHigherGoOn()
+  // 20G runs in the rest and 8G in the share: 4G is free, and the owner's 12G job waits for the urgent 8G
+  val running = [
+    scRun(rlJob(8, Normal, 20, "x"), 40),
+    scRun(rlJob(1, Urgent, 8, "a"), 60, borrower = true),
+  ]
+  for reservation in [rlWhole, rlShare]
+    for level in [Low, Normal]
+      val mine = rlJob(2, level, 12, "rel", since = 80)
+      assertEq(
+        rlDecide([mine, rlJob(3, Urgent, 4, "b", since = 90)], running, reservation),
+        [Start(3, true)],
+      )
+      assertEq(
+        rlDecide([mine, rlJob(3, Urgent, 4, "b", since = 90, stops = 1)], running, reservation),
+        [Start(3, true)],
+      )
+      // stopped three times it is not stopped again
+      assertEq(
+        rlDecide([mine, rlJob(3, Urgent, 4, "b", since = 90, stops = 3)], running, reservation),
+        [Start(3, false)],
+      )
+    // one of its own level finds the share's unused room kept for the owner's job, which could stop it
+    val same = rlJob(3, Low, 4, "b", since = 90, stops = 1)
+    assertEq(rlDecide([rlJob(2, Low, 12, "rel", since = 80), same], running, rlShare), [])
+    // the owner's job is asked first once its room is free
+    val next = [rlJob(2, Low, 12, "rel", since = 80), rlJob(3, Urgent, 4, "b", since = 70)]
+    assertEq(rlDecide(next, running.take(1), reservation), [Start(2, false)])
+
+@test("reserve levels: under a whole-machine reservation a higher job of another owner has its own turn beside the owner's")
+rlOwnTurn()
+  // the owner's low 20G job waits for an urgent borrower; another urgent job stops the normal one it waits for
+  val a = scRun(rlJob(1, Urgent, 14, "a"), 60, borrower = true)
+  val c = scRun(rlJob(4, Normal, 10, "c"), 95, borrower = true)
+  val urgent = rlJob(3, Urgent, 10, "b", since = 70)
+  assertEq(
+    rlDecide([rlJob(2, Low, 20, "rel", since = 80), urgent], [a, c], rlWhole),
+    [Preempt(4, 3), Nominate(3, 10 * scG)],
+  )
+  // where the owner's job stops a low borrower for itself, the other leaves it that room
+  val low = scRun(rlJob(5, Low, 6, "d"), 95, borrower = true)
+  assertEq(
+    rlDecide([rlJob(2, Low, 8, "rel", since = 80), urgent], [a, c, low], rlWhole),
+    [Preempt(5, 2), Nominate(2, 8 * scG), Preempt(4, 3), Nominate(3, 10 * scG)],
+  )
+  // a normal job behind a normal one of the owner has no turn: it waits as before
+  val mine = rlJob(2, Normal, 20, "rel", since = 80)
+  val behind = scRun(rlJob(4, Low, 10, "c"), 95, borrower = true)
+  assertEq(rlDecide([mine, rlJob(3, Normal, 10, "b", since = 70)], [a, behind], rlWhole), [])
+
+@test("reserve levels: the owner's waiting low job slows none of its own higher jobs")
+rlOwnHigher()
+  // in the share the higher one is first
+  val running = [
+    scRun(rlJob(8, Normal, 20, "x"), 40),
+    scRun(rlJob(1, Urgent, 8, "a"), 60, borrower = true),
+  ]
+  val low = rlJob(2, Low, 12, "rel", since = 80)
+  assertEq(
+    rlDecide([low, rlJob(3, Normal, 4, "rel", since = 90)], running, rlShare),
+    [Start(3, false)],
+  )
+  // one larger than the share takes its room in the rest, though a low one waits for cores
+  val cfg = Config(32 * scG, cpuLimit = 100)
+  val busy = Running(rlJob(9, Normal, 6, "x"), 10, 0, false, cores = 100)
+  assertEq(
+    rlDecide([low, rlJob(3, Urgent, 16, "rel", since = 90)], [busy], rlShare, cfg),
+    [Start(3, false)],
+  )
+
+@test("reserve levels: a job stopped three times leaves room only for the owner's jobs of its level or higher, beside what they may not stop")
+rlStoppedOften()
+  val b = scRun(rlJob(1, Urgent, 10, "a"), 60, borrower = true)
+  val back = rlJob(3, Normal, 4, "b", since = 90, stops = 3)
+  // the owner's normal 20G job may not stop the urgent 10G: 2G is left beside both
+  val before = scRun(rlJob(9, Normal, 4, "x"), 10)
+  assertEq(rlDecide([rlJob(2, Normal, 20, "rel", since = 80), back], [b, before], rlWhole), [])
+  // a low one of the owner's keeps nothing from it
+  assertEq(
+    rlDecide([rlJob(2, Low, 20, "rel", since = 80), back], [b, before], rlWhole),
+    [Start(3, false)],
+  )
+
+@test("reserve levels WHY: a job of the owner names the borrowers of a higher level it waits for, only where they are what it needs")
+rlWhy()
+  val a = scRun(rlJob(1, Urgent, 14, "sysl"), 60, borrower = true)
+  val c = scRun(rlJob(4, Critical, 10, "emit"), 70, borrower = true)
+  val above = (j: Job, running: Vector[Running]) ->
+    sched.heldAbove(j, running, [], scCalm(), scCfg, 100, rlShare).map(r -> r.job.id)
+  // 8G is free: either would do for 16G, and the urgent one is the only one for 22G
+  assertEq(above(rlJob(2, Low, 22, "rel"), [a, c]), [long(1)])
+  assertEq(above(rlJob(2, Low, 32, "rel"), [a, c]), [long(1), long(4)])
+  // none where it fits, would fit by stopping what it may, would not fit by theirs, or is another owner's
+  assertEq(above(rlJob(2, Low, 8, "rel"), [a, c]), [])
+  assertEq(above(rlJob(2, Urgent, 22, "rel"), [a, c]), [])
+  assertEq(above(rlJob(2, Low, 24, "rel"), [a, scRun(rlJob(9, Normal, 10, "x"), 40)]), [])
+  assertEq(above(rlJob(2, Low, 22, "b"), [a, c]), [])
+  assertEq(daemon.aboveWhy([a]), "; waits for #1 (sysl, urgent), of a higher level")
+  assertEq(
+    daemon.aboveWhy([a, c]),
+    "; waits for #1 (sysl, urgent), #4 (emit, critical), of a higher level",
+  )
+  assertEq(daemon.aboveWhy([]), "")
+  assertEq(daemon.whyKind("blocked (needs 9.0G, 2.0G free)" + daemon.aboveWhy([a])), "memory")
+
+@test("reserve levels: in the daemon a low job of the owner waits for an urgent borrower, says so, and holds back no urgent job")
+rlDaemon()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h", "--mem", "6G").code, 0)
+  val lent = sleeper(home, "--owner", "dev", "--urgent", "--mem", "5G")
+  assert(reaches(home, lent, "running"), m(home, "ls").out)
+  assert(view(home, lent).borrower, "it borrows the share")
+  val rel = sleeper(home, "--owner", "rel", "--low", "--mem", "6G")
+  val says = s"; waits for #$lent (dev, urgent), of a higher level"
+  assert(within(10000, () -> view(home, rel).why.endsWith(says)), view(home, rel).why)
+  val more = sleeper(home, "--owner", "dev", "--urgent", "--mem", "2G")
+  assert(reaches(home, more, "running"), m(home, "ls").out)
+  assertEq(view(home, lent).state, "running")
+  assertEq(view(home, rel).state, "queued")
+  // the room free, it starts
+  assertEq(m(home, "kill", lent.toString).code, 0)
+  assert(reaches(home, rel, "running"), m(home, "ls").out)

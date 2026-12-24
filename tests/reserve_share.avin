@@ -45,7 +45,7 @@ rsOwnerTakesShare()
     [Start(3, false)]
   )
   // the share is lent: the borrower goes, the job that started normally in the rest does not
-  val lent = scRun(rsJob(4, Urgent, 8, "b"), 60, borrower = true)
+  val lent = scRun(rsJob(4, Low, 8, "b"), 60, borrower = true)
   assertEq(rsDecide([rsJob(3, Low, 12, "rel", since = 80)], [own, lent]), [Preempt(4, 3), Nominate(3, 12 * scG)])
 
 @test("reserve share: the owner's waiting job makes no borrowers of the others and takes no turn from them")
@@ -58,8 +58,8 @@ rsOwnerHoldsNothingBack()
   val cfg = Config(32 * scG, cpuLimit = 100)
   val busy = Running(rsJob(9, Normal, 4, "x"), 10, 0, false, cores = 100)
   assertEq(rsDecide([rel, rsJob(6, Urgent, 16, "a", since = 90)], [busy], cfg = cfg), [Start(6, false)])
-  // and one that needs the room it waits for does not borrow it
-  assertEq(rsDecide([rel, rsJob(6, Urgent, 17, "a", since = 90)], [busy], cfg = cfg), [])
+  // and one that needs the room it waits for borrows it, as the normal job could not stop it
+  assertEq(rsDecide([rel, rsJob(6, Urgent, 17, "a", since = 90)], [busy], cfg = cfg), [Start(6, true)])
 
 @test("reserve share: the owner's jobs beyond the share compete normally")
 rsBeyondShare()
@@ -185,11 +185,15 @@ rsStoppedOften()
   assertEq(rsDecide([done], []), [Start(1, false)])
   // the owner's job does not stop it
   assertEq(rsDecide([rsJob(2, Normal, 12, "rel", since = 95)], [scRun(done, 100)]), [])
-  // while a job of the owner waits for cores, its room is not lent
+  // while a normal job of the owner waits for cores, its room is lent to an urgent one
   val cfg = Config(32 * scG, cpuLimit = 100)
   val busy = Running(rsJob(9, Normal, 4, "x"), 10, 0, false, cores = 100)
   val rel = rsJob(2, Normal, 8, "rel", since = 80)
-  assertEq(rsDecide([rel, rsJob(3, Urgent, 21, "a", stops = 3)], [busy], cfg = cfg), [])
+  assertEq(rsDecide([rel, rsJob(3, Urgent, 21, "a", stops = 3)], [busy], cfg = cfg), [Start(3, false)])
+  // and one of its own level finds it kept, where a job from before the window holds the rest
+  val before = scRun(rsJob(9, Normal, 24, "x"), 10)
+  val waits = rsJob(2, Normal, 12, "rel", since = 80)
+  assertEq(rsDecide([waits, rsJob(3, Normal, 4, "a", stops = 3)], [before]), [])
   assertEq(rsDecide([rel, rsJob(3, Urgent, 20, "a", stops = 3)], [busy], cfg = cfg), [Start(3, false)])
   assertEq(rsDecide([rsJob(3, Urgent, 21, "a", stops = 3)], [busy], cfg = cfg), [Start(3, false)])
 
@@ -279,6 +283,11 @@ rsPropertyShare()
           jobs = jobs.filter(x -> x.id != id)
           noms = noms.filter(n -> n.id != id)
         Preempt(id, forJob) ->
+          val level = sched.rank(jobs.find(j -> j.id == forJob).get.level)
+          assert(
+            running.exists(r -> r.job.id == id and sched.rank(r.job.level) <= level),
+            s"step $step: job $id is of a higher level than job $forJob"
+          )
           val high = jobs.exists(j -> j.id == forJob and (j.level == Urgent or j.level == Critical))
           assert(
             running.exists(r -> r.job.id == id and (r.borrower or (high and r.job.level == Low))),
@@ -291,10 +300,12 @@ rsPropertyShare()
         _ -> assert(false, s"step $step: $a")
     running = live
     assert(noms.length <= 2, s"step $step: ${noms.length} nominations stand")
-    // a job the share takes starts at once, or once jobs that are stopping have gone: every job here
-    // started inside the window, and none was stopped three times
+    // a job the share takes starts at once, or once jobs that are stopping, or borrowers of a higher
+    // level, have gone: every job here started inside the window, and none was stopped three times
     val left = taken.filter(id -> jobs.exists(j -> j.id == id))
-    assert(left.isEmpty or running.exists(r -> r.stopping), s"step $step: ${left.mkString(", ")} wait in the share")
+    val mine = jobs.filter(j -> left.contains(j.id)).map(j -> sched.rank(j.level))
+    val above = running.exists(r -> r.borrower and r.job.owner != "rel" and mine.exists(l -> sched.rank(r.job.level) > l))
+    assert(left.isEmpty or above or running.exists(r -> r.stopping), s"step $step: ${left.mkString(", ")} wait in the share")
     // the room nominated for another owner's job leaves the share free once the jobs stopping have gone
     for n in noms
       if jobs.exists(j -> j.id == n.id and j.owner != "rel")

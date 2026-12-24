@@ -280,9 +280,11 @@ scReserveOwnerFirst()
 @test("sched core reservation: the owner's job preempts another owner's borrower started inside the window")
 scReservePreempts()
   // the borrower is ahead of the owner's job in the order and started before it was submitted
-  val b = scRun(scOwned(1, Urgent, 20, "other"), 60, borrower = true)
+  val b = scRun(scOwned(1, Normal, 20, "other"), 60, borrower = true)
   val j = scOwned(2, Normal, 20, "rel", since = 80)
   assertEq(scReserved([j], [b]), [Preempt(1, 2), Nominate(2, 20 * scG)])
+  // not one of a higher level (tests/reserve_levels.avin)
+  assertEq(scReserved([j], [scRun(scOwned(1, Urgent, 20, "other"), 60, borrower = true)]), [])
   // the preempted job, back with noBorrow, borrows again beside the owner's once no job of the owner
   // waits (tests/reborrow.avin)
   val back = scOwned(1, Urgent, 4, "other", since = 90, noBorrow = true)
@@ -794,6 +796,37 @@ private scAwaitsOwner(
 
 private scPick(rng: Random, n: int) -> int = rng.nextInt(n)
 
+// I6: job `j` stops `v` in a pass that has `stateAtPreempt` running then: they are borrowers of its, or low
+// jobs where it is urgent or critical, none is of a higher level, they make it fit, and none could survive.
+private scCheckVictims(
+    step: int,
+    j: Job,
+    v: Vector[long],
+    stateAtPreempt: Vector[Running],
+    nomsAtPreempt: Vector[Nomination],
+    reading: Reading,
+    reservation: Option[sched.Reservation]
+) -> unit
+  val stopping = stateAtPreempt.filter(r -> r.stopping).map(r -> r.job.id)
+  for id in v
+    val r = stateAtPreempt.find(x -> x.job.id == id).get
+    assert(
+      not r.stopping and sched.preemptibleUnder(r, j, reservation),
+      s"step $step: job $id may not be stopped for job ${j.id}"
+    )
+    assert(sched.rank(r.job.level) <= sched.rank(j.level), s"step $step: job $id is of a higher level than job ${j.id}")
+    val low = r.job.level == Low and (j.level == Urgent or j.level == Critical)
+    assert(r.borrower or low, s"step $step: job $id started normally and is stopped for job ${j.id}")
+    assert(r.job.stops < sched.MaxStops, s"step $step: job $id is stopped after ${r.job.stops} stops")
+    assert(
+      not scFits(j, stateAtPreempt, stopping ++ v.filter(x -> x != id), nomsAtPreempt, reading),
+      s"step $step: job $id need not have died"
+    )
+  assert(
+    scFits(j, stateAtPreempt, stopping ++ v, nomsAtPreempt, reading),
+    s"step $step: the victims do not make job ${j.id} fit"
+  )
+
 // Checks one pass's actions against the state it was given, failing with `step` in the message.
 private scCheckPass(
     step: int,
@@ -810,6 +843,7 @@ private scCheckPass(
   var curNoms = noms
   val started = Buffer[long]()
   var preemptFor: long = 0
+  var firstFor: long = 0
   val victims = Buffer[long]()
   var stateAtPreempt = running
   var nomsAtPreempt = noms
@@ -848,7 +882,7 @@ private scCheckPass(
           var waits = false
           for x in eligible
             val could = not awaits(x) and sched.nearFit(x, running, reading, scCfg)
-            if x.id != id and scAheadOf(x, j, reservation) and could and not started.contains(x.id)
+            if x.id != id and scAheadOf(x, j, reservation) and sched.rank(x.level) >= sched.rank(j.level) and could and not started.contains(x.id)
               waits = true
               val asks = if x.exclusive then scCfg.budget else x.resv
               if asks > most then most = asks
@@ -864,11 +898,21 @@ private scCheckPass(
         cur = cur ++ [Running(j, reservation.map(v -> v.since).getOrElse(0), 0, borrower)]
         curNoms = curNoms.filter(n -> n.id != id)
       Preempt(id, forJob) ->
+        if preemptFor != 0 and preemptFor != forJob
+          // under a reservation a second job has a turn: another owner's, of a higher level than the owner's
+          val one = jobs.find(x -> x.id == preemptFor).get
+          val two = jobs.find(x -> x.id == forJob).get
+          assert(
+            reservation.exists(v -> one.owner == v.owner and two.owner != v.owner) and sched.rank(two.level) > sched.rank(one.level),
+            s"step $step: two jobs preempted for in one pass"
+          )
+          scCheckVictims(step, one, victims.toVector, stateAtPreempt, nomsAtPreempt, reading, reservation)
+          victims.clear()
         if victims.isEmpty
           stateAtPreempt = cur
           nomsAtPreempt = curNoms
-        assert(preemptFor == 0 or preemptFor == forJob, s"step $step: two jobs preempted for in one pass")
         preemptFor = forJob
+        if firstFor == 0 then firstFor = forJob
         victims += id
         cur = cur.map(r -> if r.job.id == id then sched.stopped(r) else r)
       Nominate(id, memory) ->
@@ -881,29 +925,10 @@ private scCheckPass(
   // a nomination stands only for an eligible job not started, and for one job at most
   for n in curNoms
     assert(eligible.exists(x -> x.id == n.id) and not started.contains(n.id), s"step $step: job ${n.id} keeps a nomination")
-  assert(curNoms.length <= 1, s"step $step: ${curNoms.length} nominations stand")
-  // I6: the victims are borrowers of the job they die for, or low jobs where it is urgent or critical, they make it fit, and none could survive
+  assert(curNoms.length <= (if reservation.isEmpty then 1 else 2), s"step $step: ${curNoms.length} nominations stand")
   if preemptFor != 0
     val j = jobs.find(x -> x.id == preemptFor).get
-    val stopping = stateAtPreempt.filter(r -> r.stopping).map(r -> r.job.id)
-    val v = victims.toVector
-    for id in v
-      val r = stateAtPreempt.find(x -> x.job.id == id).get
-      assert(
-        not r.stopping and sched.preemptibleUnder(r, j, reservation),
-        s"step $step: job $id may not be stopped for job ${j.id}"
-      )
-      val low = r.job.level == Low and (j.level == Urgent or j.level == Critical)
-      assert(r.borrower or low, s"step $step: job $id started normally and is stopped for job ${j.id}")
-      assert(r.job.stops < sched.MaxStops, s"step $step: job $id is stopped after ${r.job.stops} stops")
-      assert(
-        not scFits(j, stateAtPreempt, stopping ++ v.filter(x -> x != id), nomsAtPreempt, reading),
-        s"step $step: job $id need not have died"
-      )
-    assert(
-      scFits(j, stateAtPreempt, stopping ++ v, nomsAtPreempt, reading),
-      s"step $step: the victims do not make job ${j.id} fit"
-    )
+    scCheckVictims(step, j, victims.toVector, stateAtPreempt, nomsAtPreempt, reading, reservation)
   // I3: the first eligible job not started, if the removal of all it may stop would make it fit, preempts
   // (or its victims are already stopping)
   if not evicting and reading.pressure != PressureWarn
@@ -929,7 +954,7 @@ private scCheckPass(
         n -> not started.contains(n.id) or not eligible.exists(x -> x.id == n.id and scAheadOf(x, j, reservation))
       )
       if scFits(j, atJ, stopping ++ borrowers, nomsAtJ, reading) and not scFits(j, atJ, stopping, nomsAtJ, reading)
-        assertEq(preemptFor, j.id)
+        assertEq(firstFor, j.id)
 
 // I15: evictions only in danger and after the quiet instant; only marshal's own jobs not stopping and
 // measured using something; none while the jobs already stopping cover the shortfall; they cover

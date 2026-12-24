@@ -262,7 +262,7 @@ are queued again and run from the start; while one waits its WHY ends `; preempt
 
 A borrower that has run for five minutes is left to finish by a job of its own level until that job has
 waited 30 minutes; its WHY then ends `; lets #12 finish until it has waited 30m`. A job of a higher level
-does not wait for that, nor does the reserving owner's job for another owner's.
+does not wait for that, nor does the reserving owner's job for another owner's borrower of its level.
 
 A preempted job starts again wherever the largest job waiting ahead of it would still have room beside
 it. Where it fits but must wait for that, no job of a lower level starts either.
@@ -341,13 +341,16 @@ marshal run --exclusive --quiet-load auto --owner sysl --kind bench -- ./bench.s
 
 `marshal reserve --owner o --for t` declares a window for one owner's work, such as a release (at
 most 24h; it ends by itself, or with `unreserve`). While it stands, every job of another owner that
-starts starts as a borrower, so the reserving owner's jobs preempt them when they need the room. The
+starts starts as a borrower, so the reserving owner's jobs preempt those of their own level or a lower
+one when they need the room. **The levels hold under a reservation too:** the owner's low job never stops
+another owner's urgent or normal job. It waits, its WHY says for which, and jobs of a higher level than
+its own go on starting meanwhile. Work that must not wait for others' normal or urgent jobs is given that level. The
 machine stays busy between a release's jobs. Jobs already running when the window opens finish normally,
 unless they are low and an urgent or critical job of the owner needs their room. Another owner's job
 stops none of the owner's jobs but a borrower that started past it.
 A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. A job
-stopped three times starts once it fits with the room every waiting job of the owner needs still free,
-and is not stopped again, so an owner's job may wait for it, but no longer than one such job takes.
+stopped three times starts once it fits with the room every waiting job of the owner of its level or a
+higher one needs still free, and is not stopped again, so an owner's job may wait for it.
 
 With `--mem`, only that much is reserved:
 
@@ -355,7 +358,8 @@ With `--mem`, only that much is reserved:
 marshal reserve --owner rel --for 6h --mem 20G
 ```
 
-The owner's jobs that fit in the 20G go first and stop what borrowed it. The rest of the budget is
+The owner's jobs that fit in the 20G go first and stop what borrowed it, but nothing of a higher level
+than their own. The rest of the budget is
 shared as if nothing were reserved, by the owner's further jobs too. What the owner leaves unused is lent:
 another owner's job that does not fit in the rest starts there as a borrower, and an urgent one stops no
 low job of the owner where that would only give the share its room back. Give `reserve` again to
@@ -373,6 +377,7 @@ why it has not started:
 | `blocked (needs 20G, 12G free)` | its reservation does not fit the budget beside what runs |
 | `blocked (machine: 6G free)` | the budget has room, but the machine's free memory does not |
 | `blocked (needs 20G, 12G free); lets #31 finish until it has waited 30m` | it could preempt #31, but #31 has run long and is left to finish until then |
+| `blocked (needs 9.0G, 2.0G free); waits for #31 (sysl, urgent), of a higher level` | a job of the owner of a [reservation](#reservations): #31 borrows the room it needs, and it may not stop #31 |
 | `blocked (cpu: 19.2 of 18 cores busy)` | a normal or low job: marshal's running jobs use `cpu_limit` cores; `; #12 not measured yet` names a job counted at the whole limit until it is measured |
 | `behind #12` | a job ahead of it waits and holds it back |
 | `nominated (preempting #31)` | room is held for it while the jobs it preempted stop |
