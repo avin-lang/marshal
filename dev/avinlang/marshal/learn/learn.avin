@@ -201,6 +201,10 @@ val Evicted: string = "evicted"
 val TimedOut: string = "timeout"
 val QuietOut: string = "quiet"
 val OutOfMemory: string = "oom"
+// stopped at its memory limit, and stopped far over what it was expected to need on a machine short
+// of memory (`sched.runaway`)
+val OverLimit: string = "memlimit"
+val RanAway: string = "runaway"
 
 // The endings that stopped a run before its work was done, whose peak is only a lower bound.
 val LowerBoundEndings: Set[string] = {"killed", "preempted", "evicted", "timeout", "quiet", "oom"}
@@ -250,6 +254,7 @@ private taught(learned: Learned, key: string, end: Ending, s: Settings) -> KeyRe
       r.avgs,
       if first then kept(r.shorts :+ end.peak) else r.shorts,
     )
+  if end.how == OverLimit or end.how == RanAway then return stoppedForMemory(learned, key, r, end, s)
   if not LowerBoundEndings.contains(end.how) then return r
   val hit = if end.deadlineMs > 0 then end.deadlineMs else end.ranMs
   KeyRecord(
@@ -261,6 +266,30 @@ private taught(learned: Learned, key: string, end: Ending, s: Settings) -> KeyRe
     r.avgs,
     if above then [] else r.shorts,
   )
+
+// What `key`'s record `r` becomes after a run stopped for the memory it used (`OverLimit`, `RanAway`):
+// its peak says more of what went wrong than of what the kind needs, so it counts for at most twice
+// what the kind reserves. One such run hardly moves a kind of many runs; a kind that really grew has
+// its reservation, and the limit made from it, follow over a few. A kind with no peak of its own
+// learns nothing.
+private stoppedForMemory(learned: Learned, key: string, r: KeyRecord, end: Ending, s: Settings) -> KeyRecord
+  if r.peaks.isEmpty then return r
+  val now = reservation(learned, key, s).bytes
+  if end.peak <= now then return r
+  KeyRecord(
+    peaksWith(r, if end.peak > now * 2 then now * 2 else end.peak),
+    r.cores,
+    r.durations,
+    r.runs,
+    r.overrunMs,
+    r.avgs,
+    [],
+  )
+
+// The highest of `key`'s own recent peaks, 0 for none.
+highestPeak(learned: Learned, key: string) -> long
+  val own = recent(learned.get(key).getOrElse(NoRecord).peaks)
+  if own.isEmpty then 0 else own.max
 
 // The peaks of `r` with `peak` added. The first peak of a key replaces its short runs, but not a
 // recent one measured using more: that one stays, as a peak before it.

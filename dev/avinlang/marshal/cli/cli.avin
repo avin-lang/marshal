@@ -91,8 +91,8 @@ val Commands: Vector[(string, string)] = [
   ),
   ("events [--follow] [--since <t>] [<filter>]", "the logged events as JSON lines; --follow goes on until killed"),
   (
-    "amend <id> [--level <l>] [--mem <size>|learned] [--deadline [+]<t>] [--description <text>] [--after <ids>] [--quick]",
-    "changes a job in place: queued, any of these, keeping its place; running, only --level, --deadline, --description and --mem learned"
+    "amend <id> [--level <l>] [--mem <size>|learned] [--mem-limit <size>] [--deadline [+]<t>] [--description <text>] [--after <ids>] [--quick]",
+    "changes a job in place: queued, any of these, keeping its place; running, only --level, --deadline, --mem-limit, --description and --mem learned"
   ),
   ("rerun <id> [--quick-anyway]", "submits an ended job again, as it was submitted and amended; prints the new id"),
   (
@@ -156,6 +156,12 @@ Options of submit and run:
   --description <text>    a note for people about this run: one line of at most 80 characters
   --mem <size>      the most memory it holds, such as 20G: held until its use settles, or booked
                     below it for a kind marshal knows well (default: learned; 8G until then)
+  --mem-limit <size>
+                    stop it for good once it uses more than this (default: three times what it is
+                    expected to need, by its --mem and its kind's runs, and at least 10G more; never
+                    more than the budget). It books nothing
+  --keep-children   leave alone what its command leaves running when it ends; without it marshal
+                    stops those processes, and the job ends once they are gone
   --quick           for a job that ends within 2 minutes: it goes ahead of the other waiting jobs of
                     its level, and is stopped at 2m. Its memory counts as any job's does. At most
                     two run at once (quick_slots in config.json). Refused for a kind known to run
@@ -310,6 +316,8 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
   var quick = false
   var quickAnyway = false
   var deadlineMs: long = 0
+  var memLimit: long = 0
+  var keepChildren = false
   var quietMs: long = 0
   var runDir = dir
   var after: Vector[long] = []
@@ -348,6 +356,10 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
         val v = value(word)?
         mem = marshal.parseSize(v).okOr(s"--mem is a size such as 20G or 512M, not `$v`")?
         i += 1
+      "--mem-limit" ->
+        memLimit = parseMemLimit(value(word)?)?
+        i += 1
+      "--keep-children" -> keepChildren = true
       "--deadline" ->
         val v = value(word)?
         deadlineMs = marshal.parseDeadline(v).okOr(s"--deadline is a time such as 90s, 30m or 2h, not `$v`")?
@@ -405,7 +417,9 @@ parseSubmission(args: Vector[string], dir: string, env: Map[string, string]) -> 
       quietLoad,
       quietWaitMs,
       quick,
-      quickAnyway
+      quickAnyway,
+      memLimit,
+      keepChildren
     )
   )
 
@@ -438,6 +452,11 @@ submit(args: Vector[string], andWait: bool) -> int
   eprintln(s"marshal: job ${job.id}, log ${job.log}")
   waitFor(job.id)
 
+// The bytes of a `--mem-limit` written `v`, or why it is none.
+parseMemLimit(v: string) -> Result[long, string] = marshal.parseSize(v).filter(n -> n > 0).okOr(
+  s"--mem-limit is a size such as 20G or 512M, not `$v`"
+)
+
 // `spec` learning under `place`.
 withPlace(s: Spec, place: string) -> Spec =
   Spec(
@@ -459,7 +478,9 @@ withPlace(s: Spec, place: string) -> Spec =
     s.quietLoad,
     s.quietWaitMs,
     s.quick,
-    s.quickAnyway
+    s.quickAnyway,
+    s.memLimit,
+    s.keepChildren
   )
 
 // Waits for job `id`, prints its result line and answers its exit status. A connection that drops
@@ -484,11 +505,12 @@ resultLine(j: JobView) -> string
     "killed" -> "was killed"
     "evicted" -> "was evicted under memory pressure"
     "oom" -> "ran out of memory"
+    "memlimit" | "runaway" -> s"was stopped, ${j.why}"
     "lost" -> "was lost with its daemon"
     "cancelled" -> "was cancelled: a job it waited for did not succeed"
     other -> other
   val load = j.load.filter(l -> l.verdict.nonEmpty).map(l -> s" (${l.verdict})").getOrElse("")
-  if j.outcome == "timeout" and j.quick then return s"job ${j.id}$ran $how"
+  if (j.outcome == "timeout" and j.quick) or j.outcome == "memlimit" or j.outcome == "runaway" then return s"job ${j.id}$ran $how"
   s"job ${j.id} $how$ran$load"
 
 // ---- listing ----

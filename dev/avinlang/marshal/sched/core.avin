@@ -79,6 +79,9 @@ module dev.avinlang.marshal.sched
 //   what they are measured using covers the shortfall below `memFloor` (`protectionVictims`), critical
 //   jobs only where the others together cannot cover it. Jobs already stopping count as freed, so no
 //   second round starts while the first is still on its way out, nor before the daemon's quiet instant.
+// - On a machine short of memory (`short`: pressure above normal, or the running jobs measured using
+//   more than the budget) a job far over what it is expected to need (`runaway`) is stopped for good,
+//   before anything is evicted: the furthest over first, one a round (`worstRunaway`).
 // - Under warn pressure nothing starts. Unknown pressure (a failed reading) counts as normal.
 
 // A job's level, highest first in the order.
@@ -170,7 +173,11 @@ data Running(
     outside: bool = false,
     peak: long = 0,
     sizing: Sizing = Fixed,
-    cores: long = -1
+    cores: long = -1,
+    // what the job is expected to need (`limits.expected`), 0 where that is not judged; and the less of
+    // its last two measurements, 0 until it has two: what it uses beyond a short spike (`runaway`)
+    expected: long = 0,
+    lasting: long = 0
 )
 
 // What the platform reads of the machine: its pressure, the bytes it has available, whether the
@@ -199,7 +206,10 @@ data Config(
     cpuLimit: long = 0,
     poolPercent: long = PoolPercent,
     spareWait: long = SpareWaitMs,
-    quickSlots: long = 2
+    quickSlots: long = 2,
+    // the budget without the polite share, 0 where that is `budget`: what running jobs may use
+    // together before the machine is short of memory (`short`)
+    whole: long = 0
 )
 
 // A borrower that has run at least `SpareRunMs` is spared by a waiting job until that job has been
@@ -234,6 +244,8 @@ data Action
   Nominate(id: long, memory: long)
   Unnominate(id: long)
   Evict(id: long)
+  // ends running job `id` for good: a runaway on a machine short of memory (`worstRunaway`)
+  StopRunaway(id: long)
   AwaitQuiet(id: long)
 
 // A level's place in the order: higher goes first.
@@ -698,6 +710,38 @@ danger(reading: Reading, cfg: Config) -> bool =
     reading.pressure == PressureWarn and reading.available < cfg.memFloor
   )
 
+// How far over what it is expected to need a runaway is: this many tenths of it, and at least this much
+// more. Less than the limit every job has (`limits.limit`), which is three times and 10G.
+val RunawayTenths: long = 25
+val RunawayRoom: long = 5 * 1024 * 1024 * 1024
+
+// Whether running job `r` is a runaway: two measurements in a row found it using several times what
+// it is expected to need and gigabytes more. An exclusive job, which has the machine to itself, never
+// is, nor is a run marshal did not start. This alone stops nothing: a job that outgrows a wrong
+// booking on a machine with room is left alone.
+runaway(r: Running) -> bool = r.expected > 0 and not r.outside and not r.job.exclusive
+  and r.lasting >= larger(r.expected * RunawayTenths / 10, r.expected + RunawayRoom)
+
+// Whether the machine is short of memory: pressure above normal, `danger`, or marshal's running jobs
+// measured using more than the budget together. Not where the pressure could not be read.
+short(running: Vector[Running], reading: Reading, cfg: Config) -> bool =
+  reading.pressure != PressureUnknown and (
+    reading.pressure != PressureNormal or danger(reading, cfg)
+      or running.filter(r -> not r.outside).map(r -> r.measured).sum > larger(cfg.budget, cfg.whole)
+  )
+
+// The runaway to stop on a machine short of memory: the one furthest over what it is expected to
+// need, whatever its level, but a critical one only where no other is. None while one already stops:
+// what it gives back is read first.
+worstRunaway(running: Vector[Running]) -> Option[Running]
+  val all = running.filter(runaway)
+  if all.exists(r -> r.stopping) then return None
+  val plain = all.filter(r -> r.job.level != Critical)
+  val over = (r: Running) -> r.measured - r.expected
+  (if plain.nonEmpty then plain else all).sortWith(
+    (a, b) -> if over(a) > over(b) then -1 elif over(a) < over(b) then 1 else youngestFirst(a, b)
+  ).headOption
+
 // What evictions must free in danger: the free memory missing below `memFloor`, and at least one
 // byte, so critical pressure with the floor still free evicts the youngest job measured using any.
 shortfall(reading: Reading, cfg: Config) -> long = larger(cfg.memFloor - reading.available, 1)
@@ -792,6 +836,11 @@ decide(
   for n in nominated
     if not waiting.contains(n.id) then out += Unnominate(n.id)
   var noms = nominated.filter(n -> waiting.contains(n.id))
+  // a runaway goes before anything else is evicted, one a round, and nothing starts in that pass
+  if now >= evictAfter and short(running, reading, cfg)
+    for r in worstRunaway(running).toList
+      out += StopRunaway(r.job.id)
+      return out.toVector
   if danger(reading, cfg)
     if now >= evictAfter
       for r in protectionVictims(running, reading, cfg) do out += Evict(r.job.id)

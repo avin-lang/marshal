@@ -28,7 +28,7 @@ import avin.process
 import avin.process.{Command, ExitStatus}
 import avin.signal
 import avin.threads
-import avin.threads.{Channel, spawn}
+import avin.threads.{Atomic, Channel, spawn}
 import avin.time
 import avin.time.millis
 import dev.avinlang.json
@@ -51,7 +51,8 @@ import dev.avinlang.marshal.protocol.{Amend, Rerun, Polite, Kinds}
 import dev.avinlang.marshal.ledger
 import dev.avinlang.marshal.remote
 import dev.avinlang.marshal.sched
-import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Unnominate, Evict, AwaitQuiet}
+import dev.avinlang.marshal.sched.{Start, Preempt, Nominate, Unnominate, Evict, StopRunaway, AwaitQuiet}
+import dev.avinlang.marshal.limits
 import dev.avinlang.marshal.{GateVerdict, QuietGate}
 import dev.avinlang.marshal.takeslot
 import dev.avinlang.marshal.protocol.{HolderView, TakeSlotView}
@@ -64,6 +65,10 @@ data Message
   ChildEnded
   // job `id`'s process `pid`, not a child of this process, is gone
   Gone(id: long, pid: long)
+  // what the command `pid` of job `id` left running when it ended, which is being stopped; and that it
+  // is gone but for the processes `left`, which could not be stopped
+  LeftRunning(id: long, pid: long, found: Vector[marshal.Leftover])
+  Swept(id: long, pid: long, left: Vector[long])
   Tick
   // what a measurement found at `atMs`: memory, processor samples and process groups by job id, the
   // machine's memory, and the least free disk (-1 unknown)
@@ -223,7 +228,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   // The scheduler's limits now: the budget in force, the floors and the CPU limit.
   schedConfig() -> sched.Config =
-    sched.Config(budgetNow(self), config.memFloor, config.killFloor, cpuLimit, quickSlots = config.quickSlots)
+    sched.Config(
+      budgetNow(self),
+      config.memFloor,
+      config.killFloor,
+      cpuLimit,
+      quickSlots = config.quickSlots,
+      whole = config.budget
+    )
 
   // The cores job `j` is expected to use from its start until it is measured, in hundredths: its key's
   // learned peak cores, or its own peak so far where more; -1 where neither is known.
@@ -283,6 +295,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     FromClient(request, reply, tells) -> answer(request, Asker(reply, tells, outbox))
     ChildEnded -> reapEnded()
     Gone(id, pid) -> exited(id, pid, None)
+    LeftRunning(id, pid, found) -> for j in sweeping(id, pid).toList do leftRunning(j, found)
+    Swept(id, pid, left) -> for j in sweeping(id, pid).toList do swept(j, left)
     Tick ->
       reapEnded()
       tick()
@@ -297,7 +311,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       // a TERM, or the tests' watched process gone: nothing of marshal's is left running
       stopHow = "terminated"
       for j in jobs.values.toVector
-        if alive(j.state)
+        if alive(j.state) and j.exitedAt > 0
+          // its command has ended: it keeps that ending
+          marshal.killLeft(home, j.id, j.pgid, j.known)
+          if j.stopWhy.isEmpty then concluded(j) else finish(j, learn.Killed, 0)
+        elif alive(j.state)
           marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
           markKill(j, CauseTerminated, 0)
           finish(j, learn.Killed, 0)
@@ -420,8 +438,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
           )
         )
     Hello -> reply.send(Hi(reportedVersion(), process.pid()))
-    Amend(id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway, key) -> reply.send(
-      amendJob(self, id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway, key)
+    Amend(id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway, key, memLimit) -> reply.send(
+      amendJob(self, id, level, mem, deadlineMs, add, description, after, afterAny, quick, anyway, key, memLimit)
     )
     Rerun(id, anyway, key) -> reply.send(madeBy(key).getOrElse(rerunJob(self, id, anyway, key)))
     Polite(fraction) -> reply.send(setPolite(self, fraction))
@@ -516,6 +534,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       return Failed(
         s"--mem ${marshal.roundSize(spec.mem)} is more than the memory budget, ${marshal.roundSize(config.budget)}"
       )
+    if spec.memLimit > 0 then for why in limits.refusal(spec.memLimit, spec.mem, config.budget).toList do return Failed(why)
     for id in spec.after
       if not jobs.contains(id) then return Failed(s"no job $id to wait for")
     val description = if spec.description.nonEmpty then spec.description else marshal.derivedDescription(spec.argv)
@@ -550,6 +569,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.asks = if ask.isEmpty then [] else [ask]
     // a job of a well-known kind is booked below its reservation (design 3.6a; `booked` asks the rest)
     j.book = bookingOf(learned, key, resv.bytes, resv.from, settings())
+    setLimit(j, spec.mem, learned, settings())
     jobs(id) = j
     record("submitted", j)
     val warning = memWarning(j)
@@ -618,6 +638,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.cores = -1
     j.known = []
     j.stopWhy = ""
+    j.stopSaid = ""
+    j.exitedAt = 0
+    j.exitHow = ""
+    j.exitCode = 0
+    j.sample = -1
+    j.lasting = 0
+    j.reaped = Atomic[bool](false)
+    j.killAt = 0
     j.why = ""
     j.memMiBMs = 0
     j.holdMiBMs = 0
@@ -682,11 +710,23 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val id = j.id
     val pgid = j.pgid
     val known = j.known
+    val reaped = j.reaped
+    j.killAt = time.monotonic().toMillis + graceMs
     spawn(() ->
       marshal.signalGroups(home, id, pgid, known, signal.Terminate)
       threads.sleep(millis(graceMs))
-      marshal.signalGroups(home, id, pgid, known, signal.Kill)
+      // once the command is reaped its group's number may be another's: `sweep` ends what is left
+      if not reaped.load() then marshal.signalGroups(home, id, pgid, known, signal.Kill)
       ())
+
+  // Stops running job `j` for good for the memory it uses (`why`: `learn.OverLimit` or
+  // `learn.RanAway`), `said` telling its log and its WHY of it. The grace is an eviction's: such a job
+  // goes on growing meanwhile.
+  stopForMemory(j: Job, why: string, said: string)
+    if j.state != "running" then return
+    j.stopSaid = said
+    val _ = fs.appendText(j.log, s"marshal: stopped: $said\n")
+    stopJob(j, why, evictGrace(config.preemptGraceMs))
 
   // Ends running job `j` at its deadline or quiet timeout (`why`): a stack sample, SIGTERM, and
   // SIGKILL after `kill_grace` (`deadlines.stopNow`).
@@ -700,9 +740,11 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val file = s"$home/jobs/${j.id}.sample.txt"
     val grace = config.killGraceMs
     val t = now()
+    val reaped = j.reaped
+    j.killAt = time.monotonic().toMillis + long(deadlines.SampleSeconds) * 1000 + grace
     spawn(() ->
       val _ = deadlines.carryOut(target, [deadlines.Sample], file, t)
-      val _ = deadlines.stopNow(target, w, file, grace)
+      val _ = deadlines.stopNow(target, w, file, grace, there = () -> not reaped.load())
       ())
 
   // Notes on job `j` why it is killed (`cause`, one of sampling.avin's), the pid of whoever asked (0
@@ -724,20 +766,72 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     elif j.state == "stopping" and j.stopWhy != learn.Killed
       // already on its way out; a kill makes that its outcome unless it is requeued
       j.stopWhy = if j.stopWhy == learn.Preempted or j.stopWhy == learn.Evicted then learn.Killed else j.stopWhy
-      if j.stopWhy == learn.Killed then markKill(j, cause, byPid)
+      if j.stopWhy == learn.Killed
+        markKill(j, cause, byPid)
+        if j.exitedAt > 0 then j.exitHow = learn.Killed
 
-  // Records that job `id`'s process `pid` ended with `status`, None where it cannot be known.
+  // Records that job `id`'s process `pid` ended with `status`, None where it cannot be known. The job
+  // has ended once what the command left running has too (`sweep`): until then it is `stopping`, and
+  // measured. A `--keep-children` job that ended by itself has ended at once.
   exited(id: long, pid: long, status: Option[ExitStatus])
     val j = jobs.get(id) match
-      Some(x) if x.pid == pid and alive(x.state) -> x
+      Some(x) if x.pid == pid and alive(x.state) and x.exitedAt == 0 -> x
       _ -> return
-    val ranMs = now() - j.startedAt
-    if j.measured > 0 then returning = returning ++ [(now(), j.measured)]
+    j.reaped.store(true)
     val (how, code) = status match
       None -> ("lost", long(0))
       Some(ExitStatus.Exited(c)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Exited, long(c))
       Some(ExitStatus.Signalled(s)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Signalled, long(s))
       Some(ExitStatus.TimedOut) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Signalled, long(0))
+    j.exitedAt = now()
+    j.exitHow = how
+    j.exitCode = code
+    dirty = true
+    val keeps = j.spec.keepChildren and j.stopWhy.isEmpty
+    if not keeps and marshal.mayHaveLeft(home, j.id, j.pgid, j.known) then sweep(j) else concluded(j)
+
+  // Job `id` while what its command `pid` left running is being stopped, None once it has ended.
+  sweeping(id: long, pid: long) -> Option[Job] =
+    jobs.get(id).filter(j -> j.pid == pid and alive(j.state) and j.exitedAt > 0)
+
+  // Stops, on a thread of its own, what job `j`'s ended command left running (`marshal.sweep`). A job
+  // marshal was stopping has had its SIGTERM, and keeps the instant its SIGKILL is due.
+  sweep(j: Job)
+    j.state = "stopping"
+    val home = self.home
+    val events = self.events
+    val id = j.id
+    val pid = j.pid
+    val pgid = j.pgid
+    val known = j.known
+    val term = j.stopWhy.isEmpty
+    val left = j.killAt - time.monotonic().toMillis
+    val grace = if j.killAt <= 0 then config.preemptGraceMs else larger(left, 0)
+    spawn(() ->
+      val still = marshal.sweep(home, id, pgid, known, term, grace, found -> events.send(LeftRunning(id, pid, found)))
+      events.send(Swept(id, pid, still)))
+
+  // Says in job `j`'s log and in a `leftovers` event what its command left running.
+  leftRunning(j: Job, found: Vector[marshal.Leftover])
+    val _ = fs.appendText(j.log, marshal.leftoverLine(found) + "\n")
+    val all = found.map(
+      l -> Json.obj(("pid", Json.num(l.pid)), ("command", Json.str(l.command)), ("memory", Json.num(l.bytes)))
+    )
+    record("leftovers", j, [("processes", Json.Arr(all))])
+
+  // Ends job `j`, whose leftover processes are gone but for `left`, which its log then names.
+  swept(j: Job, left: Vector[long])
+    if left.nonEmpty
+      val _ = fs.appendText(j.log, s"marshal: could not stop ${left.map(p -> p.toString).mkString(", ")}; still running\n")
+    concluded(j)
+
+  // Moves job `j` on, its command ended and nothing of it left: requeued where marshal stopped it to
+  // run again, else ended.
+  concluded(j: Job)
+    val how = j.exitHow
+    val code = j.exitCode
+    val ranMs = j.exitedAt - j.startedAt
+    if j.measured > 0 then returning = returning ++ [(now(), j.measured)]
     teach(j, how, code, ranMs)
     if how == learn.Preempted
       j.preemptions += 1
@@ -783,6 +877,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.pid = 0
     j.pgid = 0
     j.stopWhy = ""
+    j.exitedAt = 0
     record("requeued", j)
 
   // The members of a `killed` event: `cause`, `by_pid` where the request carried one, and `was`, the
@@ -802,8 +897,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.state = "ended"
     j.outcome = outcome
     j.code = code
-    j.endedAt = now()
-    j.why = ""
+    // what its command left running, stopped after it ended, is no part of how long it ran
+    j.endedAt = if j.exitedAt > 0 then j.exitedAt else now()
+    j.why = if outcome == learn.OverLimit or outcome == learn.RanAway then j.stopSaid else ""
     // a `--quiet-load` run's verdict is its WHY from here on, and its log's last line
     if ran and j.spec.quietLoad > 0 and j.load.start.nonEmpty
       j.why = marshal.loadVerdict(j.load)
@@ -972,7 +1068,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         accrue(j, at, bytes)
         j.measured = bytes
         if bytes > j.peak then j.peak = bytes
+        lastingWith(j, bytes)
         settleSize(j, at)
+        // its memory limit, the machine short or not (a measurement begun before this run is not of it)
+        if j.memLimit > 0 and bytes > j.memLimit and at > j.startedAt then stopForMemory(
+          j,
+          learn.OverLimit,
+          limits.overLimit(bytes, admittedAt(j), j.memLimit)
+        )
     for (id, samples) in cpu
       for j in jobs.get(id).filter(j -> alive(j.state)).toList
         j.meter = j.meter.sampled(samples, at, ncpu)
@@ -1096,6 +1199,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         Evict(id) ->
           evictAfter = t + config.evictIntervalMs
           stopJob(jobs(id), learn.Evicted, evictGrace(config.preemptGraceMs))
+        StopRunaway(id) ->
+          evictAfter = t + config.evictIntervalMs
+          val j = jobs(id)
+          stopForMemory(j, learn.RanAway, limits.ranAway(j.measured, admittedAt(j)))
         AwaitQuiet(id) -> awaited += id
     tendGates(t, awaited.toVector)
     shareSlots()
@@ -1449,10 +1556,17 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     for j in s.jobs
       jobs(j.id) = j
       j.book = resumedBook(j, learned, settings())
+      // a job of a version that set no limit has one from now on
+      if j.memLimit <= 0 and j.state != "ended" then setLimit(j, givenMem(j), learned, settings())
       if not alive(j.state) then continue
       j.meter = marshal.resumedMeter(t, j.cores, 0)
       j.sampledAt = t
       j.quiet = marshal.quietStart(fs.size(j.log).getOrElse(0), t)
+      if j.exitedAt > 0
+        // its command had ended, and what it left running was being stopped
+        j.reaped.store(true)
+        sweep(j)
+        continue
       if j.pid <= 0 or (not mine and not takeslot.alive(j.pid))
         finish(j, "lost", 0)
         continue
@@ -1469,7 +1583,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         if why == learn.TimedOut or why == learn.QuietOut then stopForTime(j, why) else stopJob(
           j,
           why,
-          if why == learn.Evicted then evictGrace(config.preemptGraceMs) else config.preemptGraceMs
+          if why == learn.Evicted or why == learn.OverLimit or why == learn.RanAway then evictGrace(config.preemptGraceMs) else config.preemptGraceMs
         )
     dirty = true
 

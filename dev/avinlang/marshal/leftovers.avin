@@ -1,0 +1,117 @@
+module dev.avinlang.marshal
+
+// The processes a job's command leaves running when it ends. They are the job's as much as the command
+// was, so marshal stops them: SIGTERM, and SIGKILL to what is left after a grace. Until they are gone
+// the job has not ended, and what they use is counted to it.
+//
+// The command's process is reaped by then, so nothing holds its number any more and a new process may
+// have it. A group is therefore signalled only where it is still the job's (`leftTree`), looked at
+// afresh before every signal, and one found empty or another's is never looked at again.
+import avin.process
+import avin.process.Command
+import avin.signal
+import avin.threads
+import avin.time
+import avin.time.millis
+import dev.avinlang.marshal.platform.{Native, Platform}
+
+// A process a command left running: its pid, its command line and the bytes it uses.
+data Leftover(pid: long, command: string, bytes: long)
+
+// What a process that is ending with the command is given to do so before it counts as left behind.
+val LeftSettleMs: long = 300
+
+// How often a sweep looks for what is left, and how long after SIGKILL it goes on looking.
+private val LookMs: long = 200
+private val GiveUpMs: long = 5000
+
+// What `table` (`liveProcesses`) holds of a job whose command has ended and been reaped: the members
+// of the group `pgid` it led and of the job's `others`, and their descendants.
+//
+// `pgid` is not the job's any more where a process has that number: the command had it, so this one is
+// new. (A number is not given out while a group of that number has a member, so a group without its
+// leader is the job's.) Another group is the job's only where each member's parent has ended or is
+// itself of the job. A listing that could not be made finds nothing.
+leftTree(table: Vector[GroupedCpu], pgid: long, others: Vector[long]) -> JobTree
+  val pids = table.map(r -> r.sample.pid).toSet
+  var groups = ([pgid] ++ others).distinct.filter(
+    g -> g > 1 and table.exists(r -> r.pgid == g) and not (g == pgid and pids.contains(pgid))
+  )
+  loop
+    val now = groups
+    val mine = table.filter(r -> now.contains(r.pgid)).map(r -> r.sample.pid).toSet
+    val still = now.filter(
+      g -> g == pgid or table.forall(
+        r -> r.pgid != g or r.ppid <= 1 or mine.contains(r.ppid) or not pids.contains(r.ppid)
+      )
+    )
+    if still.length == now.length then break
+    groups = still
+  jobTree(table, groups, [])
+
+// Whether any process may be left of a job whose command, the leader of `pgid`, has been reaped:
+// asked of the system by group, without a listing, so a job that leaves nothing ends at once.
+mayHaveLeft(home: string, id: long, pgid: long, known: Vector[long]) -> bool =
+  (groupsOf(home, id, pgid) ++ known).distinct.exists(
+    g ->
+      val members = groupMembers(g)
+      members.nonEmpty and not (g == pgid and members.contains(pgid))
+  )
+
+// Stops what the ended command of job `id` left running (`leftTree`), on the calling thread: SIGTERM
+// where `term` (a job marshal is stopping has had it), and SIGKILL to what is left after `graceMs`.
+// `found` is told what is stopped, before the SIGTERM. Answers the pids still there 5 seconds after
+// the SIGKILL, which marshal could not stop; none as a rule.
+sweep(
+    home: string,
+    id: long,
+    pgid: long,
+    known: Vector[long],
+    term: bool,
+    graceMs: long,
+    found: (Vector[Leftover]) -> unit,
+    p: Platform = Native
+) -> Vector[long]
+  threads.sleep(millis(LeftSettleMs))
+  var own = pgid
+  var others = (groupsOf(home, id, pgid) ++ known).distinct.filter(g -> g != pgid)
+  val killAt = time.monotonic().toMillis + graceMs
+  var first = true
+  loop
+    val table = liveProcesses(p)
+    val tree = leftTree(table, own, others)
+    if tree.pids.isEmpty then return []
+    if not tree.groups.contains(pgid) then own = 0
+    others = tree.groups.filter(g -> g != pgid)
+    val now = time.monotonic().toMillis
+    if first and term
+      found(leftoversOf(tree.pids.toVector.sorted))
+      signalTree(table, tree, signal.Terminate)
+    elif now >= killAt + GiveUpMs then return tree.pids.toVector.sorted
+    elif now >= killAt then signalTree(table, tree, signal.Kill)
+    first = false
+    threads.sleep(millis(LookMs))
+  []
+
+// SIGKILL at once to what the ended command of job `id` left running.
+killLeft(home: string, id: long, pgid: long, known: Vector[long])
+  val table = liveProcesses()
+  signalTree(table, leftTree(table, pgid, groupsOf(home, id, pgid) ++ known), signal.Kill)
+
+// `pids` with their command lines and the memory they use.
+private leftoversOf(pids: Vector[long]) -> Vector[Leftover]
+  val listing = Command("ps", "-ww", "-o", "pid=,command=", "-p", pids.map(p -> p.toString).mkString(",")).output().getOrElse("")
+  val commands = listing.split("\n").toVector.map(l -> l.trim)
+  pids.map(pid ->
+    val start = s"$pid "
+    val command = commands.find(c -> c.startsWith(start)).map(c -> c.drop(start.charCount).trim).getOrElse("")
+    Leftover(pid, command.take(CommandShown), residentOf([pid], q -> Native.footprint(q))))
+
+// The characters of a command line a leftover shows.
+private val CommandShown: int = 200
+
+// The line a job's log takes for what its command left running and marshal stops.
+leftoverLine(left: Vector[Leftover]) -> string
+  val n = if left.length == 1 then "a process" else s"${left.length} processes"
+  val each = left.map(l -> s"${l.pid} ${l.command} (${roundSize(l.bytes)})").mkString("; ")
+  s"marshal: the command ended and left $n running, which marshal stops (--keep-children leaves them): $each"

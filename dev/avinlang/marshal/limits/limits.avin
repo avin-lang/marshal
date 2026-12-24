@@ -1,0 +1,75 @@
+module dev.avinlang.marshal.limits
+
+// A job's memory limit: what it is stopped at, whatever the machine's state, as it is at its
+// deadline. No start rests on it, and it changes nothing of what the job books.
+//
+//     expected(J) = the most of J's --mem, what its kind reserves and its kind's highest recent peak;
+//                   --mem alone for a kind nothing is known of, default_mem with neither
+//     limit(J)    = J.given                                          // --mem-limit
+//                ?: min(budget, max(3 x expected, expected + 10G))
+//
+// `expected` is also what a runaway is judged against when the machine is short of memory
+// (`sched.runaway`).
+import dev.avinlang.marshal
+import dev.avinlang.marshal.learn
+
+private val Gibi: long = 1024 * 1024 * 1024
+
+// The margin of a limit marshal sets: this many times what the job is expected to need, and at least
+// this much more.
+val LimitTimes: long = 3
+val LimitRoom: long = 10 * Gibi
+
+// Where a limit came from, beside learning's `learned`, `family` and `default`: a given `--mem-limit`,
+// an amended one, or the job's `--mem` alone.
+val FromGiven: string = "given"
+val FromAmended: string = "amended"
+val FromMem: string = "mem"
+
+// What a job is expected to need, and where that came from.
+data Expected(bytes: long, from: string)
+
+// A memory limit in bytes, and where it came from.
+data Limit(bytes: long, from: string)
+
+// What a job of `key` (empty for one that learns nothing) given `mem` (below 0 for none) is expected
+// to need.
+expected(learned: learn.Learned, key: string, mem: long, s: learn.Settings) -> Expected
+  val r = learn.reservation(learned, key, s)
+  if r.from == learn.FromDefault then return if mem >= 0 then Expected(mem, FromMem) else Expected(r.bytes, r.from)
+  Expected([mem, r.bytes, learn.highestPeak(learned, key)].max, r.from)
+
+// The limit of a job given `given` (0 for none), expected to need `e`, under a budget of `budget`.
+limit(given: long, e: Expected, budget: long) -> Limit
+  if given > 0 then return Limit(given, FromGiven)
+  val times = if e.bytes > budget then budget else e.bytes * LimitTimes
+  val room = e.bytes + LimitRoom
+  val most = if times > room then times else room
+  Limit(if most > budget then budget else most, e.from)
+
+// Whether a limit from `from` is one a person set.
+isGiven(from: string) -> bool = from == FromGiven or from == FromAmended
+
+// Why `given` cannot be the limit of a job given `mem` (below 0 for none), or None when it can.
+refusal(given: long, mem: long, budget: long) -> Option[string]
+  if given > budget then return Some(
+    s"--mem-limit ${marshal.roundSize(given)} is more than the memory budget, ${marshal.roundSize(budget)}"
+  )
+  if mem > given then return Some(
+    s"--mem-limit ${marshal.roundSize(given)} is less than its --mem, ${marshal.roundSize(mem)}"
+  )
+  None
+
+// What a job stopped at its limit, using `used` and booked at `booked`, is told.
+overLimit(used: long, booked: long, limit: long) -> string =
+  s"over its memory limit of ${marshal.roundSize(limit)}: ${usedText(used, booked)}"
+
+// What a job stopped as a runaway on a machine short of memory is told.
+ranAway(used: long, booked: long) -> string =
+  s"runaway while the machine was short of memory: ${usedText(used, booked)}"
+
+private usedText(used: long, booked: long) -> string =
+  s"it used ${marshal.roundSize(used)} and had booked ${marshal.roundSize(booked)}; if it needs that much, submit it with --mem ${wholeSize(used)}"
+
+// `bytes` as a `--mem` that covers it: whole gigabytes.
+private wholeSize(bytes: long) -> string = s"${(bytes + Gibi - 1) / Gibi}G"

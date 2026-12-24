@@ -9,6 +9,7 @@ import dev.avinlang.marshal.{PoliteNow}
 import dev.avinlang.marshal.deadlines
 import dev.avinlang.marshal.learn
 import dev.avinlang.marshal.ledger
+import dev.avinlang.marshal.limits
 import dev.avinlang.marshal.protocol
 import dev.avinlang.marshal.protocol.{Reply, Spec}
 import dev.avinlang.marshal.protocol.{Submitted, Done, Failed}
@@ -39,7 +40,9 @@ specWithAfter(s: Spec, after: Vector[long], afterAny: bool) -> Spec =
     s.quietLoad,
     s.quietWaitMs,
     s.quick,
-    s.quickAnyway
+    s.quickAnyway,
+    s.memLimit,
+    s.keepChildren
   )
 
 // `s` with no `--mem`: the job is sized as one submitted without it.
@@ -63,7 +66,9 @@ specWithoutMem(s: Spec) -> Spec =
     s.quietLoad,
     s.quietWaitMs,
     s.quick,
-    s.quickAnyway
+    s.quickAnyway,
+    s.memLimit,
+    s.keepChildren
   )
 
 // `s` as a quick job, `anyway` though it is known to run longer.
@@ -87,7 +92,9 @@ specAsQuick(s: Spec, anyway: bool) -> Spec =
     s.quietLoad,
     s.quietWaitMs,
     true,
-    anyway
+    anyway,
+    s.memLimit,
+    s.keepChildren
   )
 
 // Whether job `from`, through the jobs it waits for and theirs, waits for job `target`.
@@ -110,7 +117,7 @@ private runsAgain(j: Job) -> bool =
 
 // Changes job `id` in place (protocol `Amend`). A job that has not started takes a new level,
 // memory, deadline, description and jobs to wait for, and keeps its place; a running one only a new level
-// (which changes whom it is preempted and evicted before), deadline and description, and
+// (which changes whom it is preempted and evicted before), deadline, memory limit and description, and
 // `--mem learned` (`mem` is `protocol.MemLearned`): a given `--mem` is dropped and the job sized as
 // one submitted without it, from what its key has learned; a running job then holds that until its
 // memory settles. Every value is
@@ -129,7 +136,8 @@ amendJob(
     afterAny: bool,
     quick: bool = false,
     quickAnyway: bool = false,
-    ask: string = ""
+    ask: string = "",
+    memLimit: long = 0
 ) -> Reply
   val j = d.jobs.get(id) match
     Some(x) -> x
@@ -149,9 +157,18 @@ amendJob(
       s"--mem ${marshal.roundSize(mem)} is more than the memory budget, ${marshal.roundSize(d.config.budget)}"
     )
   // the signal is sent and nothing takes it back; one stopped to run again keeps the new deadline
-  if deadlineMs > 0 and j.state == "stopping" and not runsAgain(j) then return Failed(
-    s"job $id is already being stopped (${j.stopWhy}): a new deadline comes too late"
-  )
+  if (deadlineMs > 0 or memLimit > 0) and j.state == "stopping" and not runsAgain(j)
+    if j.stopWhy.isEmpty then return Failed(s"job $id's command has ended: marshal stops what it left running")
+    val what = if deadlineMs > 0 then "deadline" else "memory limit"
+    return Failed(s"job $id is already being stopped (${j.stopWhy}): a new $what comes too late")
+  // a limit and a --mem are checked against each other as they will be: each new, or as it stands
+  val memThen = if mem >= 0 then mem elif mem == protocol.MemLearned then long(-1) else givenMem(j)
+  if memLimit > 0 or (mem >= 0 and limits.isGiven(j.memLimitFrom))
+    val limitThen = if memLimit > 0 then memLimit else j.memLimit
+    for why in limits.refusal(limitThen, memThen, d.config.budget).toList do return Failed(why)
+    if j.state == "running" and limitThen <= j.measured then return Failed(
+      s"job $id already uses ${marshal.roundSize(j.measured)}: a memory limit of ${marshal.roundSize(limitThen)} has passed"
+    )
   if deadlineAdd and deadlineMs > long.MaxValue - j.deadlineMs then return Failed(
     "no deadline is that long"
   )
@@ -196,6 +213,14 @@ amendJob(
     j.resvFrom = r.from
     j.wellKnown = running and r.from == learn.FromOwn and learn.wellKnown(d.learned, j.learnKey)
     j.book = if running then 0 else bookingOf(d.learned, j.learnKey, r.bytes, r.from, d.settings())
+  val limitWas = j.memLimit
+  if memLimit > 0
+    j.memLimit = memLimit
+    j.memLimitFrom = limits.FromAmended
+  // what it is expected to need follows its --mem, and so does a limit nobody gave
+  if changes.exists(c -> c.0 == "mem") then setLimit(j, givenMem(j), d.learned, d.settings())
+  if j.memLimit != limitWas
+    changes += ("mem_limit", marshal.roundSize(limitWas), marshal.roundSize(j.memLimit))
   if toQuick
     changes += ("quick", "no", "yes")
     j.spec = specAsQuick(j.spec, quickAnyway)
@@ -234,7 +259,7 @@ amendJob(
 // ---- rerun ----
 
 // Submits ended job `id` again (protocol `Rerun`): its command, directory, environment, level,
-// owner, kind, description, and the memory and deadline it was given or amended to; a learned value is
+// owner, kind, description, and the memory, memory limit and deadline it was given or amended to; a learned value is
 // learned again. Its `after` jobs are not waited for again. A quick job stays one,
 // `quickAnyway` though marshal has learned that it runs longer.
 rerunJob(d: Daemon, id: long, quickAnyway: bool = false, ask: string = "") -> Reply
@@ -266,7 +291,9 @@ rerunJob(d: Daemon, id: long, quickAnyway: bool = false, ask: string = "") -> Re
       s.quietLoad,
       s.quietWaitMs,
       s.quick,
-      quickAnyway or s.quickAnyway
+      quickAnyway or s.quickAnyway,
+      if limits.isGiven(j.memLimitFrom) then j.memLimit else 0,
+      s.keepChildren
     ),
     ask
   )
