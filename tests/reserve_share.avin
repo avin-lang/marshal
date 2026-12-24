@@ -111,6 +111,74 @@ rsPastRest()
   assertEq(rsDecide([alone], []), [Start(3, true)])
   assertEq(rsDecide([alone, rsJob(4, Normal, 4, "b")], [runs]), [Start(4, true)])
 
+// Two jobs of the owner's measured at 9G and 6G of the 16G and 12G they hold, and one of another owner's
+// at 3G of its `otherG`.
+private rsBusy(otherG: long) -> Vector[Running] = [
+  scRun(rsJob(7, Normal, 16, "rel"), 60, measuredG = 9),
+  scRun(rsJob(8, Normal, 12, "rel"), 60, measuredG = 6),
+  scRun(rsJob(9, Normal, otherG, "x"), 60, measuredG = 3)
+]
+
+@test("reserve share: what the owner's jobs use of the share is not kept again, so an urgent job keeps its turn")
+rsUsedNotKeptAgain()
+  // 28G of a 56G budget reserved, 27G available: the owner still has 13G of its share to take up
+  val cfg = Config(56 * scG)
+  val urgent = rsJob(1, Urgent, 8, "a", since = 70)
+  val small = [rsJob(2, Normal, 2, "b", since = 80), rsJob(3, Normal, 2, "c", since = 80)]
+  // it starts in the rest where it fits, not as a borrower, and the jobs behind it after it
+  assertEq(
+    rsDecide([urgent] ++ small, rsBusy(4), 28, availG = 27, cfg = cfg),
+    [Start(1, false), Start(2, false), Start(3, false)]
+  )
+  // while it waits for room, those behind it start only as borrowers, which it may stop
+  assertEq(rsDecide([urgent] ++ small, rsBusy(14), 28, availG = 27, cfg = cfg), [Start(2, true), Start(3, true)])
+  for j in small do assert(sched.preemptible(Running(j, 100, 0, true), urgent), s"job ${j.id} may be stopped")
+  // with 42G reserved the owner has 27G still to take up, all that is available: there is no rest
+  val past = (gb: long) -> sched.pastRest(urgent, rsShare(gb).get, rsBusy(14), scCalm(27), cfg)
+  assertEq([past(12), past(28), past(32), past(42)], [false, false, false, true])
+
+@test("reserve share: the room beside a share is the same however much of it the owner's jobs use")
+rsRoomBesideUse()
+  // the largest job of another owner's not past the rest, with `usedG` of the 12G used by the owner's
+  // job and `availG` left available
+  val largest = (usedG: long, availG: long, stopping: bool) ->
+    val own = if usedG == 0 then [] else [scRun(rsJob(9, Normal, usedG, "rel"), 60, usedG, stopping = stopping)]
+    val past = (g: int) ->
+      sched.pastRest(rsJob(1, Normal, long(g), "a"), rsShare(12).get, own, scCalm(availG), scCfg)
+    (1 ..< 33).filter(g -> not past(g)).toVector.lastOption.getOrElse(0)
+  // 24G to share out: 10G beside the share and the floor, and the 1G a job may be short of fitting
+  assertEq(largest(0, 24, false), 11)
+  assertEq(largest(4, 20, false), 11)
+  assertEq(largest(12, 12, false), 11)
+  // one being ended uses its memory until it is gone
+  assertEq(largest(4, 20, true), 11)
+  // 4G used beyond the share is the rest's, and a quarter of it is counted as coming back
+  assertEq(largest(16, 8, false), 8)
+
+@test("reserve share: a job larger than the memory beside a share in use only borrows, and holds back nothing")
+rsPastMemoryInUse()
+  val big = rsJob(1, Urgent, 12, "a")
+  val behind = rsJob(2, Normal, 6, "b")
+  // the owner uses its whole share: 10G is left beside the floor
+  val full = scRun(rsJob(9, Normal, 12, "rel"), 60, measuredG = 12)
+  assertEq(rsDecide([big, behind], [full], availG = 12), [Start(2, false)])
+  // it uses 4G: the 8G it leaves is lent
+  val part = scRun(rsJob(9, Normal, 4, "rel"), 60, measuredG = 4)
+  assertEq(rsDecide([big], [part], availG = 20), [Start(1, true)])
+
+@test("reserve share: the owner's next job finds the rest of its share free")
+rsNextJobFindsShare()
+  // the owner uses 4G of its 12G, and 10G beside the share is free: one of 10G takes that and no more starts
+  val own = scRun(rsJob(9, Normal, 4, "rel"), 60, measuredG = 4)
+  val a = rsJob(1, Urgent, 10, "a")
+  assertEq(rsDecide([a, rsJob(2, Normal, 1, "b")], [own], availG = 20), [Start(1, false), Start(2, true)])
+  // the owner's 8G job then starts at once, or once the borrower has gone
+  val next = rsJob(3, Normal, 8, "rel", since = 80)
+  val running = [own, scRun(a, 70, measuredG = 10)]
+  assertEq(rsDecide([next], running, availG = 10), [Start(3, false)])
+  val lent = scRun(rsJob(2, Normal, 4, "b"), 75, measuredG = 4, borrower = true)
+  assertEq(rsDecide([next], running ++ [lent], availG = 9), [Preempt(2, 3), Nominate(3, 8 * scG)])
+
 @test("reserve share: a job stopped three times starts for good, in the rest or in what the share leaves unused")
 rsStoppedOften()
   val done = rsJob(1, Normal, 24, "a", since = 90, stops = 3)
