@@ -344,7 +344,7 @@ most 24h; it ends by itself, or with `unreserve`). While it stands, every job of
 starts starts as a borrower, so the reserving owner's jobs preempt them when they need the room. The
 machine stays busy between a release's jobs. Jobs already running when the window opens finish normally,
 unless they are low and an urgent or critical job of the owner needs their room. Another owner's job
-stops none of the owner's low jobs.
+stops none of the owner's jobs but a borrower that started past it.
 A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. A job
 stopped three times starts once it fits with the room every waiting job of the owner needs still free,
 and is not stopped again, so an owner's job may wait for it, but no longer than one such job takes.

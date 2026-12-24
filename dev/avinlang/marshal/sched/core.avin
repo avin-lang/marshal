@@ -341,13 +341,18 @@ settles(startedAt: long, now: long, window: long, peaks: Vector[long]) -> bool
   val last = peaks(n - 1)
   last > 0 and last * 10 <= peaks(n - 1 - SettleSamples) * 11
 
-// Whether running job `r` may be preempted for waiting job `j`: a borrower behind `j` that started
-// after `j` became eligible, or a low job `j` outranks (`outranks`), whenever it started. A start in the very instant `j` became eligible counts as after it: the
-// daemon records an event and runs its pass on one clock reading, so a borrower started by the pass
-// that the submission of `j` set off carries `j`'s own instant, and it started while `j` waited.
-// A quick job never is: it ends by itself within its two minutes.
+// Whether running job `r` may be preempted for waiting job `j`: a borrower from `j` (`borrowsPast`),
+// or a low job `j` outranks (`outranks`), whenever it started. A quick job never is: it ends by
+// itself within its two minutes.
 preemptible(r: Running, j: Job) -> bool =
-  not r.job.quick and (outranks(j, r.job) or (r.borrower and ahead(j, r.job) and j.eligibleSince <= r.startedAt))
+  borrowsPast(r, j) or (not r.job.quick and outranks(j, r.job))
+
+// Whether running job `r` is a borrower behind `j` that started after `j` became eligible, and not a
+// quick one. A start in the very instant `j` became eligible counts as after it: the daemon records
+// an event and runs its pass on one clock reading, so a borrower started by the pass that the
+// submission of `j` set off carries `j`'s own instant, and it started while `j` waited.
+borrowsPast(r: Running, j: Job) -> bool =
+  r.borrower and not r.job.quick and ahead(j, r.job) and j.eligibleSince <= r.startedAt
 
 // Whether waiting job `j` may stop running job `r` by its level alone, though `r` started normally:
 // `j` is urgent or critical, and `r` low and stopped fewer than `MaxStops` times, the bound on the
@@ -357,12 +362,12 @@ outranks(j: Job, r: Job) -> bool =
 
 // Whether running job `r` may be preempted for waiting job `j`, with `reservation` standing for `j`
 // (`Terms.claim`): as `preemptible`, or `j` is the reserving owner's and `r` a borrower of another
-// owner that started inside the window. Another owner's job stops no low job of the owner that has the
-// whole machine. Beside a share no reservation is given here, and `victimsOn` asks what stopping one of
-// the owner's jobs gives back to the share.
+// owner that started inside the window. Of the jobs of the owner that has the whole machine, another
+// owner's job stops only a borrower from it, never one by level alone. Beside a share no reservation is
+// given here, and `victimsOn` asks what stopping one of the owner's jobs gives back to the share.
 preemptibleUnder(r: Running, j: Job, reservation: Option[Reservation]) -> bool = reservation match
   Some(v) if j.owner == v.owner -> preemptible(r, j) or borrowsFrom(r, v)
-  Some(v) if r.job.owner == v.owner and r.job.level == Low -> false
+  Some(v) if r.job.owner == v.owner -> borrowsPast(r, j)
   _ -> preemptible(r, j)
 
 // Whether job `j`, preempted or evicted before (`noBorrow`), may start as a borrower now, where
@@ -767,8 +772,8 @@ private coverOf(ordered: Vector[Running], need: long) -> Vector[Running]
 // already stopping are gone, is dropped. A head job that cannot fit therefore never stalls the
 // queue: its room goes and it holds nothing back.
 //
-// A quick job that does not fit has its own turn (it may preempt as any job of its level may) without taking the turn of the first other job of its level, so a line of waiting quick
-// jobs never keeps that one from preempting: there may then be a nomination for each. The jobs of
+// A quick job that does not fit has its own turn (it may preempt as any job of its level may) without
+// taking the turn of the first other job of its level, so a line of waiting quick jobs never keeps that one from preempting: there may then be a nomination for each. The jobs of
 // lower levels wait behind it as behind any job. One that waits for a quick slot (slots.avin) has no
 // turn at all: the pass goes on as if it were not there.
 decide(
