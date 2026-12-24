@@ -614,9 +614,23 @@ delay, as an enforced time limit does for backfill (section 2).
   reservation. Then every other job, the owner's further ones among them, by the plain rules: a share
   job that waits makes no borrower of them and takes no turn. What the share still keeps is charged to
   other owners' jobs (`keptFrom`). One that does not fit in the rest starts in what the owner leaves
-  unused, as a borrower the owner's share jobs may stop. Another owner's urgent job stops a low job of the
-  owner only where it then fits beside the room the share gets back (`victimsOn`). One larger than the whole rest (`pastRest`) can
-  start only so, and holds back nothing while it waits. A job stopped `MaxStops` times that starts in
+  unused, as a borrower the owner's share jobs may stop. Another owner's urgent job stops a low
+  job of the owner only where it then fits beside the room the share gets back (`victimsOn`). One larger
+  than the whole rest (`pastRest`) can
+  start only so, and holds back nothing while it waits. That is judged with every job outside the share
+  gone, by the budget less the share and by the machine's memory (`besideShare`):
+
+  ```
+  used = min(share, Σ measured(the owner's running jobs))
+  room = available + returned(measured of marshal's jobs) - returned(used) - (share - used) - memFloor
+  ```
+
+  `available` is already short of what the owner's jobs use, so only the rest of the share is taken off
+  it. What they hold and have not touched is still available, and is part of that rest. What they use
+  stays the owner's when they end, so none of it is counted as coming back; what they use beyond the
+  share is, like any other job's. The live check of a start needs no such term: it keeps the pooled room
+  of the owner's jobs, and `keptFrom` adds only what the share has left once they are `counted`, which
+  is what they use and that same room. A job stopped `MaxStops` times that starts in
   the unused share is not stopped again, so the owner may wait for it, as above. `reserve` given again
   for the same owner changes the reservation in place; without `--mem`, or with the whole budget or
   more, it is for the whole machine.

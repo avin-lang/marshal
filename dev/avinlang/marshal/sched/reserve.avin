@@ -38,12 +38,22 @@ shareFree(v: Reservation, running: Vector[Running], cfg: Config) -> long
   val free = v.mem - counted(running.filter(r -> r.job.owner == v.owner and not r.stopping), cfg)
   if free > 0 then free else 0
 
-// The limits another owner's job is scheduled under beside share `v`: the budget and the machine's
-// memory without it.
-besideShare(v: Reservation, cfg: Config) -> Config =
+// What the owner's running jobs are measured using of share `v`, never more than the share: the part of
+// it that is already gone from the machine's available memory. What they hold and have not touched is not
+// in it, as that is still available, and one being ended is, as it uses its memory until it is gone.
+shareUsed(v: Reservation, running: Vector[Running]) -> long
+  val used = running.filter(r -> r.job.owner == v.owner).map(r -> r.measured).sum
+  if used < v.mem then used else v.mem
+
+// The limits another owner's job is judged by beside share `v`, were the jobs that are not in the share
+// gone (`machineWithout`): the budget without the share, and the machine's memory without the part of it
+// the owner's running jobs do not use yet (`shareUsed`). The part they use stays the owner's when they
+// end, so what their ending is counted to return of it (`returned`) is taken off as well.
+besideShare(v: Reservation, running: Vector[Running], cfg: Config) -> Config
+  val used = shareUsed(v, running)
   Config(
     cfg.budget - v.mem,
-    cfg.memFloor + v.mem,
+    cfg.memFloor + v.mem - used + returned(used),
     cfg.killFloor,
     cfg.cpuLimit,
     cfg.poolPercent,
@@ -85,7 +95,7 @@ takenFirst(
 // can start only as a borrower of it. Only memory is asked: an exclusive job, which borrows the share
 // too, keeps its place in the order, as it could never start behind jobs that keep coming.
 pastRest(j: Job, v: Reservation, running: Vector[Running], reading: Reading, cfg: Config) -> bool =
-  not j.exclusive and not nearFit(j, running, reading, besideShare(v, cfg))
+  not j.exclusive and not nearFit(j, running, reading, besideShare(v, running, cfg))
 
 // The room share `v` keeps from job `j`, which is not taken first, beside the rooms `nominated`: from
 // another owner's, all that is left of the share; where it would borrow (`borrowing`), and from the
@@ -180,7 +190,7 @@ termsOf(
     val onlyLent = past or j.exclusive
     val lent = onlyLent or (not goes(room(false)) and goes(room(true)))
     val kept = room(lent)
-    Terms(roomFor(nominated, kept), kept, if onlyLent then cfg else besideShare(v, cfg), lent, past, None, Some(v))
+    Terms(roomFor(nominated, kept), kept, if onlyLent then cfg else besideShare(v, running, cfg), lent, past, None, Some(v))
   _ -> Terms(nominated, 0, cfg, reservation.exists(v -> j.owner != v.owner), false, reservation)
 
 // The jobs to stop so that `j` fits on its `terms` (`minimalVictims`). Beside a share, stopping one of
