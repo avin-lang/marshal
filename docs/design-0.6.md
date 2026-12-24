@@ -26,7 +26,8 @@ clock, and the e2e ones against a real daemon.
 - **I3 Strict order.** A job J never waits on a job behind it that started after `J.eligibleSince`,
   for longer than one scheduler tick plus the preemption grace. (Such a job is a borrower of J and
   is preempted the moment J would fit without it.) Two waits are longer, and both bounded: J leaves a
-  borrower of its own level that has run long alone until J has been eligible for `spareWait`, 30 minutes (I6), and a
+  borrower of its own level that has run long alone until J has been eligible for `spareWait`, 30 minutes, not
+  counting the time until another owner's reservation last kept it out (I6), and a
   job stopped `MaxStops` times is not stopped again, but starts only where J fits beside it (I7).
   Under a reservation the owner's jobs come first in the pass whatever their level, and "behind" keeps its
   meaning by level: a job of the owner may wait on others' borrowers of a higher level (3.4), and holds
@@ -85,9 +86,11 @@ clock, and the e2e ones against a real daemon.
   only when their removal makes J fit, and never a victim whose survival would still let J fit. A lower
   level goes before a higher one; within a level the victims are those that lose the least work
   (`stopLoss`, 3.2). A borrower of J's own level that has run at least 5 minutes is spared until J has been
-  eligible for 30 (`spared`); a J of a higher level spares none, nor does the reserving owner's J another
+  eligible for 30 since a reservation last kept it out (`spared`, `keptOut`); a J of a higher level spares none, nor does the reserving owner's J another
   owner's borrower. No J stops a job of a higher level than its own, the reserving owner's J included
-  (`borrowsFrom`).
+  (`borrowsFrom`). Beside a share, J stops the owner's jobs only as far as the owner's others still fill
+  the share (`insideShare`), and for room the share only lends it stops only jobs of a lower level than its own
+  (`lentVictims`, 3.4).
   "Makes J fit" counts for the
   live check only what a kill returns to the machine, `returned(measured) = measured / 4`, never the
   victims' whole measured footprint: a footprint counts compressed pages at their whole size and
@@ -322,7 +325,7 @@ minimalVictims(J):
   return V
 
 stopLoss(R)  = (now - R.startedAt + 15s) × (R.stops + 1)
-spared(R, J) = now - R.startedAt ≥ 5m and now - J.eligibleSince < 30m
+spared(R, J) = now - R.startedAt ≥ 5m and now - max(J.eligibleSince, J.keptOutAt) < 30m
                and J.level = R.level and not (J is the reserving owner's and R another's)
 ```
 
@@ -342,7 +345,11 @@ search tries sparing the costliest first and stops after 1000 choices a level, w
 **Sparing a long borrower.** Where the only room is that of a borrower of J's own level that has run 5 minutes
 or more, J leaves it alone until J has been eligible for 30 minutes; it then preempts as above. A borrower
 started after J became eligible, so J has always waited at least as long as it ran, and the bound is on
-the whole of J's wait for borrowers. New borrowers may start meanwhile, and are stopped for J as soon
+the whole of J's wait for borrowers. The 30 minutes count from when another owner's reservation last kept J out
+(`Job.keptOutAt`, `sched.keptOut`): it was larger than all the share left, or it would have fitted with every
+job it may stop gone but for the share, or, under one for the whole machine, a job of the owner's of its level
+or a higher one waited. Counted from J's submission, a reservation's end had every normal job it had held back stop
+borrowers at once: on 2026-12-24 two jobs stopped five that had run 25 to 78 minutes, in the same second. New borrowers may start meanwhile, and are stopped for J as soon
 as that is enough. J's WHY says so: `blocked (needs 14G, 9.0G free); lets #31608 finish until it has
 waited 30m`.
 
@@ -584,7 +591,10 @@ delay, as an enforced time limit does for backfill (section 2).
 - **No job is killed for a job that waits only for quick jobs**: they end sooner than the work
   a kill throws away could be done again. A quick job that waits may itself preempt as any job of its level may,
   and leaves the first other job of its level its own turn, so there
-  may be a nomination for each of the two (I3a).
+  may be a nomination for each of the two (I3a). It stops jobs only where it then fits beside the other
+  waiting jobs of its level that would start without it, as those go first: where it cannot, it stops none and
+  leaves them their room. Before 2026-12-24 it stopped jobs for room that the same pass promised to such a
+  job, and again in the next pass: seven in four seconds, and it did not start.
 - **What is not bounded.** Only the first blocked job is promised its room. A job that could merely
   borrow behind a blocked one has no such promise, and quick jobs may take that room first.
 - **A kind known to run longer is refused** at submit, amend and rerun (`deadlines.quickUnfit`): a run
@@ -654,7 +664,8 @@ delay, as an enforced time limit does for backfill (section 2).
   owner's waiting jobs of those levels is not lent to it. Another owner's urgent job stops a low
   job of the owner only where it then fits beside the room the share gets back (`victimsOn`). One larger
   than the whole rest (`pastRest`) can
-  start only so, and holds back nothing while it waits. That is judged with every job outside the share
+  start only so, and holds back nothing while it waits, but that a job of a lower level stopped before leaves it
+  the room it needs beside the share (`lentNeed`, I7). That is judged with every job outside the share
   gone, by the budget less the share and by the machine's memory (`besideShare`):
 
   ```
@@ -671,6 +682,17 @@ delay, as an enforced time limit does for backfill (section 2).
   the unused share is not stopped again, so the owner may wait for it, as above. `reserve` given again
   for the same owner changes the reservation in place; without `--mem`, or with the whole budget or
   more, it is for the whole machine.
+- **Another owner's job makes itself room in what a share lends (2026-12-24).** One that nothing it may stop
+  makes fit in the rest, one larger than the rest included, stops the borrowers of a lower level than its own (and,
+  urgent or critical, low jobs) that are in its way in what the owner leaves unused, and starts there as a
+  borrower (`lentVictims`); one such job larger than the rest does so a pass, the first in the order that can. While the jobs it stopped end,
+  the room nominated for it is partly the share's: it leaves free what the owner's waiting jobs of its level or a
+  higher one need, and an owner's job of a lower level that comes then waits for it as for any borrower above it. So
+  `--urgent` waits for no normal work that borrowed after it came, but the owner's that fills the share. Before, a job larger
+  than the rest had no turn at all, and which jobs those were changed with every reading of the machine.
+  The owner's jobs beyond its share are borrowers like any other: they may be stopped, the least work lost first,
+  while its others are still counted at the whole share (`insideShare`). Those that fill the share are not, as
+  their room would go back to the share. Nor are jobs, borrowers or not, that ran before the job was submitted.
 - **Exclusive.** `--exclusive` reserves the whole budget and starts only when nothing runs; while
   it runs nothing starts. It is ordered like any job of its level, so a normal exclusive job waits
   behind urgent work and ahead of later normal work.

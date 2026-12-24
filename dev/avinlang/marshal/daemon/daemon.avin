@@ -1320,6 +1320,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val waiting = jobs.values.filter(j -> notStarted(j.state)).map(j -> schedJob(j, false)).toVector ++ schedWaiters()
     // the jobs passed over that could fit with marshal's work gone, and take-slot's waiters
     var passed: Vector[sched.Job] = []
+    // those larger than all a share leaves, which could stop only jobs of lower levels (`sched.lentNeed`)
+    var lentWaits: Vector[sched.Job] = []
     // the highest-level job stopped before that fits but is held back, and so holds back lower levels
     var refused: Option[sched.Job] = None
     val reservation = res.map(v -> sched.Reservation(v.owner, v.since, v.mem))
@@ -1339,8 +1341,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       if sj.outside
         passed = passed ++ [sj]
         continue
-      val blocker = passed.find(x -> x.outside or sched.holdsBack(x, sj))
-      val aheadMost = sched.mostAhead(passed.filter(x -> not x.outside), sj, cfg)
+      val lentNeed = sched.lentNeed(lentWaits, sj, running, r, cfg, share)
+      val blocker = passed.find(x -> x.outside or sched.holdsBack(x, sj)).orElse(if lentNeed > 0
+          and sj.noBorrow then lentWaits.find(x -> sched.rank(x.level) > sched.rank(sj.level))
+        else None)
+      val aheadMost =
+        sched.larger(sched.mostAhead(passed.filter(x -> not x.outside), sj, cfg), lentNeed)
       val j = jobs(sj.id)
       val firstAfter = j.spec.after.find(id -> jobs.get(id).exists(d -> d.state != "ended"))
       val terms = sched.termsOf(sj, first, waitingFirst, running, noms, r, cfg, reservation)
@@ -1373,11 +1379,17 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         waitsForSlot
       )
       val t = now()
+      if sched.keptOut(sj, terms, waitingFirst, running, noms, r, cfg, t, reservation)
+        j.keptOutAt = t
       val said = refused match
         Some(x) if whyKind(plain) == "behind higher" and sched.rank(sj.level) < sched.rank(x.level) -> s"behind #${x.id}"
         // only the first job blocked may preempt, so only it waits for a borrower it spares, or may not stop
         _ if blocker.isEmpty and (whyKind(plain) == "memory" or whyKind(plain) == "machine") ->
-          plain + sparingWhy(sched.sparing(sj, running, terms.room, r, cfg, t, terms.claim), cfg)
+          plain + sparingWhy(
+            sched.sparing(sj, running, terms.room, r, cfg, t, terms.claim),
+            cfg,
+            sj.keptOutAt > sj.eligibleSince,
+          )
             + aboveWhy(sched.heldAbove(sj, running, terms.room, r, cfg, t, terms.claim))
         _ -> plain
       if refused.isEmpty and whyKind(plain) == "preempted" and not awaitsOwner
@@ -1402,6 +1414,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val standing = sched.eligible(sj) and not awaitsOwner and not terms.past and waitsForSlot.isEmpty
       if standing and sched.nearFit(sj, running, r, terms.limits)
         passed = passed ++ [sj]
+      if sched.eligible(sj) and terms.past and sched.nearFit(sj, running, r, cfg)
+        lentWaits = lentWaits ++ [sj]
 
   // A `stop --wait` once nothing runs, and a `restart --wait` once no critical or exclusive job runs.
   // One at a time: the other's client asks the next image, or finds the daemon stopped.

@@ -1,0 +1,311 @@
+module tests
+
+// Jobs of other owners beside a reserved share (sched/reserve.avin). An urgent job waits for no lower
+// work that borrowed after it came (`sched.lentVictims`), but the owner's that fills the share
+// (`sched.insideShare`); a job a reservation kept out does not stop long borrowers the moment it ends
+// (`sched.keptOut`); and a quick job stops none for room another job takes. The live case: under 24G
+// reserved for avin two urgent jobs of sysl's waited nearly an hour beside a dozen normal borrowers.
+import avin.fs
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.sched
+
+import dev.avinlang.marshal.sched.{
+  Job, Running, Config, Nomination, Action, Start, Preempt, Nominate, Unnominate
+}
+
+import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical}
+
+private val uoCfg: Config = Config(56 * scG)
+private val uoMin: long = 60000
+private val uoNow: long = 200 * uoMin
+
+private uoJob(
+    id: long,
+    level: Level,
+    resvG: long,
+    owner: string,
+    since: long = 0,
+    stops: int = 0,
+    keptOutAt: long = 0,
+) -> Job =
+  Job(
+    id,
+    id,
+    level,
+    resvG * scG,
+    since,
+    noBorrow = stops > 0,
+    owner = owner,
+    stops = stops,
+    keptOutAt = keptOutAt,
+  )
+
+// `gb` gigabytes reserved for avin since the start.
+private uoShare(gb: long = 24) -> Option[sched.Reservation] =
+  Some(sched.Reservation("avin", 0, gb * scG))
+
+private uoPass(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    availG: long = 64,
+    noms: Vector[Nomination] = [],
+    reservation: Option[sched.Reservation] = uoShare(),
+) -> Vector[Action] = sched.decide(
+  jobs,
+  running,
+  noms,
+  scCalm(availG),
+  uoCfg,
+  uoNow,
+  0,
+  reservation,
+)
+
+// A borrower that has run `minutes`.
+private uoLent(id: long, level: Level, gb: long, owner: string, minutes: long) -> Running =
+  scRun(uoJob(id, level, gb, owner), uoNow - minutes * uoMin, borrower = true)
+
+private uoStopped(actions: Vector[Action]) -> Vector[long] = actions.flatMap(a ->
+  a match
+    Preempt(id, _) -> [id]
+    _ -> [])
+
+// 8G of avin's, and four 4G borrowers of emit's at `level`: with 30G available the share leaves 4G.
+private uoBusy(level: Level = Normal) -> Vector[Running] =
+  [scRun(uoJob(9, Normal, 8, "avin"), 0)] ++ (1..4).map(i ->
+    uoLent(long(10 + i), level, 4, "emit", long(i))).toVector
+
+@test("urgent over owner: an urgent job larger than all a share leaves stops the normal borrowers in its way, and starts")
+uoLiveCase()
+  val gate = uoJob(1, Urgent, 14, "sysl")
+  assertEq(uoPass([gate], uoBusy(), 30), [Preempt(11, 1), Nominate(1, 14 * scG)])
+  // its room stands while they end, and no job behind it takes it
+  val ending = uoBusy().map(r -> if r.job.id == 11 then sched.stopped(r) else r)
+  val noms = [Nomination(1, 14 * scG)]
+  assertEq(uoPass([gate, uoJob(2, Normal, 2, "emit")], ending, 30, noms), [])
+  // then it borrows what the share leaves unused
+  assertEq(uoPass([gate], uoBusy().filter(r -> r.job.id != 11), 30, noms), [Start(1, true)])
+  // amended to a smaller size while it waits, it stops nothing it no longer needs
+  assertEq(uoPass([uoJob(1, Urgent, 8, "sysl")], uoBusy(), 30), [Start(1, true)])
+
+@test("urgent over owner: in what a share leaves unused a job stops borrowers of a lower level only")
+uoEachLevel()
+  val levels: Vector[Level] = [Low, Normal, Urgent, Critical]
+  for mine in levels
+    for theirs in levels
+      val stops = uoStopped(uoPass([uoJob(1, mine, 14, "sysl")], uoBusy(theirs), 30))
+      assertEq(
+        stops,
+        if sched.rank(theirs) < sched.rank(mine) then [long(11)] else [],
+        s"$mine over $theirs",
+      )
+  // nor one that started normally, unless it is low
+  val plain = (l: Level) -> uoBusy(l).map(r -> Running(r.job, r.startedAt, 0, false))
+  assertEq(uoPass([uoJob(1, Urgent, 14, "sysl")], plain(Normal), 30), [])
+  assertEq(uoStopped(uoPass([uoJob(1, Urgent, 14, "sysl")], plain(Low), 30)), [11])
+
+@test("urgent over owner: none is stopped where that would not make it fit, nor for a job held or stopped too often to borrow")
+uoNoUselessStop()
+  assertEq(uoPass([uoJob(1, Urgent, 24, "sysl")], uoBusy(), 30), [])
+  val held = Job(1, 1, Urgent, 14 * scG, 0, held = true, owner = "sysl")
+  assertEq(uoPass([held], uoBusy(), 30), [])
+  // a nomination that its victims' end did not make good goes
+  assertEq(
+    uoPass([uoJob(1, Urgent, 24, "sysl")], uoBusy(), 30, [Nomination(1, 24 * scG)]),
+    [Unnominate(1)],
+  )
+
+@test("urgent over owner: of several urgent jobs one a pass makes room, and the next one after it")
+uoSeveral()
+  val first = uoJob(1, Urgent, 14, "sysl")
+  val second = uoJob(2, Urgent, 12, "sysl")
+  assertEq(uoPass([first, second], uoBusy(), 30), [Preempt(11, 1), Nominate(1, 14 * scG)])
+  // one that nothing makes room for does not keep the next from its turn
+  assertEq(
+    uoPass([uoJob(3, Urgent, 24, "sysl"), uoJob(4, Urgent, 14, "sysl")], uoBusy(), 30),
+    [
+      Preempt(11, 4),
+      Nominate(4, 14 * scG),
+    ],
+  )
+
+@test("urgent over owner: the owner's borrowers beyond its share go like any other, those that fill it do not")
+uoBeyondShare()
+  // avin is counted at 28G of its 24G, 12G of it borrowers just started; 24G is others', 4G of it borrowed
+  val own = scRun(uoJob(9, Normal, 16, "avin"), 0)
+  val more = [
+    uoLent(21, Normal, 4, "avin", 1),
+    uoLent(22, Normal, 4, "avin", 2),
+    uoLent(23, Normal, 4, "avin", 3),
+  ]
+  val others = [scRun(uoJob(8, Normal, 20, "emit"), 0), uoLent(24, Normal, 4, "emit", 60)]
+  val gate = uoJob(1, Urgent, 10, "sysl")
+  // two are needed: one of avin's, the least work lost, and the other owner's
+  assertEq(
+    uoPass([gate], [own] ++ more ++ others).sortBy(a -> s"$a"),
+    [Nominate(1, 10 * scG), Preempt(21, 1), Preempt(24, 1)],
+  )
+  // with no other to stop, the share is not broken into
+  assertEq(uoPass([gate], [own] ++ more ++ [scRun(uoJob(8, Normal, 24, "emit"), 0)]), [])
+  // one that waits at normal stops them too, but spares those that have run long
+  assertEq(
+    uoStopped(uoPass(
+      [uoJob(1, Normal, 2, "emit", since = 0)],
+      [own] ++ more ++ [
+        scRun(uoJob(8, Normal, 28, "emit"), 0),
+      ],
+    )),
+    [21],
+  )
+  val inside = sched.insideShare(uoShare().get, gate, [own] ++ more, uoCfg, uoNow, [])
+  assertEq(inside, [9, 22, 23])
+
+@test("urgent over owner: a job stopped before does not start again in the room the urgent job needs")
+uoStoppedBefore()
+  // the owner uses 10G of its share, so the urgent 40G job needs 26G of the 32G beside it
+  val gate = uoJob(1, Urgent, 40, "sysl")
+  val running = [scRun(uoJob(9, Normal, 10, "avin"), 0), scRun(uoJob(8, Normal, 24, "emit"), 0)]
+  val blocked = uoJob(2, Normal, 24, "emit")
+  val again = uoJob(3, Normal, 8, "emit", stops = 1)
+  assertEq(uoPass([blocked, again], running), [Start(3, true)])
+  assertEq(uoPass([gate, blocked, again], running), [])
+  // one that fits beside it does, and so does one of its own level, which it could not stop
+  assertEq(
+    uoPass([gate, blocked, uoJob(3, Normal, 6, "emit", stops = 1)], running),
+    [Start(3, true)],
+  )
+  assertEq(uoPass([gate, uoJob(3, Urgent, 8, "emit", stops = 1)], running), [Start(3, false)])
+  // with the share full the urgent job could not have the room whatever was held back for it
+  val full = [scRun(uoJob(9, Normal, 24, "avin"), 0), scRun(uoJob(8, Normal, 10, "emit"), 0)]
+  assertEq(uoPass([gate, blocked, again], full), [Start(3, true)])
+
+@test("urgent over owner: a job kept out by a reservation spares a long borrower for 30 minutes from then")
+uoSparedAfter()
+  val rest = scRun(uoJob(9, Normal, 48, "emit"), 0)
+  val long40 = uoLent(5, Normal, 8, "avin", 40)
+  val waits = (keptOutAt: long, level: Level) -> uoJob(
+    1,
+    level,
+    8,
+    "fettle",
+    since = 0,
+    keptOutAt = keptOutAt,
+  )
+  val stops = (j: Job) -> uoStopped(uoPass([j], [rest, long40], reservation = None))
+  // the reservation ended this minute, 29 minutes ago, 30 minutes ago; and never stood
+  assertEq(stops(waits(uoNow, Normal)), [])
+  assertEq(stops(waits(uoNow - 29 * uoMin, Normal)), [])
+  assertEq(stops(waits(uoNow - 30 * uoMin, Normal)), [5])
+  assertEq(stops(waits(0, Normal)), [5])
+  // a higher level spares nothing, and one just started is not spared
+  assertEq(stops(waits(uoNow, Urgent)), [5])
+  assertEq(
+    uoStopped(uoPass(
+      [waits(uoNow, Normal)],
+      [rest, uoLent(5, Normal, 8, "avin", 4)],
+      reservation = None,
+    )),
+    [5],
+  )
+  // its WHY says from when the wait counts
+  val spared = sched.sparing(waits(uoNow, Normal), [rest, long40], [], scCalm(), uoCfg, uoNow)
+  assertEq(
+    daemon.sparingWhy(spared, uoCfg, true),
+    "; lets #5 finish until it has waited 30m since a reservation kept it out",
+  )
+
+// Whether `reservation` keeps `j` out, with the jobs `waiting` beside it.
+private uoKept(
+    j: Job,
+    running: Vector[Running],
+    reservation: Option[sched.Reservation],
+    waiting: Vector[Job] = [],
+    availG: long = 64,
+) -> bool
+  val r = scCalm(availG)
+  val first = sched.takenFirst(waiting ++ [j], running, r, uoCfg, reservation)
+  val ahead = waiting.filter(x -> first.contains(x.id))
+  val terms = sched.termsOf(j, first, ahead, running, [], r, uoCfg, reservation)
+  sched.keptOut(j, terms, ahead, running, [], r, uoCfg, uoNow, reservation)
+
+@test("urgent over owner: what counts as kept out by a reservation, as it stands, shrinks and ends")
+uoKeptOut()
+  val j = uoJob(1, Normal, 8, "fettle")
+  val others = scRun(uoJob(8, Normal, 28, "emit"), 0)
+  val own = scRun(uoJob(9, Normal, 8, "avin"), 0)
+  // 36G counted and 16G kept: it fits in what is lent, and one of 24G is kept out until the share shrinks
+  assert(not uoKept(j, [others, own], uoShare()), "it borrows")
+  val big = uoJob(1, Normal, 20, "fettle")
+  val wants = uoJob(2, Normal, 16, "avin")
+  assert(uoKept(big, [others, own], uoShare(), [wants]), "the share's waiting job has the room")
+  assert(not uoKept(big, [others, own], uoShare(8), [wants]), "the share is full, nothing is kept")
+  assert(not uoKept(big, [others, own], None, [wants]), "the reservation has ended")
+  // larger than all the share leaves of the machine's memory
+  assert(uoKept(uoJob(1, Normal, 14, "fettle"), uoBusy(), uoShare(), availG = 30), "past the rest")
+  // the owner's own is not, nor one that jobs from before keep out whatever is reserved
+  assert(not uoKept(uoJob(1, Normal, 40, "avin"), [others, own], uoShare()), "the owner's")
+  assert(not uoKept(j, [scRun(uoJob(8, Normal, 56, "emit"), 0)], uoShare()), "no room at all")
+  // under one for the whole machine: while a job of the owner's level or higher waits
+  val all = Some(sched.Reservation("avin", 0))
+  val full = [scRun(uoJob(8, Normal, 52, "emit"), 0)]
+  assert(uoKept(j, full, all, [wants]), "behind the owner's")
+  assert(not uoKept(j, full, all), "the owner waits for nothing")
+  assert(
+    not uoKept(uoJob(1, Urgent, 8, "fettle"), full, all, [wants]),
+    "the owner's job is of a lower level",
+  )
+
+private uoQuick(id: long, gb: long) -> Job =
+  Job(id, id, Normal, gb * scG, 0, owner = "terndb", quick = true)
+
+@test("urgent over owner: a quick job stops none for room that another job of its level takes first")
+uoQuickYields()
+  val quick = uoQuick(5, 15)
+  val peer = uoJob(6, Normal, 6, "sysl")
+  val rest = (gb: long) -> scRun(uoJob(9, Normal, gb, "emit"), 0)
+  val lent = uoLent(11, Normal, 2, "emit", 1)
+  // the borrower gone it would fit, but not beside the peer, which would start were it not there
+  assertEq(uoPass([quick, peer], [rest(40), lent], reservation = None), [Start(6, false)])
+  assertEq(
+    uoPass([quick], [rest(40), lent], reservation = None),
+    [Preempt(11, 5), Nominate(5, 15 * scG)],
+  )
+  // it stops what makes room for both, and both start
+  val two = [uoLent(11, Normal, 4, "emit", 1), uoLent(12, Normal, 4, "emit", 2)]
+  val big = uoQuick(5, 20)
+  val acts = uoPass([big, peer], [rest(30)] ++ two, reservation = None)
+  assertEq(uoStopped(acts).sorted, [11, 12])
+  val noms = [Nomination(5, 20 * scG), Nomination(6, 6 * scG)]
+  assertEq(
+    uoPass([big, peer], [rest(30)], noms = noms, reservation = None),
+    [Start(6, false), Start(5, false)],
+  )
+
+@test("urgent over owner: in the daemon an urgent job larger than the rest stops a normal borrower, which is then marked as kept out")
+uoDaemon()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  // it ran before the window, and the urgent job waits for its room
+  val before = sleeper(home, "--owner", "dev", "--mem", "5G")
+  assert(reaches(home, before, "running"), m(home, "ls").out)
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h", "--mem", "6G").code, 0)
+  val gate = sleeper(home, "--owner", "dev", "--urgent", "--mem", "6G")
+  assert(
+    within(
+      10000,
+      () -> view(home, gate).why.startsWith("cannot fit beside the 6.0G reserved for rel"),
+    ),
+    view(home, gate).why,
+  )
+  // a normal job borrows meanwhile, and gives way once that makes the urgent one fit
+  val lent = sleeper(home, "--owner", "dev", "--mem", "5G")
+  assert(reaches(home, lent, "running"), m(home, "ls").out)
+  assertEq(m(home, "kill", before.toString).code, 0)
+  assert(reaches(home, gate, "running"), m(home, "ls").out)
+  assert(view(home, gate).borrower, "it borrows the share")
+  assertEq(view(home, lent).state, "queued")
+  // what the 30 minutes it waits for a long borrower count from is saved with it
+  val marked = () -> fs.readText(home
+    + "/"
+    + daemon.StateFileName).getOrElse("").split("\"keptOutAt\":").drop(1).exists(x -> not x.startsWith("0"))
+  assert(within(10000, marked), "the state says when it was kept out")

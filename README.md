@@ -265,7 +265,9 @@ are queued again and run from the start; while one waits its WHY ends `; preempt
 
 A borrower that has run for five minutes is left to finish by a job of its own level until that job has
 waited 30 minutes; its WHY then ends `; lets #12 finish until it has waited 30m`. A job of a higher level
-does not wait for that, nor does the reserving owner's job for another owner's borrower of its level.
+does not wait for that, nor does the reserving owner's job for another owner's borrower of its level. Where
+another owner's reservation kept the job out, the 30 minutes count from when it last did, and the WHY ends
+`until it has waited 30m since a reservation kept it out`.
 
 A preempted job starts again wherever the largest job waiting ahead of it would still have room beside
 it. Where it fits but must wait for that, no job of a lower level starts either.
@@ -371,8 +373,9 @@ marshal reserve --owner rel --for 6h --mem 20G
 The owner's jobs that fit in the 20G go first and stop what borrowed it, but nothing of a higher level
 than their own. The rest of the budget is
 shared as if nothing were reserved, by the owner's further jobs too. What the owner leaves unused is lent:
-another owner's job that does not fit in the rest starts there as a borrower, and an urgent one stops no
-low job of the owner where that would only give the share its room back. Give `reserve` again to
+another owner's job that does not fit in the rest starts there as a borrower, stopping borrowers of a lower
+level than its own where that makes it fit. The owner's jobs beyond the 20G are borrowers like any other, but no
+job of another owner stops one of those that fill the share, as that would only give the share its room back. Give `reserve` again to
 change the size or the time of a reservation in place; without `--mem` it is for the whole machine.
 `status` and `ls` say which: `reserved for rel, 5h left` or `20G reserved for rel, 5h left`.
 
@@ -397,7 +400,7 @@ why it has not started:
 | `both quick slots are taken` | a [quick job](#quick-jobs): as many quick jobs run as may at once; it holds back no other job (`all 3 quick slots are taken` where `quick_slots` is 3) |
 | `preempted 3 times; starts once it fits beside sysl's 2 waiting jobs (31G)` | the machine is reserved for sysl; this job will not be stopped again, so it starts only once those jobs' room stays free beside it |
 | `blocked (needs 12G, 6.0G free; 20G kept for sysl)` | the free room leaves out what a [reservation](#reservations) of 20G still keeps for sysl |
-| `cannot fit beside the 20G reserved for sysl (needs 40G); borrows what sysl leaves unused` | it is larger than all the reservation leaves; it starts when sysl uses little enough of its share |
+| `cannot fit beside the 20G reserved for sysl (needs 40G); borrows what sysl leaves unused` | it is larger than all the reservation leaves; it starts when sysl uses little enough of its share, stopping borrowers of a lower level for that where it can |
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
 | `evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)` | it was evicted to protect the machine, and waits until its whole reservation fits; what blocks it now follows the colon |
 | `disk low` | free disk is under `disk_min` |

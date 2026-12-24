@@ -130,7 +130,10 @@ data Job(
     quietGate: bool = false,
     cores: long = -1,
     stops: int = 0,
-    quick: bool = false
+    quick: bool = false,
+    // when another owner's reservation last kept it out (`keptOut`), 0 for never: until then it had no
+    // turn to stop a borrower that has run long, so its wait for one counts from there (`spared`)
+    keptOutAt: long = 0
 )
 
 // How many times a job may be stopped (preempted or evicted) and still start as a borrower: each
@@ -502,7 +505,7 @@ charge(j: Job, cfg: Config) -> long = if j.exclusive then cfg.budget else j.resv
 stopped(r: Running) -> Running =
   Running(r.job, r.startedAt, r.measured, r.borrower, true, r.outside, r.peak, r.sizing, r.cores)
 
-private larger(a: long, b: long) -> long = if a > b then a else b
+larger(a: long, b: long) -> long = if a > b then a else b
 
 // The cores marshal's running jobs are counted using, in hundredths: each its `cores`, and one with
 // nothing known (-1) the whole `cfg.cpuLimit`, so that until it is measured no normal or low job
@@ -656,12 +659,14 @@ leastLoss(group: Vector[Running], now: long, enough: (Vector[long]) -> bool) -> 
 
 // Whether waiting job `j` leaves borrower `r` alone at `now`, as `r` has run long (`SpareRunMs`) and
 // `j` has not yet waited long: a job that has run long has much to lose, and may well end first. How
-// long `j` waits for it is bounded: once `j` has been eligible for `cfg.spareWait` it spares nothing.
+// long `j` waits for it is bounded: once `j` has been eligible for `cfg.spareWait` it spares nothing. The
+// time until a reservation last kept it out does not count (`Job.keptOutAt`): the jobs a reservation held
+// back would else all stop the borrowers that ran beside it the moment it ends.
 // Only a borrower of `j`'s own level is spared: a higher level never waits for a lower one's work, and
 // neither does the reserving owner's job for another owner's.
 spared(r: Running, j: Job, now: long, cfg: Config, reservation: Option[Reservation] = None) -> bool
   if j.level != r.job.level or reservation.exists(v -> j.owner == v.owner and r.job.owner != v.owner) then return false
-  now - r.startedAt >= SpareRunMs and now - j.eligibleSince < cfg.spareWait
+  now - r.startedAt >= SpareRunMs and now - larger(j.eligibleSince, j.keptOutAt) < cfg.spareWait
 
 // The borrowers `j` waits for only because it spares them (`spared`): those of its victims, were it to
 // spare none, that it spares; none where it would preempt anyway, or could not fit by it.
@@ -831,7 +836,9 @@ private coverOf(ordered: Vector[Running], need: long) -> Vector[Running]
 //
 // A quick job that does not fit has its own turn (it may preempt as any job of its level may) without
 // taking the turn of the first other job of its level, so a line of waiting quick jobs never keeps that one from preempting: there may then be a nomination for each. The jobs of
-// lower levels wait behind it as behind any job. One that waits for a quick slot (slots.avin) has no
+// lower levels wait behind it as behind any job. It stops no job for room that the other jobs of its level
+// take first: those that would start were no quick job there go ahead of it, so it stops jobs only where it
+// then fits beside them too, and leaves them their room where it cannot. One that waits for a quick slot (slots.avin) has no
 // turn at all: the pass goes on as if it were not there.
 decide(
     jobs: Vector[Job],
@@ -883,6 +890,24 @@ decide(
   // the first quick job that does not fit, and the first the CPU check holds
   var quickWaits: Option[Job] = None
   var quickCpu: Option[Job] = None
+  // the other jobs of its level that a quick job left its room to
+  var yieldedTo: Vector[long] = []
+  // the jobs larger than all a share leaves that wait, and whether one of them has had its turn to make
+  // itself room in what the share leaves unused
+  var lentWaits: Vector[Job] = []
+  var lentTurn = false
+  // stops `victims` for `j` and holds its room for it. The nomination is the room `j` takes when it
+  // starts, not the memory its victims hold. Once they are gone `j` fits by construction, so that room is
+  // free; were only the victims' memory held, a borrower could start in the rest during their grace, `j`
+  // would no longer fit, and each grace could repeat that, so its wait would have no bound (I3).
+  makeRoom(j: Job, victims: Vector[Running]) -> unit
+    for v in victims do out += Preempt(v.job.id, j.id)
+    val total = charge(j, cfg)
+    out += Nominate(j.id, total)
+    val ids = victims.map(v -> v.job.id)
+    live = live.map(r -> if ids.contains(r.job.id) then stopped(r) else r)
+    noms = noms.filter(n -> n.id != j.id) ++ [Nomination(j.id, total)]
+    kept = kept ++ [j.id]
   // the jobs a reservation takes first, and whether it is for a share and they have had their turn
   val eligibles = open.filter(eligible)
   val first = takenFirst(eligibles, live, reading, cfg, reservation)
@@ -917,17 +942,60 @@ decide(
     if quickCpu.exists(q -> not peers(q, j, first)) then cpuAhead = true
     // whether an eligible job ahead of it does not fit, and the most any one it could be stopped for is charged
     val blockedAhead = blocked.exists(x -> holdsBack(x, j))
-    val aheadMost = mostAhead(passed, j, cfg)
+    val aheadMost =
+      larger(mostAhead(passed, j, cfg), lentNeed(lentWaits, j, live, reading, cfg, share))
     val terms = termsOf(j, first, waitingFirst, live, noms, reading, cfg, reservation)
     // the rooms it must leave free, and whether it fits beside them now
     val room = terms.room
     val fitsNow = () -> fits(j, live, [], room, reading, cfg)
     val victimsNow = () -> victimsOn(terms, j, waitingFirst, live, noms, reading, cfg, now, startedNow.toVector)
     val limits = terms.limits
-    val borrowing = not j.quick and (blockedAhead or nearAhead or quickWaits.isDefined or terms.borrows)
+    val borrowing = not j.quick
+      and (blockedAhead
+        or nearAhead
+        or terms.borrows
+        or (quickWaits.isDefined and not yieldedTo.contains(j.id)))
     // a job stopped `MaxStops` times waits, as if not there, while the reserving owner's jobs need its
     // room; one larger than all a share leaves, until it fits in what the share leaves unused
-    if waitsForOwner(j, waitingFirst, live, reading, cfg, reservation) or (terms.past and not fitsNow()) then continue
+    if waitsForOwner(j, waitingFirst, live, reading, cfg, reservation) then continue
+    // the turn of `j` to make itself room in what a share leaves unused (`lentVictims`), or to keep the
+    // room it made so while the jobs it stopped end
+    val lentTo = () -> lentVictims(
+      terms,
+      j,
+      waitingFirst,
+      live,
+      noms,
+      reading,
+      cfg,
+      now,
+      startedNow.toVector,
+    )
+    val lentNow = () ->
+      val stopping = live.filter(r -> r.stopping).map(r -> r.job.id)
+      if (noms.exists(n -> n.id == j.id)
+          and fits(
+            j,
+            live,
+            stopping,
+            lentRoom(terms, j, waitingFirst, live, noms, reading, cfg),
+            reading,
+            cfg,
+          ))
+        kept = kept ++ [j.id]
+        true
+      else
+        val victims = lentTo()
+        if victims.nonEmpty then makeRoom(j, victims)
+        victims.nonEmpty
+    if terms.past and not fitsNow()
+      // it holds back none of the jobs after it, but it stops those of a lower level that borrow
+      val may = not blockedAhead and not lentTurn and not cpuHeld(j, live, cfg)
+        and (not j.noBorrow
+          or reborrows(j, aheadMost > 0, roomBeside(live, reading, limits, aheadMost), cfg))
+      if may and lentNow() then lentTurn = true
+      if nearFit(j, live, reading, cfg) then lentWaits = lentWaits ++ [j]
+      continue
     // whether it could fit with marshal's work gone: passed over, it is one that could preempt a
     // borrower started after it (`aheadMost`)
     val standing = not terms.past and nearFit(j, live, reading, limits)
@@ -980,7 +1048,7 @@ decide(
     // it would start but for quick jobs, or would preempt but that quick jobs hold too much for that
     // to make it fit: its room is kept for it, and it waits for them to end, which they soon do
     if goes.contains(j.id) or (
-      wouldPreempt.contains(j.id) and victimsNow().isEmpty
+      wouldPreempt.contains(j.id) and victimsNow().isEmpty and lentTo().isEmpty
     )
       if not nominatedNow
         out += Nominate(j.id, charge(j, cfg))
@@ -993,6 +1061,10 @@ decide(
     // nothing; one not even near fitting holds back nothing either: waiting on it would wait on
     // memory marshal cannot free (I3)
     if not couldFit(j, live, reading, limits)
+      if lentNow()
+        if j.quick then quickWaits = Some(j) else blocked = blocked ++ [j]
+        passed = passed ++ [j]
+        continue
       if nominatedNow
         out += Unnominate(j.id)
         noms = noms.filter(n -> n.id != j.id)
@@ -1002,19 +1074,34 @@ decide(
       nearAhead = true
       passed = passed ++ [j]
       continue
-    val victims = victimsNow()
+    var victims = victimsNow()
+    if j.quick and victims.nonEmpty
+      // the other jobs of its level that go without it take their room first: it stops none for theirs
+      val before = eligibles.filter(x ->
+        not x.quick
+          and goes.contains(x.id)
+          and peers(x, j, first)
+          and not startedNow.contains(x.id)
+          and not noms.exists(n -> n.id == x.id))
+      if before.nonEmpty
+        val theirs = before.map(x -> Nomination(x.id, charge(x, cfg)))
+        victims = victimsOn(
+          beside(terms, theirs),
+          j,
+          waitingFirst,
+          live,
+          noms ++ theirs,
+          reading,
+          cfg,
+          now,
+          startedNow.toVector,
+        )
+        if victims.isEmpty then yieldedTo = before.map(x -> x.id)
     if victims.nonEmpty
-      for v in victims do out += Preempt(v.job.id, j.id)
-      // The nomination is the room `j` takes when it starts, not the memory its victims hold. Once
-      // they are gone `j` fits by construction, so that room is free; were only the victims' memory
-      // held, a borrower could start in the rest during their grace, `j` would no longer fit, and
-      // each grace could repeat that, so its wait would have no bound (I3).
-      val total = charge(j, cfg)
-      out += Nominate(j.id, total)
-      val ids = victims.map(v -> v.job.id)
-      live = live.map(r -> if ids.contains(r.job.id) then stopped(r) else r)
-      noms = noms.filter(n -> n.id != j.id) ++ [Nomination(j.id, total)]
-      kept = kept ++ [j.id]
+      makeRoom(j, victims)
+    elif not (j.quick and yieldedTo.nonEmpty) and lentNow()
+      // it takes what a share leaves unused, for want of room beside the share
+      ()
     elif nominatedNow
       // its room stands while the jobs already stopping are what it waits for; once they are gone
       // and it still does not fit, the room is stale and goes now, so the jobs after it may use it

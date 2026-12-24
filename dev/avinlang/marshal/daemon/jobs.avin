@@ -85,7 +85,9 @@ class Job(
     var exitHow: string = "",
     var exitCode: long = 0,
     var stopSaid: string = "",
-    var seen: Vector[Seen] = []
+    var seen: Vector[Seen] = [],
+    // when another owner's reservation last kept it out while it waited (`sched.keptOut`), 0 for never
+    var keptOutAt: long = 0
 ) derives JsonEncoder, JsonDecoder
   // its last measurement in this run (-1 for none), and the less of its last two (0 until there are
   // two), which a runaway is judged by; a restart starts both afresh, so none is judged by old ones
@@ -193,7 +195,8 @@ schedJob(j: Job, held: bool, gateShut: bool = false, cores: long = -1) -> sched.
     gateShut,
     cores,
     j.preemptions + j.evictions,
-    j.spec.quick
+    j.spec.quick,
+    j.keptOutAt,
   )
 
 // Whether job `j` waits at its quiet gate: a `--quiet-load` job not started that a pass found would
@@ -561,10 +564,12 @@ stopsPhrase(preemptions: int, evictions: int) -> string
   if n <= 1 then s"$what once" else s"$what $n times"
 
 // What a blocked job's WHY says of the borrowers it waits for only because it spares them
-// (`sched.sparing`): `; lets #12 finish until it has waited 30m`, or nothing where there are none.
-sparingWhy(spared: Vector[sched.Running], cfg: sched.Config) -> string
+// (`sched.sparing`): `; lets #12 finish until it has waited 30m`, or nothing where there are none. Where a
+// reservation `keptOut` the job since it became eligible, that wait counts from then, and it says so.
+sparingWhy(spared: Vector[sched.Running], cfg: sched.Config, keptOut: bool = false) -> string
   if spared.isEmpty then return ""
-  s"; lets ${spared.map(r -> s"#${r.job.id}").mkString(", ")} finish until it has waited ${ledger.shortDuration(cfg.spareWait)}"
+  val since = if keptOut then " since a reservation kept it out" else ""
+  s"; lets ${spared.map(r -> s"#${r.job.id}").mkString(", ")} finish until it has waited ${ledger.shortDuration(cfg.spareWait)}$since"
 
 // What a blocked job of the reserving owner's WHY says of the borrowers of a higher level that hold the
 // room it needs (`sched.heldAbove`): `; waits for #12 (sysl, urgent), of a higher level`, or nothing.
