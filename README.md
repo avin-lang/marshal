@@ -211,6 +211,8 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `--kind <k>` | the type of work; with the owner, what marshal learns from |
 | `--description <text>` | a note for people about this run: one line, at most 80 characters |
 | `--mem <size>` | the most it holds (`20G`, `512M`): held until its memory settles, or, for a well-known kind, booked below it ([how](#how-marshal-learns)); still learned from |
+| `--mem-limit <size>` | stops it for good once it uses more than this; books nothing (default: [set from what it is expected to need](#memory-limits)) |
+| `--keep-children` | leaves alone what its command leaves running when it ends ([Leftover processes](#leftover-processes)) |
 | `--quick` | for a job that ends within 2 minutes: it goes ahead of the other waiting jobs of its level and is stopped at 2m ([Quick jobs](#quick-jobs)) |
 | `--quick-anyway` | `--quick`, though marshal has learned that the kind runs longer |
 | `--exclusive` | reserves the whole budget: starts once nothing runs, and nothing starts beside it (benchmarks) |
@@ -234,7 +236,8 @@ start; a job that is requeued or preempted and starts again gets the one it is r
 ### Exit statuses
 
 `wait` and `run` exit with the job's own status; 128 + the signal for a job ended by a signal; 124
-for a deadline or quiet timeout; 137 for a job evicted or out of memory for good; 143 for a kill;
+for a deadline or quiet timeout; 137 for a job evicted or out of memory for good, stopped at its
+memory limit (`memlimit`) or as a `runaway`; 143 for a kill;
 125 for a job lost with its daemon; 126 for a job cancelled because a job it waited for failed.
 marshal's own failures (a bad command line, an unknown job, no daemon) exit 2.
 
@@ -271,6 +274,13 @@ it. Where it fits but must wait for that, no job of a lower level starts either.
 and low jobs are preemptible, and a job is preempted at most three times: after that it starts as a job
 that cannot be (under another owner's reservation, as [below](#reservations)). Nothing decides on a guessed duration: only on the
 order, the memory, and how long a job has run or waited so far.
+
+**Runaways.** The machine is short of memory when its pressure is above normal, when it is in danger
+(below), or when marshal's running jobs are measured using more than the budget together. marshal then
+first stops a job that two measurements in a row found using 2.5 times what it is expected to need
+([Memory limits](#memory-limits)) and at least 5G more: the furthest over first, a critical one only
+where no other is, one every `evict_interval`. It ends as `runaway` and is not requeued. On a machine
+with room such a job is left alone, up to its memory limit.
 
 **Eviction.** The machine is in danger when its memory pressure is critical, when free memory falls
 below `kill_floor`, or when pressure is `warn` with free memory below `mem_floor`. marshal then evicts
@@ -413,6 +423,37 @@ At its deadline a job gets SIGTERM to its whole tree and SIGKILL after `kill_gra
 long (outcome `quiet`). A duration only ever sets this limit and the ETA; it never orders or admits a
 job.
 
+## Memory limits
+
+Every job has a memory limit too, whatever the machine's state:
+
+```
+expected : the most of its --mem, what its kind reserves and its kind's highest recent peak;
+           --mem alone for a kind with no runs, default_mem (8G) with neither
+limit    : --mem-limit, else 3 × expected and at least 10G more; never over the budget
+```
+
+A job measured using more, its children counted, gets SIGTERM and SIGKILL after `preempt_grace` (at
+most 5s). It ends as `memlimit` (exit 137) and is not requeued, as it would do the same again. Its log
+and its WHY in `ls` say what it used, what it had booked and which `--mem` to submit it with if it
+really needs that much. Memory is measured about every two seconds, so a job that grows by 1G a second
+can pass its limit by some gigabytes before it is stopped. The limit is set at the submission;
+`marshal amend <id> --mem-limit <size>` changes it, on a running job too.
+
+A run stopped for its memory (`memlimit`, `runaway`) teaches its kind at most twice what the kind
+reserves now, and a kind with no peak yet nothing.
+
+## Leftover processes
+
+When a job's command ends, whatever it left running is stopped: SIGTERM, then SIGKILL after
+`preempt_grace`. The job is `stopping` until those processes are gone, and their memory counts as its
+own; it then ends with its command's exit status and run time. Its log and a `leftovers` event name
+each one (pid, command, memory). `--keep-children` leaves them running, no longer measured or counted.
+
+marshal finds them by the process groups the job was measured in. A process that moved to a group of
+its own and lost its parent between two measurements is not seen, and is left running. A group whose
+number another process has taken since is never signalled.
+
 ## Polite mode
 
 `marshal polite` makes marshal admit jobs against three quarters of its memory budget while you work
@@ -457,7 +498,7 @@ nothing with an operator escaped that way says so in one line on standard error.
 `history` and `stats` read the event log (`events.v7.jsonl`) directly, so they need no daemon.
 
 - `marshal history` lists ended jobs, newest first: ID, OWNER, KIND, LEVEL, OUTCOME (`ok`, `failed`,
-  `signal`, `killed`, `timeout`, `quiet`, `evicted`, `oom`, `cancelled`, `lost`), EXIT, DURATION,
+  `signal`, `killed`, `timeout`, `quiet`, `evicted`, `oom`, `memlimit`, `runaway`, `cancelled`, `lost`), EXIT, DURATION,
   PEAK, ENDED and DESCRIPTION. `--failed` keeps the jobs that did not exit 0; `--limit n` (20).
 - `marshal stats` has one row per learning key, `owner/kind` or the command for a job without a
   kind: RUNS, OK (the share that exited 0), P50, P90 and MAX of the run times, TIMEOUTS, and PEAK
@@ -519,12 +560,13 @@ marshal: job 4991 amended:
 | `--quick`, `--quick-anyway` | yes | refused |
 | `--description <text>` | yes | yes |
 | `--mem <size>` | yes | refused: it was admitted on it |
+| `--mem-limit <size>` | yes | yes, if more than it uses now |
 | `--after`, `--after-ok`, `--after-any <ids>` | yes (`none` for none; not while held) | refused |
 
 Every value is checked before any is applied, so a refusal (exit 2) changes nothing. Each amend is
 logged as an `amended` event with each change's `from` and `to`. An ended job is not amended:
 `marshal rerun <id>` submits it again, with its command, directory, environment, level, owner,
-kind, description, and the memory and deadline it was given or amended to.
+kind, description, and the memory, memory limit and deadline it was given or amended to.
 
 ## Waking on events
 
@@ -543,7 +585,7 @@ $ marshal events --follow critical-done
 | `job=<id>[,<id>…]` | every one of those jobs has ended; at once if all have (`wait` only) |
 | `ended`, `failed` | a job ended, however; or any way but exiting 0 |
 | `critical-done` | a critical job ended |
-| `submitted`, `started`, `ready`, `held`, `released`, `amended`, `stopping`, `preempted`, `requeued`, `evicted`, `oom`, `timeout`, `quiet`, `killed`, `cancelled`, `lost`, `finished` | that event |
+| `submitted`, `started`, `ready`, `held`, `released`, `amended`, `stopping`, `preempted`, `requeued`, `evicted`, `oom`, `memlimit`, `runaway`, `timeout`, `quiet`, `killed`, `cancelled`, `lost`, `finished`, `leftovers` | that event |
 | `any` | any event (`events` only) |
 
 Filters follow a colon, joined by commas: `kind=<k>`, `level=<l>`, `outcome=<o>` (endings only), and

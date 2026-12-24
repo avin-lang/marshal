@@ -103,7 +103,13 @@ clock, and the e2e ones against a real daemon.
   though it is low, and under another
   owner's reservation only beside all of that owner's waiting jobs (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
-  Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (5.2).
+  Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (6.2).
+- **I8a Nothing outlives its job (proposed).** A job has ended only once its command and every process
+  marshal contains it by have; what the command left running is stopped, and measured as the job's
+  until it is gone (5.1). Only `--keep-children` leaves it. No group is signalled that may no longer be
+  the job's.
+- **I9a Memory limits (proposed).** Every job has a limit from its submission, at most the budget. A
+  measurement above it ends the job for good, whatever the machine's state (5.2). No start rests on it.
 - **I9 Deadlines.** A job still running at its deadline gets SIGTERM within one tick and SIGKILL
   after `kill_grace`.
 - **I10 A lost client loses nothing.** A `marshal run`, `wait` or `top` whose terminal or ssh
@@ -171,6 +177,9 @@ clock, and the e2e ones against a real daemon.
   instead (3.6a) and never holds less than 1.1 × what it uses now, or its `--mem` where that is less. A settled
   job that grows past what it held when it settled and is then preempted or evicted is counted by
   `marshal audit`; an evicted job is requeued holding its reservation all its next run.
+- **I16 A runaway goes first (proposed).** On a machine short of memory a job far over what it is
+  expected to need is stopped, for good, before anything is evicted: one, then the quiet instant and a
+  fresh reading. On a machine with room none is (5.3).
 - **I15 Eviction protects the machine, youngest first, and is minimal.** Only in danger (critical
   pressure, free memory below `kill_floor`, or warn pressure below `mem_floor`), never before the
   quiet instant after the last round, and only marshal's own jobs that are not stopping and are
@@ -1053,10 +1062,75 @@ after a timeout of this key: next deadline ≥ 1.5 × the deadline hit, until a 
 The duration only ever sets this limit and the ETA. Nothing else reads it (I5).
 
 **What kills, and when.** The daemon's deadline timer is the only time-based killer. At the
-deadline it takes a stack sample (5.3), sends SIGTERM to the whole job, and sends SIGKILL after
+deadline it takes a stack sample (6.2), sends SIGTERM to the whole job, and sends SIGKILL after
 `kill_grace` (30s). The outcome is `timeout`. `--quiet-timeout` kills the same way when the log has
 been silent for that long (outcome `quiet`). The other killers are preemption (3.2), eviction and
-OOM (3.5), and `marshal kill`. Each is a distinct outcome in events and history.
+OOM (3.5), the memory limit (5.2), a runaway's stop (5.3) and `marshal kill`. Each is a distinct
+outcome in events and history.
+
+### 5.1 What a command leaves running (proposed)
+
+When the command's process has been reaped, the groups the job was found in are asked for members; with
+none, the job ends at once. Otherwise the job is `stopping`, its exit status and end kept in the state
+file (a restart goes on with it), and a sweep on a thread of its own waits 300ms for what is ending
+anyway, lists the processes, and sends SIGTERM and, `preempt_grace` later, SIGKILL. A job marshal is
+stopping itself gets no second SIGTERM, only the SIGKILL when it was due. What is still there 5s after
+the SIGKILL is named in the log and given up. The run's duration, for learning and `history`, ends with
+the command.
+
+*Whose group is it?* The command's number is free once it is reaped, and pids wrap within hours on the
+owner's machine. So before every signal: the command's own group counts only where no process has the
+group's number (a number is not given out while a group of it has members); another group only where
+each member's parent is gone or is the job's; and one found empty or another's is not looked at again.
+The later SIGKILL of a stop checks first that the command has not been reaped.
+
+*Not seen:* a process that left the job's groups and lost its parent between two measurements.
+
+*Alternatives.* Reporting without stopping leaves the memory in use, which is the harm. Stopping them
+after the job has ended would count their memory as outside marshal. An allow-list by kind is a
+setting nobody would find; `--keep-children` stands on the command line of the job that needs it.
+
+### 5.2 The memory limit (proposed)
+
+```
+expected(J) = max(--mem, reservation(kind), highest recent peak(kind))   // --mem or default_mem alone
+limit(J)    = --mem-limit ?: min(budget, max(3 × expected, expected + 10G))
+```
+
+It is set at the submission, as a deadline is, and follows a `--mem` amended later. One measurement
+above it stops the job, with an eviction's grace, since it goes on growing meanwhile. `--mem` is no
+limit itself: it is a ceiling on what the job *holds* (3.6), and jobs pass it daily (sysl's gate parts,
+given 6G, peak at 20G). Hence a second flag. An `--external` job's limit is of its own processes, an
+`--exclusive` job's is as any other's.
+
+*The margin.* Over 4052 recorded runs (2026-12-23 16:34 to 12-24 06:14) the limit would have stopped
+three, all of one kind running a compiler that would not end (expected 2.0G, limit 12G, peaks 13G, 17.7G
+and 67G; the last after about 2.5 minutes instead of 8.5). The closest others were at 10.5G of about 14G
+and 11.3G of 15G. With 6G of room instead of 10G it would also have stopped two honest runs.
+
+*What it teaches.* A run stopped for its memory counts for at most twice its kind's reservation, and
+nothing for a kind without a peak. One such run hardly moves a kind of many runs; a kind that really
+grew has its reservation and limit follow over a few.
+
+*Alternatives.* Raising the next limit after a stop, as a timeout does a deadline, gives a runaway more
+memory each time it is tried. A limit as a share of the machine is loose for a 1G job and tight for a 30G one.
+
+### 5.3 Runaways on a machine short of memory (proposed)
+
+```
+short      = pressure above normal, or danger (3.5), or Σ measured(marshal's running jobs) > budget
+runaway(R) = the last two measurements of R ≥ max(2.5 × expected, expected + 5G)
+```
+
+The budget here is the whole one, not polite mode's share, and unread pressure is not short. The
+runaway furthest over goes first, a critical one only where no other is; then nothing for
+`evict_interval`. The outcome is `runaway`, with no requeue. Any level, a quick job and a job under
+a reservation are judged alike; an exclusive job, which has the machine to itself, and take-slot's runs
+are not. Two measurements, so that a spike of one sample (a large process forking) is none; a
+restarted daemon starts counting them afresh. The threshold lies below every limit marshal sets.
+
+In the same record the machine was short in 121 of 4640 samples; the rule would have stopped one job, the 67G
+one. One other run passed the line while there was room (10.0G, expected about 3.8G) and is left alone.
 
 ## 6. Platforms
 
@@ -1204,6 +1278,8 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `--kind` | change: a free-form, fine-grained category; with `--owner` it is the learning key (4.1) | 0.5's few coarse kinds averaged unlike work; a fine-grained kind names one type of work |
 | `--units`, `--units-exact` | drop: unknown option (section 9) | CPU is never declared or reserved: a soft share by level, and the soft CPU check (after 0.6.5, 3.2a), which reads only measured use and never holds an urgent or critical job |
 | `--mem` | keep: a ceiling and a first estimate | exact from 0.6.0 to 0.6.16, which held 65% of the memory it reserved idle (3.3a, 3.6); still learned from |
+| `--mem-limit` | **new** (proposed) | what the job is stopped at, the deadline's counterpart; `--mem` only bounds what it holds (5.2) |
+| `--keep-children` | **new** (proposed) | leaves what the command left running (5.1) |
 | `--mem-exact` | drop: unknown option (section 9) | only `--external` and `--exclusive` need an exact hold |
 | `--external` | keep | work outside the tree reserves exactly `--mem` |
 | `--dir`, `--label`, `--owner` | keep | owner and label stay description only |
