@@ -450,9 +450,10 @@ When a job's command ends, whatever it left running is stopped: SIGTERM, then SI
 own; it then ends with its command's exit status and run time. Its log and a `leftovers` event name
 each one (pid, command, memory). `--keep-children` leaves them running, no longer measured or counted.
 
-marshal finds them by the process groups the job was measured in. A process that moved to a group of
-its own and lost its parent between two measurements is not seen, and is left running. A group whose
-number another process has taken since is never signalled.
+marshal knows a job's processes by pid and start time, as it last measured them (about every 2s), so a
+process that has since taken the number of one of them, or of its group, is never measured or signalled.
+A process that moved to a group of its own and lost its parent before a measurement found it is not
+seen, and is left running.
 
 ## Polite mode
 

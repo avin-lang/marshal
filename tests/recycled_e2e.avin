@@ -1,0 +1,88 @@
+module tests
+
+// End to end: a job's child that lost its parent, in a process group of its own, is stopped with the
+// job, by a daemon started after a crash too; and a stranger under a number the job once had is not.
+import avin.fs
+import avin.process
+import avin.process.Command
+import avin.signal
+import avin.threads
+import avin.time.millis
+
+// The parent of process `pid`, 0 where there is none.
+private rePpid(pid: long) -> long =
+  Command("ps", "-o", "ppid=", "-p", pid.toString).output().getOrElse("").trim.toLongOption.getOrElse(0)
+
+// A job whose child leads a group of its own and loses its parent once it has been measured; the job
+// goes on. Answers the job and the child, whose pid it writes to `pidFile`.
+private reOrphaned(home: string) -> (long, long)
+  val pidFile = s"$home/child.pid"
+  val child = s"perl -e 'setpgrp(0,0); open(F, qq(>$pidFile)); print F $$$$; close F; sleep 311' & sleep 6"
+  fs.writeText(s"$home/inner.sh", child).ok.get
+  val id = submitted(home, "--mem", "50M", "--", "sh", "-c", s"sh $home/inner.sh; sleep 312")
+  assert(within(15000, () -> fs.readText(pidFile).exists(t -> t.trim.nonEmpty)), "the child runs")
+  val pid = fs.readText(pidFile).getOrElse("").trim.toLong
+  assert(within(20000, () -> rePpid(pid) == 1), "the child's parent has ended")
+  (id, pid)
+
+private reGone(pid: long) -> bool = within(8000, () -> rePpid(pid) == 0)
+
+// Ends the daemon of `home` at once, as a crash does.
+private reCrash(home: string)
+  val daemon = fs.readText(s"$home/daemon.pid").getOrElse("").trim.toLong
+  assert(process.signal(daemon, signal.Kill).isOk)
+  assert(within(5000, () -> process.signal(daemon, 0).isErr))
+
+@test("recycled e2e: an orphaned child in a group of its own is stopped with its job")
+orphanStopped()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val (id, pid) = reOrphaned(home)
+  assertEq(m(home, "kill", id.toString).code, 0)
+  val _ = m(home, "wait", id.toString)
+  assert(reGone(pid), s"$pid outlived the job")
+
+@test("recycled e2e: a daemon started after a crash stops the job and the orphan it reads back, and no stranger")
+crashKeepsIdentity()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val (id, pid) = reOrphaned(home)
+  // a change of the job saves the state with what is known by now
+  threads.sleep(millis(4500))
+  assertEq(m(home, "amend", id.toString, "--description", "saved").code, 0)
+  reCrash(home)
+  // a stranger that has the number of a process the job had, started at another time
+  val stranger = Command("sleep", "313").inNewGroup.start().ok.get
+  val other = stranger.pid()
+  val file = s"$home/state.v7.json"
+  val text = fs.readText(file).ok.get
+  val entry = s"{\"pid\":$pid,\"pgid\":$pid,\"start\":"
+  assert(text.replace(" ", "").contains(entry), text)
+  fs.writeText(file, text.replace("\"seen\":[", s"\"seen\":[{\"pid\":$other,\"pgid\":$other,\"start\":5},")).ok.get
+  assertEq(jobOf(home, id).state, "running")
+  assertEq(m(home, "kill", id.toString).code, 0)
+  val _ = m(home, "wait", id.toString)
+  assert(reGone(pid), s"$pid outlived the job")
+  assert(rePpid(other) > 0, "the stranger was signalled")
+  val _ = process.signal(other, signal.Kill)
+  val _ = stranger.waitFor()
+
+@test("recycled e2e: after a crash, a job whose command's number is another process's now is lost, and that process left alone")
+crashTakenCommand()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "50M", "--", "sleep", "314")
+  val pid = jobOf(home, id).pgid
+  assert(within(10000, () -> jobOf(home, id).measured > 0))
+  assertEq(m(home, "amend", id.toString, "--description", "saved").code, 0)
+  reCrash(home)
+  val file = s"$home/state.v7.json"
+  val text = fs.readText(file).ok.get
+  val at = text.indexOf("\"start\":")
+  assert(at > 0, text)
+  // the same number, started at another time
+  fs.writeText(file, text.slice(0, at) + "\"start\":7" + text.slice(at + 8, text.byteLength)).ok.get
+  assert(within(10000, () -> jobOf(home, id).state == "ended"))
+  assertEq(jobOf(home, id).outcome, "lost")
+  assert(rePpid(pid) > 0, "another's process was signalled")
+  val _ = process.signal(pid, signal.Kill)

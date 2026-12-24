@@ -7,7 +7,7 @@ import avin.threads.Atomic
 import avin.time
 import dev.avinlang.json.{JsonDecoder, JsonEncoder}
 import dev.avinlang.marshal
-import dev.avinlang.marshal.{CpuMeter, LoadRun, QuietClock, QuietGate, Resident}
+import dev.avinlang.marshal.{CpuMeter, JobReach, LoadRun, QuietClock, QuietGate, Resident, Seen}
 import dev.avinlang.marshal.learn
 import dev.avinlang.marshal.ledger
 import dev.avinlang.marshal.limits
@@ -30,8 +30,8 @@ val KeptAsks: int = 16
 // Times are wall-clock milliseconds, 0 for not yet; `eligibleSince` is when it last became eligible.
 // `stopWhy` says why a stopping job is being ended: `preempted`, `evicted`, `killed`, `timeout`,
 // `quiet`, `memlimit` or `runaway` (`learn`'s names); it is empty for one whose command ended by itself
-// and left processes running, which is `stopping` until they are gone. `known` holds every process group its tree was found in. `book` is what
-// a job of a well-known kind is booked at (`learn.booking`, design 3.6a), 0 for none; `evictedRanMs`
+// and left processes running, which is `stopping` until they are gone. `seen` holds the processes it was last found
+// to have, by which they are its own though their parents end (stepgroup.avin). `book` is what a job of a well-known kind is booked at (`learn.booking`, design 3.6a), 0 for none; `evictedRanMs`
 // how long its last run had run when it was evicted in danger, 0 once it starts again or for none.
 // `asks` holds the keys of the requests that made it and that amended it since (the last
 // `KeptAsks`), by which one asked again is known (protocol, "Asking again"). `preemptedBy` is the job it
@@ -55,7 +55,6 @@ class Job(
     var borrower: bool = false,
     var pid: long = 0,
     var pgid: long = 0,
-    var known: Vector[long] = [],
     var startedAt: long = 0,
     var endedAt: long = 0,
     var measured: long = 0,
@@ -85,7 +84,8 @@ class Job(
     var exitedAt: long = 0,
     var exitHow: string = "",
     var exitCode: long = 0,
-    var stopSaid: string = ""
+    var stopSaid: string = "",
+    var seen: Vector[Seen] = []
 ) derives JsonEncoder, JsonDecoder
   // its last measurement in this run (-1 for none), and the less of its last two (0 until there are
   // two), which a runaway is judged by; a restart starts both afresh, so none is judged by old ones
@@ -95,6 +95,16 @@ class Job(
   // thread sends SIGKILL, on the monotonic clock (0 where none stops it)
   var reaped: Atomic[bool] = Atomic[bool](false)
   var killAt: long = 0
+  // whether its command is a child of this daemon, whose number stays its own until it is reaped: not
+  // so for one taken over from a daemon that ended
+  var child: bool = true
+
+  // what the thread that is stopping it reaches it by, which has found processes the samples have not
+  var stopping: Option[JobReach] = None
+
+  // How a thread reaches its processes (stepgroup.avin), as they are known now.
+  reach() -> JobReach = JobReach(if child then pgid else 0, Atomic[Vector[Seen]](seen), reaped)
+
   // a `--quiet-load` job's wait at the quiet gate (quietload.avin); a restart starts it afresh
   var gate: QuietGate = QuietGate()
   // its peak after each of its last few samples, oldest first, while it settles (`sched.settles`)

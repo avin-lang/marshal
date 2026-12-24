@@ -1,81 +1,52 @@
 module tests
 
-// What a job's command leaves running when it ends: which processes of a listing are still the
-// job's (`marshal.leftTree`), and the sweep that stops them, against real small process groups.
+// What a job's command leaves running when it ends, and the sweep that stops it, against real small
+// process groups. Which processes are still the job's is in recycled.avin.
 import avin.process
 import avin.process.Command
 import avin.signal
 import avin.threads
+import avin.threads.Atomic
 import avin.time
 import dev.avinlang.marshal
-import dev.avinlang.marshal.{CpuSample, GroupedCpu, Leftover}
-
-private loRow(pid: long, ppid: long, pgid: long) -> GroupedCpu = GroupedCpu(pgid, CpuSample(pid, 0), ppid)
-
-private loFound(table: Vector[GroupedCpu], pgid: long, others: Vector[long]) -> (Vector[long], Vector[long])
-  val t = marshal.leftTree(table, pgid, others)
-  (t.pids.toVector.sorted, t.groups)
-
-@test("leftovers: the members of the ended command's group, their children, and nobody else")
-loMembers()
-  val table = [loRow(501, 1, 500), loRow(502, 501, 500), loRow(503, 502, 503), loRow(900, 1, 900)]
-  assertEq(loFound(table, 500, []), ([501, 502, 503], [500, 503]))
-  assertEq(loFound([loRow(900, 1, 900)], 500, []), ([], []))
-  // a listing that could not be made finds nothing to signal
-  assertEq(loFound([], 500, [503]), ([], []))
-
-@test("leftovers: a group whose number a new process has taken is not the job's any more")
-loRecycled()
-  // the command 500 has been reaped, so a process 500 is another's, whoever its parent is
-  assertEq(loFound([loRow(500, 1, 500), loRow(501, 500, 500)], 500, []), ([], []))
-  assertEq(loFound([loRow(500, 77, 500)], 500, []), ([], []))
-
-@test("leftovers: a group the job was found in before counts only while its members' parents are gone or the job's")
-loOthers()
-  // orphaned: its leader is a child of process 1 now
-  assertEq(loFound([loRow(600, 1, 600), loRow(601, 600, 600)], 500, [600]), ([600, 601], [600]))
-  // another's shell started a process with that number
-  assertEq(loFound([loRow(77, 1, 77), loRow(600, 77, 600), loRow(601, 600, 600)], 500, [600]), ([], []))
-  // a parent in a group that is the job's keeps it; once that one is dropped, so is it
-  val chain = [loRow(501, 1, 500), loRow(600, 501, 600), loRow(700, 600, 700)]
-  assertEq(loFound(chain, 500, [600, 700]).0, [501, 600, 700])
-  val foreign = [loRow(77, 1, 77), loRow(600, 77, 600), loRow(700, 600, 700)]
-  assertEq(loFound(foreign, 500, [600, 700]), ([], []))
+import dev.avinlang.marshal.{JobReach, Leftover, Seen}
 
 private loAlive(pid: long) -> bool
   val st = Command("ps", "-p", pid.toString, "-o", "stat=").output().getOrElse("").trim
   st.nonEmpty and not st.startsWith("Z")
 
-// Runs `script` in a group of its own to its end, and answers the group.
-private loRan(script: string) -> long
+// Runs `script` in a group of its own to its end, and answers the group and what is left in it.
+private loRan(script: string) -> (long, Vector[Seen])
   val child = Command("sh", "-c", script).inNewGroup.start().ok.get
   val pgid = child.group().getOrElse(child.pid())
   val _ = child.waitFor()
-  pgid
+  (pgid, marshal.leftInGroup(pgid))
 
-private loSweep(pgid: long, term: bool, graceMs: long) -> (Vector[Leftover], Vector[long], long)
+private loReach(seen: Vector[Seen]) -> JobReach = JobReach(0, Atomic[Vector[Seen]](seen), Atomic[bool](true))
+
+private loSweep(seen: Vector[Seen], term: bool, graceMs: long) -> (Vector[Leftover], Vector[long], long)
   val found = Buffer[Leftover]()
   val began = time.monotonic().toMillis
-  val left = marshal.sweep("/nonexistent-marshal-home", 1, pgid, [], term, graceMs, f -> for l in f do found += l)
+  val left = marshal.sweep(loReach(seen), term, graceMs, f -> for l in f do found += l)
   (found.toVector, left, time.monotonic().toMillis - began)
 
 @test("leftovers: a sweep stops a child with SIGTERM and says its pid, command and memory")
 loSweepTerm()
-  val pgid = loRan("sleep 301 & exit 3")
-  assert(marshal.mayHaveLeft("/nonexistent-marshal-home", 1, pgid, []))
-  val (found, left, took) = loSweep(pgid, true, 20000)
+  val (pgid, seen) = loRan("sleep 301 & exit 3")
+  assertEq(seen.map(l -> l.pgid), [pgid])
+  val (found, left, took) = loSweep(seen, true, 20000)
   assertEq(found.map(l -> l.command), ["sleep 301"])
   assert(found(0).bytes > 0, s"$found")
   assertEq(left, [])
   assert(took < 10000, s"${took}ms: it waited for the grace")
   assert(not loAlive(found(0).pid))
   assert(marshal.leftoverLine(found).contains(s"${found(0).pid} sleep 301 ("))
-  assert(not marshal.mayHaveLeft("/nonexistent-marshal-home", 1, pgid, []))
+  assert(not marshal.stillThere(seen(0)))
 
 @test("leftovers: a child that ignores SIGTERM gets SIGKILL after the grace")
 loSweepKill()
-  val pgid = loRan("sh -c 'trap \"\" TERM; while :; do sleep 0.2; done' & sleep 0.5")
-  val (found, left, took) = loSweep(pgid, true, 1500)
+  val (pgid, seen) = loRan("sh -c 'trap \"\" TERM; while :; do sleep 0.2; done' & sleep 0.5")
+  val (found, left, took) = loSweep(seen, true, 1500)
   assert(found.nonEmpty)
   assertEq(left, [])
   assert(took >= 1500, s"${took}ms: before the grace was over")
@@ -83,10 +54,10 @@ loSweepKill()
 
 @test("leftovers: a child ending with its command is no leftover, and one marshal had stopped gets no second SIGTERM")
 loSweepQuiet()
-  val ending = loRan("sleep 0.1 & exit 0")
+  val (_, ending) = loRan("sleep 0.1 & exit 0")
   assertEq(loSweep(ending, true, 5000).0, [])
-  val pgid = loRan("sleep 302 & exit 0")
-  val (found, left, took) = loSweep(pgid, false, 1000)
+  val (pgid, seen) = loRan("sleep 302 & exit 0")
+  val (found, left, took) = loSweep(seen, false, 1000)
   assertEq((found, left), ([], []))
   assert(took >= 1000, s"${took}ms: stopped before the SIGKILL was due")
 
@@ -95,12 +66,15 @@ loSweepLeft()
   // a process in a group of its own whose parent has ended, as one that called setsid is
   val child = Command("sleep", "303").inNewGroup.start().ok.get
   val other = child.pid()
-  val pgid = loRan("exit 0")
-  assert(not marshal.mayHaveLeft("/nonexistent-marshal-home", 1, pgid, []))
-  assertEq(loSweep(pgid, true, 1000).1, [])
+  val (pgid, seen) = loRan("exit 0")
+  assertEq((pgid > 0, seen), (true, []))
+  assertEq(loSweep(seen, true, 1000).1, [])
   assert(loAlive(other), "a group the job was never found in is not touched")
-  // and one whose parent is alive and no part of the job is another's though its number is known
-  val _ = marshal.sweep("/nonexistent-marshal-home", 1, pgid, [other], true, 500, _ -> ())
-  assert(loAlive(other), "a group with a stranger for a parent is not signalled")
+  // nor is one whose number the job had, for a process started at another time
+  val old = marshal.seenNow(other, other).get
+  val _ = loSweep([Seen(other, other, old.start - 1)], true, 500)
+  assert(loAlive(other), "another process with a remembered number is not signalled")
+  // measured in it while the job ran, it is the job's
+  assertEq(loSweep([old], true, 5000).0.map(l -> l.pid), [other])
   val _ = process.signal(other, signal.Kill)
   val _ = child.waitFor()

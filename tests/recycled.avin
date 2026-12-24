@@ -1,0 +1,182 @@
+module tests
+
+// Whose a process or a group is, on a simulated machine that gives the numbers of ended processes out
+// again: only what is certainly the job's is measured, remembered and signalled (stepgroup.avin).
+import avin.c.{Errno, ESRCH}
+import avin.io
+import avin.io.IoError
+import avin.process
+import avin.process.Command
+import avin.signal
+import avin.threads.Atomic
+import avin.time
+import dev.avinlang.json
+import dev.avinlang.marshal
+import dev.avinlang.marshal.{JobReach, Reached, Seen}
+import dev.avinlang.marshal.platform.{Machine, Platform, Reading, Ticks}
+
+// A process of the simulated machine.
+data RcProc(pid: long, ppid: long, pgid: long, start: long)
+
+// A machine whose processes a test sets. `afterListing`, where given, is what it runs once it has been
+// listed, so that a number changes hands between a listing and the signal sent by it.
+class RcMachine(var procs: Vector[RcProc]): Platform
+  var time: long = 1000
+  var listable: bool = true
+  var afterListing: Option[Vector[RcProc]] = None
+  override machine() -> Machine = Machine(8, 64)
+  override memoryNow() -> Reading = Reading(1, 1000, 0)
+  override cpuTicks() -> Option[Ticks] = None
+  override footprint(pid: long) -> Result[long, IoError] = Err(IoError(io.NotFound))
+  override processCpu(pid: long) -> Result[(long, long), Errno] = Err(ESRCH)
+  override startOf(pid: long) -> long = procs.find(x -> x.pid == pid).map(x -> x.start).getOrElse(0)
+  override clock() -> long = time
+  override membersOf(pgid: long) -> Vector[long] = procs.filter(x -> x.pgid == pgid).map(x -> x.pid)
+  override processListing() -> string
+    if not listable then return ""
+    val text = procs.map(x -> s"${x.pid} ${x.ppid} ${x.pgid} 0:00.00").mkString("\n")
+    for next in afterListing.toList do procs = next
+    text
+  override busyListing() -> string = ""
+  override loadAverage() -> Vector[real] = []
+  override noFileCeiling() -> Option[long] = None
+  override containment() -> string = "fake"
+  override isZombie(pid: long) -> bool = false
+  override zombieChildren(parent: long) -> Vector[long] = []
+  override sample(pid: long, seconds: int, file: string) -> bool = false
+
+// The daemon is 50; its job's command is 100, started at 10, with a child that leads a group of its own.
+private val rcDaemon = RcProc(50, 1, 50, 1)
+private val rcCommand = RcProc(100, 50, 100, 10)
+private val rcChild = RcProc(300, 100, 300, 20)
+private val rcShell = RcProc(77, 1, 77, 2)
+
+private rcReach(reaped: bool = false, seen: Vector[Seen] = []) -> JobReach =
+  JobReach(100, Atomic[Vector[Seen]](seen), Atomic[bool](reaped))
+
+// A job that has been found with its child, and the machine it runs on.
+private rcFound(more: Vector[RcProc] = []) -> (RcMachine, JobReach)
+  val m = RcMachine([rcDaemon, rcShell, rcCommand, rcChild] ++ more)
+  val r = rcReach()
+  assertEq(r.reachedNow(m).groups, [100, 300])
+  (m, r)
+
+@test("recycled: a child in a group of its own is still the job's, measured and signalled, once its parent has ended")
+rcOrphan()
+  val (m, r) = rcFound([RcProc(301, 300, 300, 21)])
+  // the child's parent ends, and the child starts another
+  m.procs = [rcDaemon, rcShell, rcCommand, RcProc(300, 1, 300, 20), RcProc(301, 300, 300, 21), RcProc(302, 300, 302, 30)]
+  assertEq(r.now(m).1.pids, {100, 300, 301, 302})
+  assertEq(r.reachedNow(m).groups, [100, 300, 302])
+  // the group's leader ends too, and its other member holds the number
+  m.procs = [rcDaemon, rcShell, rcCommand, RcProc(301, 1, 300, 21), RcProc(302, 1, 302, 30)]
+  assertEq(r.reachedNow(m).groups, [100, 300, 302])
+  // and so where the command itself has ended and been reaped
+  r.reaped.store(true)
+  m.procs = [rcDaemon, rcShell, RcProc(301, 1, 300, 21)]
+  assertEq(r.reachedNow(m), Reached([300], []))
+
+@test("recycled: a group found before, emptied and its number taken, is not the job's, whoever the new one's parent is")
+rcTaken()
+  for parent in [long(1), long(77)]
+    val (m, r) = rcFound()
+    m.procs = [rcDaemon, rcShell, rcCommand, RcProc(300, parent, 300, 900), RcProc(310, 300, 300, 901)]
+    assertEq(r.now(m).1.pids, {100}, s"parent $parent")
+    assertEq(r.reachedNow(m), Reached([100], []), s"parent $parent")
+    // forgotten, so that it is not looked at again
+    assertEq(r.seen.load().map(s -> s.pid), [100])
+  // a new process that joined no group of the job's, under the number of one of its processes
+  val (m, r) = rcFound([RcProc(101, 100, 100, 11)])
+  m.procs = [rcDaemon, rcShell, rcCommand, RcProc(101, 77, 77, 900)]
+  assertEq(r.reachedNow(m), Reached([100], []))
+
+@test("recycled: a number taken between SIGTERM and SIGKILL is not signalled the second time")
+rcBetween()
+  for parent in [long(1), long(77)]
+    val (m, r) = rcFound()
+    assertEq(r.reachedNow(m).groups, [100, 300])
+    m.procs = [rcDaemon, rcShell, RcProc(100, 50, 100, 10), RcProc(300, parent, 300, 900)]
+    assertEq(r.reachedNow(m), Reached([100], []), s"parent $parent")
+
+@test("recycled: a number taken between the listing and the signal is not signalled")
+rcBetweenListing()
+  val (m, r) = rcFound()
+  // the listing still has the job's; by the signal both numbers are another's
+  m.procs = [rcDaemon, rcShell, rcCommand, rcChild]
+  m.afterListing = Some([rcDaemon, rcShell, rcCommand, RcProc(300, 1, 300, 2000)])
+  assertEq(r.reachedNow(m), Reached([100], []))
+  // and it is not remembered as the job's either
+  assertEq(r.seen.load().map(s -> s.pid), [100])
+
+@test("recycled: the command's own number is the job's until it is reaped, and then only by who is left in the group")
+rcOwn()
+  val m = RcMachine([rcDaemon, rcCommand])
+  // even where it may not be asked about, as another user's
+  m.procs = [rcDaemon, RcProc(100, 50, 100, 0)]
+  assertEq(rcReach().reachedNow(m).groups, [100])
+  // reaped, and its number another's
+  m.procs = [rcDaemon, RcProc(100, 1, 100, 900), RcProc(105, 100, 100, 901)]
+  assertEq(rcReach(true, [Seen(100, 100, 10)]).reachedNow(m), Reached([], []))
+  // reaped with a child left in the group, remembered then
+  m.procs = [rcDaemon, RcProc(102, 1, 100, 12)]
+  assertEq(marshal.leftInGroup(100, m), [Seen(102, 100, 12)])
+  assertEq(rcReach(true, marshal.leftInGroup(100, m)).reachedNow(m), Reached([100], []))
+  // reaped, with members nobody remembers: another's for all marshal knows
+  assertEq(rcReach(true, [Seen(100, 100, 10)]).reachedNow(m), Reached([], []))
+
+@test("recycled: what a restarted daemon reads back is checked as what it found itself")
+rcRestarted()
+  val (m, r) = rcFound()
+  val saved = json.encode(r.seen.load())
+  val read = json.decode[Vector[Seen]](saved).ok.get
+  assertEq(read, r.seen.load())
+  // the daemon was gone long enough for both numbers to change hands
+  val taken = JobReach(0, Atomic[Vector[Seen]](read), Atomic[bool](false))
+  m.procs = [rcDaemon, RcProc(100, 1, 100, 900), RcProc(300, 1, 300, 901)]
+  assertEq(taken.reachedNow(m), Reached([], []))
+  // or both are still there, their parent another
+  val same = JobReach(0, Atomic[Vector[Seen]](read), Atomic[bool](false))
+  m.procs = [rcDaemon, RcProc(100, 1, 100, 10), RcProc(300, 1, 300, 20)]
+  assertEq(same.reachedNow(m), Reached([100, 300], []))
+
+@test("recycled: without a listing the remembered processes are still reached, and only they")
+rcNoListing()
+  val (m, r) = rcFound()
+  m.listable = false
+  m.procs = [rcDaemon, rcCommand, RcProc(300, 1, 300, 20)]
+  assertEq(r.reachedNow(m), Reached([100, 300], []))
+  m.procs = [rcDaemon, rcCommand, RcProc(300, 1, 300, 900)]
+  assertEq(r.reachedNow(m), Reached([100], []))
+
+@test("recycled: a process of the job's in a group of someone else's is signalled alone, and that group never")
+rcForeign()
+  val m = RcMachine([rcDaemon, rcShell, rcCommand, RcProc(109, 100, 77, 15)])
+  val r = rcReach()
+  assertEq(r.reachedNow(m), Reached([100], [109]))
+  // still its own once its parent has ended, still alone
+  m.procs = [rcDaemon, rcShell, rcCommand, RcProc(109, 1, 77, 15)]
+  assertEq(r.reachedNow(m), Reached([100], [109]))
+
+@test("recycled: a listing that took too long vouches only for processes older than itself")
+rcLate()
+  val m = RcMachine([rcDaemon, rcCommand, rcChild])
+  val tree = marshal.treeOf(marshal.liveProcesses(m).rows, [], 100, m)
+  val rows = marshal.liveProcesses(m).rows
+  assertEq(marshal.reached(marshal.Listing(rows, 15), tree, 0, m), Reached([100], []))
+  assertEq(marshal.remembered(marshal.Listing(rows, 15), tree, m), [Seen(100, 100, 10)])
+
+@test("recycled: a real process keeps its start time, which another does not share, and its age is told")
+rcReal()
+  val me = process.pid()
+  val s = marshal.seenNow(me, me).get
+  assert(marshal.stillThere(s))
+  assert(not marshal.stillThere(Seen(me, me, s.start + 1)))
+  assertEq(marshal.seenNow(999999999, 1), None)
+  val child = Command("sleep", "30").inNewGroup.start().ok.get
+  val at = time.now().epochMillis
+  val c = marshal.seenNow(child.pid(), child.pid()).get
+  assert(c.start > s.start)
+  assert(marshal.startedAbout(child.pid(), at) and not marshal.startedAbout(child.pid(), at - 60000))
+  val _ = process.signal(child.pid(), signal.Kill)
+  val _ = child.waitFor()
+  assert(not marshal.stillThere(c))

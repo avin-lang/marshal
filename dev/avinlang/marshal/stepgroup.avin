@@ -1,64 +1,82 @@
 module dev.avinlang.marshal
 
-// The process group of the step a job type's run is executing. The runner starts each step in a
-// group of its own, so the job's group (the runner's) does not hold it. The runner writes the step's
-// group to `<home>/runs/<job>/step.pgid` while the step runs and removes the file when it ends; the
-// daemon reads it to reach the step with every signal it sends the job, and to measure it. A file
-// (not a field of the job) so that a daemon that took the job over in a restart finds it as well.
+// The processes of a job, and signals to them.
 //
-// A job is more than its groups: what it runs may start processes in groups of their own, and
-// those are found by parent pid in one listing of the machine's processes (`jobTree`). Every
-// measurement and every signal reaches that whole tree.
+// A job is more than the process group it is started in: what it runs may start processes in groups of
+// their own, and those are found by parent pid in one listing of the machine's processes (`jobTree`).
+// Every measurement and every signal reaches that whole tree.
+//
+// A process whose parent has ended can no longer be reached by its parent pid, so marshal remembers
+// the processes it finds (`Seen`). A number says nothing by itself: the system gives the numbers of
+// ended processes and groups out again within minutes, to any program. So a process is remembered by
+// its number and the instant it was started, which no two processes share, and
+//
+// - a process is the job's where it is remembered, or descends from one that is;
+// - a group is the job's where a remembered process is still in it (a group's number is not given out
+//   while anyone is in the group), or a process of the job leads it, or it is the job's own and the
+//   command that leads it has not been reaped (`held`), which keeps the number as well;
+// - all of that is looked at again before every signal, and what is not certain is not signalled.
 import avin.c.{Errno, ESRCH}
 import avin.collections.mutable.{Map as MutableMap, Set as MutableSet}
-import avin.fs
 import avin.process
 import avin.process.Command
+import avin.threads.Atomic
+import avin.time
+import dev.avinlang.json.{JsonDecoder, JsonEncoder}
 import dev.avinlang.marshal.platform.{Native, Platform}
 
-// Where job `id`'s current step group is recorded.
-stepGroupFile(home: string, id: long) -> string = s"$home/runs/$id/step.pgid"
+// A process found to be a job's: its number, the group of the job's it was in (0 for one in a group
+// that is not the job's), and when it was started, on the platform's own clock (`startOf`).
+data Seen(pid: long, pgid: long, start: long) derives JsonEncoder, JsonDecoder
 
-// The group of the step job `id` is running; 0 where there is none or the file is not a group.
-stepGroupOf(home: string, id: long) -> long
-  val n = fs.readText(stepGroupFile(home, id)).getOrElse("").trim.toLongOption.getOrElse(0)
-  if n > 1 then n else 0
+// Process `pid`, in the job's group `pgid`, to be remembered; None where it has ended or may not be
+// asked when it was started (another user's), and then it is not.
+seenNow(pid: long, pgid: long, p: Platform = Native) -> Option[Seen] =
+  Some(p.startOf(pid)).filter(s -> s > 0).map(s -> Seen(pid, pgid, s))
 
-// Records `pgid` as job `id`'s current step group, whole or not at all.
-recordStepGroup(home: string, id: string, pgid: long)
-  val file = s"$home/runs/$id/step.pgid"
-  val _ = writeAtomic(file, pgid.toString) // without the record, a stop reaches the runner's group and not its step's
+// Whether process `pid` was started within a few seconds of `atMs` (wall clock), as `ps` tells its age:
+// for a process taken over from a version that did not record when it was started.
+startedAbout(pid: long, atMs: long) -> bool
+  val age = parseCpuTime(Command("ps", "-o", "etime=", "-p", pid.toString).output().getOrElse("").trim)
+  age.exists(centi ->
+    val off = time.now().epochMillis - centi * 10 - atMs
+    -5000 <= off <= 5000)
 
-// Forgets job `id`'s step group: the step has ended.
-forgetStepGroup(home: string, id: string)
-  val _ = fs.remove(s"$home/runs/$id/step.pgid")
+// Whether the process `s` was is still there, and not another with its number.
+stillThere(s: Seen, p: Platform = Native) -> bool = s.start > 0 and p.startOf(s.pid) == s.start
 
-// The process groups job `id` is known by without a listing: the group `pgid` it was started in,
-// and its step's group.
-groupsOf(home: string, id: long, pgid: long) -> Vector[long]
-  val step = stepGroupOf(home, id)
-  if step > 0 and step != pgid then [pgid, step] else [pgid]
+// Every process on the machine as one listing has them, and the instant (`Platform.clock`) by which a
+// process now under a listed number must have been started to be the one listed.
+data Listing(rows: Vector[GroupedCpu], by: long)
+
+// How long a listing may take, in milliseconds, for the numbers in it to be still their processes' when
+// it is done: far less than it takes the system to go round them all.
+private val ListingMs: long = 5000
+
+// What `list` answers, as a listing. One that took long (a stalled machine) may hold a number that was
+// given out again before it was done, so there only processes older than the listing are certain.
+listed(p: Platform, list: () -> Vector[GroupedCpu]) -> Listing
+  val before = p.clock()
+  val began = time.monotonic().toMillis
+  val rows = list()
+  Listing(rows, if time.monotonic().toMillis - began < ListingMs then p.clock() else before)
 
 // What one listing finds of a job's process tree: its processes (`pids`), and the process groups
-// they are in that are the job's (`groups`), its own and its step's first.
+// they are in that are the job's (`groups`), its own first.
 data JobTree(pids: Set[long], groups: Vector[long])
 
-// The tree of the job whose own groups are `roots` (`groupsOf`), in the listing `table`
-// (`processTimes`). A program a job runs may start children in process groups of their own (a
-// test runner does, to end a test's whole group when it overruns), so the job's groups are not all
-// of it. Its processes are every member of its own groups, and every descendant of one by parent
-// pid; a descendant that leads a group of its own brings that group's members in too, and theirs
-// their descendants. A descendant whose parent ended is a child of process 1 and is no longer
-// reached by its parent pid, so the groups the job was found in earlier (`known`) count as its
-// own groups as well, for as long as anyone is in them: a group with nobody left in it is
-// forgotten, and its number, which a new process can then take, is not the job's any more.
+// The tree of the job whose own groups are `roots`, in the listing `table` (`processTimes`). A program
+// a job runs may start children in process groups of their own (a test runner does, to end a test's
+// whole group when it overruns), so the job's groups are not all of it. Its processes are every member
+// of its own groups, and every descendant of one by parent pid; a descendant that leads a group of its
+// own brings that group's members in too, and theirs their descendants.
 //
-// `rootPids` are processes the tree starts from as well, walked as a member of a root group is: a
-// run marshal did not start (a take-slot.zsh holder) is known by its pid, not by a group of its own.
-// One the listing does not have has ended and brings nothing.
-jobTree(table: Vector[GroupedCpu], roots: Vector[long], known: Vector[long], rootPids: Vector[long] = []) -> JobTree
-  // a listing that could not be made says nothing: the groups known stay the job's
-  if table.isEmpty then return JobTree(Set(), (roots ++ known).filter(g -> g > 1).distinct)
+// `rootPids` are processes the tree starts from as well, walked as a member of a root group is: those
+// remembered (`treeOf`), and a run marshal did not start (a take-slot.zsh holder), which is known by its
+// pid. One the listing does not have has ended and brings nothing.
+jobTree(table: Vector[GroupedCpu], roots: Vector[long], rootPids: Vector[long] = []) -> JobTree
+  // a listing that could not be made says nothing: the job's own groups stay its own
+  if table.isEmpty then return JobTree(Set(), roots.filter(g -> g > 1).distinct)
   val children = MutableMap[long, Buffer[long]]()
   val members = MutableMap[long, Buffer[long]]()
   for row in table
@@ -89,7 +107,6 @@ jobTree(table: Vector[GroupedCpu], roots: Vector[long], known: Vector[long], roo
       groups += g
       for pid in members.get(g).map(b -> b.toVector).getOrElse([]) do todo += pid
   for g in roots do joined(g)
-  for g in known do if members.contains(g) then joined(g)
   for pid in rootPids do if table.exists(row -> row.sample.pid == pid) then todo += pid
   var next = 0
   while next < todo.length
@@ -102,10 +119,30 @@ jobTree(table: Vector[GroupedCpu], roots: Vector[long], known: Vector[long], roo
     for child in children.get(pid).map(b -> b.toVector).getOrElse([]) do todo += child
   JobTree(pids.toVector.toSet, groups.toVector)
 
-// Job `id`'s tree in `table`: from its own group `pgid`, its step's, and the groups it was found in
-// before (`known`).
-treeOf(home: string, id: long, pgid: long, table: Vector[GroupedCpu], known: Vector[long]) -> JobTree =
-  jobTree(table, groupsOf(home, id, pgid), known)
+// The tree in `table` of a job that `seen` remembers and whose own group is `held` (0 once its command
+// has been reaped). Where the listing could not be made it is the processes remembered, and the groups
+// the system itself says they are still in.
+treeOf(table: Vector[GroupedCpu], seen: Vector[Seen], held: long, p: Platform = Native) -> JobTree
+  val there = seen.filter(s -> stillThere(s, p))
+  val own = if held > 1 then [held] else []
+  if table.isEmpty
+    val groups = there.filter(s -> s.pgid > 1 and p.membersOf(s.pgid).contains(s.pid)).map(s -> s.pgid)
+    return JobTree(there.map(s -> s.pid).toSet, (own ++ groups).distinct)
+  val groupOf = table.map(r -> (r.sample.pid, r.pgid)).toMap
+  val groups = there.filter(s -> s.pgid > 1 and groupOf.get(s.pid) == Some(s.pgid)).map(s -> s.pgid)
+  jobTree(table, (own ++ groups).distinct, there.map(s -> s.pid).distinct)
+
+// The processes of `tree`, found in `listing`, to remember. One that has ended, or whose number may be
+// another's by now, is left out.
+remembered(listing: Listing, tree: JobTree, p: Platform = Native) -> Vector[Seen]
+  val groups = tree.groups.toSet
+  listing.rows.filter(r -> tree.pids.contains(r.sample.pid)).flatMap(
+    r -> seenNow(r.sample.pid, if groups.contains(r.pgid) then r.pgid else 0, p).filter(s -> s.start <= listing.by).toVector
+  )
+
+// `seen` with what a later listing `found`: those no longer there are forgotten.
+seenAfter(seen: Vector[Seen], found: Vector[Seen], p: Platform = Native) -> Vector[Seen] =
+  found ++ seen.filter(s -> not found.exists(f -> f.pid == s.pid) and stillThere(s, p))
 
 // The resident bytes of all of a job's processes (`tree`); where the listing found none of them
 // (`ps` could not be run), those of its groups' members, asked of the system directly.
@@ -180,24 +217,51 @@ processTimes(p: Platform = Native) -> Vector[GroupedCpu]
 
 // The processes of the machine as the platform `p` lists them now, never a test's stand-in for `ps`:
 // what a signal is sent by, which a test's stand-in for measuring must not decide.
-liveProcesses(p: Platform = Native) -> Vector[GroupedCpu] = groupedCpuTable(p.processListing())
+liveProcesses(p: Platform = Native) -> Listing = listed(p, () -> groupedCpuTable(p.processListing()))
 
-// Signals the whole tree of job `id` as it is now: every group of it, and each of its processes
-// that is in a group of someone else's by itself. `known` are the groups it was found in before.
-// The errors of a group nobody is in, and of a process that has ended, are not an error.
-signalGroups(home: string, id: long, pgid: long, known: Vector[long], sig: int, p: Platform = Native)
-  val table = liveProcesses(p)
-  // the job's own groups are in it even where the listing could not be made
-  signalTree(table, treeOf(home, id, pgid, table, known), sig)
+// What a signal to a job goes to: whole groups, and processes one by one.
+data Reached(groups: Vector[long], pids: Vector[long])
 
-// Signals `tree`, found in the listing `table`: every group of it, and each of its processes that is
-// in a group of someone else's by itself.
-signalTree(table: Vector[GroupedCpu], tree: JobTree, sig: int)
-  for g in tree.groups do val _ = process.signal(-g, sig)
-  // a descendant that joined a group the job does not own is signalled alone
+// What of `tree`, found in `listing`, is certainly the job's at this moment: a group that is `held`, or
+// that a process of the tree is still in, and each of its processes that is in a group of someone else's.
+reached(listing: Listing, tree: JobTree, held: long, p: Platform = Native) -> Reached
+  // whether `pid` is still the process the listing has under that number
+  val same = (pid: long) ->
+    val start = p.startOf(pid)
+    start > 0 and start <= listing.by
   val owned = tree.groups.toSet
-  for row in table
-    if tree.pids.contains(row.sample.pid) and not owned.contains(row.pgid) then val _ = process.signal(
-      row.sample.pid,
-      sig
-    )
+  val alone = if listing.rows.isEmpty then tree.pids.toVector.sorted else listing.rows.filter(
+    r -> tree.pids.contains(r.sample.pid) and not owned.contains(r.pgid)
+  ).map(r -> r.sample.pid)
+  Reached(
+    tree.groups.filter(
+      g -> g == held or p.membersOf(g).exists(pid -> tree.pids.contains(pid) and same(pid))
+    ),
+    alone.filter(same)
+  )
+
+// How a thread that stops or measures a job finds its processes: those `seen`, and its own group `pgid`
+// (0 where the command that leads it is no child of the daemon's) until that is `reaped`.
+class JobReach(val pgid: long, val seen: Atomic[Vector[Seen]], val reaped: Atomic[bool])
+  // The job's own group while its number is held for it, else 0.
+  held() -> long = if reaped.load() then 0 else pgid
+
+  // The job's tree as it is now, with the listing it was found in. What is found is remembered, so
+  // what loses its parent to a signal is still reached by the next.
+  now(p: Platform = Native) -> (Listing, JobTree)
+    val listing = liveProcesses(p)
+    val tree = treeOf(listing.rows, seen.load(), held(), p)
+    seen.store(seenAfter(seen.load(), remembered(listing, tree, p), p))
+    (listing, tree)
+
+  // What a signal would go to now.
+  reachedNow(p: Platform = Native) -> Reached
+    val (listing, tree) = now(p)
+    reached(listing, tree, held(), p)
+
+  // Signals every process of the job there is now. The errors of a group nobody is in, and of a
+  // process that has ended, are no errors.
+  signal(sig: int, p: Platform = Native)
+    val to = reachedNow(p)
+    for g in to.groups do val _ = process.signal(-g, sig)
+    for pid in to.pids do val _ = process.signal(pid, sig)

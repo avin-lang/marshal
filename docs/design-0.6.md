@@ -103,11 +103,12 @@ clock, and the e2e ones against a real daemon.
   though it is low, and under another
   owner's reservation only beside all of that owner's waiting jobs (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
-  Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (6.2).
+  Linux with cgroups, and on macOS for every process in the job's tree and groups (6.2 says what
+  can escape). And it is only the job: no process or group is signalled or measured that is not
+  certainly its own at that moment.
 - **I8a Nothing outlives its job (proposed).** A job has ended only once its command and every process
   marshal contains it by have; what the command left running is stopped, and measured as the job's
-  until it is gone (5.1). Only `--keep-children` leaves it. No group is signalled that may no longer be
-  the job's.
+  until it is gone (5.1). Only `--keep-children` leaves it.
 - **I9a Memory limits (proposed).** Every job has a limit from its submission, at most the budget. A
   measurement above it ends the job for good, whatever the machine's state (5.2). No start rests on it.
 - **I9 Deadlines.** A job still running at its deadline gets SIGTERM within one tick and SIGKILL
@@ -1070,21 +1071,18 @@ outcome in events and history.
 
 ### 5.1 What a command leaves running (proposed)
 
-When the command's process has been reaped, the groups the job was found in are asked for members; with
-none, the job ends at once. Otherwise the job is `stopping`, its exit status and end kept in the state
+When the command's process has been reaped, the processes it is known to have had are looked for;
+with none there, the job ends at once. Otherwise the job is `stopping`, its exit status and end kept in the state
 file (a restart goes on with it), and a sweep on a thread of its own waits 300ms for what is ending
 anyway, lists the processes, and sends SIGTERM and, `preempt_grace` later, SIGKILL. A job marshal is
 stopping itself gets no second SIGTERM, only the SIGKILL when it was due. What is still there 5s after
 the SIGKILL is named in the log and given up. The run's duration, for learning and `history`, ends with
 the command.
 
-*Whose group is it?* The command's number is free once it is reaped, and pids wrap within hours on the
-owner's machine. So before every signal: the command's own group counts only where no process has the
-group's number (a number is not given out while a group of it has members); another group only where
-each member's parent is gone or is the job's; and one found empty or another's is not looked at again.
-The later SIGKILL of a stop checks first that the command has not been reaped.
+*Whose group is it?* The command's number is free once it is reaped, so the members of its group are
+remembered at that moment, and from then on they are what holds the group for the job (6.2).
 
-*Not seen:* a process that left the job's groups and lost its parent between two measurements.
+*Not seen:* what 6.2 says can escape.
 
 *Alternatives.* Reporting without stopping leaves the memory in use, which is the harm. Stopping them
 after the job has ended would count their memory as outside marshal. An allow-list by kind is a
@@ -1165,9 +1163,17 @@ run on a fake platform on every OS. Today's OS-specific code moves behind it: `m
 ### 6.2 macOS (aarch64-macos)
 
 - **Memory**: `ri_phys_footprint` from `proc_pid_rusage` summed over the job's tree. The tree is
-  found by pid/ppid/pgid from one process listing per sample (every 2s), plus every process group
-  the job was ever seen in. *Approximate:* spikes between samples are missed, and a process that
-  leaves the job's groups and is reparented to launchd is lost.
+  found by pid/ppid/pgid from one process listing per sample (every 2s), from the job's own group and
+  the processes remembered (below). *Approximate:* spikes between samples are missed.
+- **Whose process is it?** Pids and group numbers are given out again within minutes, so a number alone
+  is never taken for the job's. Each sample remembers the job's processes by pid and start time
+  (`ri_proc_start_abstime`, which survives `exec` and which no two processes of a pid share), and
+  forgets those that have ended. The state file keeps them, so a restarted daemon checks the same. A
+  process is the job's if it is remembered or descends from one that is. A group is the job's while a
+  remembered process is in it (its number is not given out while anyone is), if a process of the job
+  leads it, or, for the job's own, until its command is reaped. Each signal takes a fresh listing and
+  asks each process's start again before it is sent; what is not certain is not signalled. A job taken
+  over after a crash whose command's pid is another process's by then is `lost`.
 - **CPU**: `proc_pid_rusage` user and system time; machine ticks from `host_statistics`.
 - **Pressure**: `kern.memorystatus_vm_pressure_level` (1 normal, 2 warn, 4 critical) and swap growth
   over 60s from `vm.swapusage`. Available memory is free + inactive + purgeable + speculative pages
@@ -1182,9 +1188,12 @@ run on a fake platform on every OS. Today's OS-specific code moves behind it: `m
   unread. This is deliberately not `memory_pressure`'s "free percentage" (`kern.memorystatus_level`,
   free + active + inactive + speculative over the machine), which counts every anonymous page as
   if compressing it cost nothing. The `sample` event's `file_cache` is the part added (3.7).
-- **Containment and kill**: each job leads its own process group. Signals go to every recorded group
+- **Containment and kill**: each job leads its own process group. Signals go to every group of the job's
   and every tree member. *Guaranteed:* all processes that stay in the tree or its groups.
-  *Approximate:* a daemonising process that calls `setsid` and is reparented can escape.
+  *Approximate:* a process that leaves the job's groups (`setsid`, a group of its own) escapes if its
+  parent ends before a sample or a signal has found it, and so does what such a group holds if every
+  process of it that was found has ended since. So do another user's processes (`sudo`) once their
+  parent has ended, which may not be asked when they were started, and could not be signalled either.
 - **Enforcement**: none by the kernel. marshal's samples and the pressure guard are the only limit.
   CPU share by `nice` only.
 - **Stack sample**: `/usr/bin/sample`.

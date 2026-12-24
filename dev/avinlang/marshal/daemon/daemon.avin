@@ -57,6 +57,10 @@ import dev.avinlang.marshal.{GateVerdict, QuietGate}
 import dev.avinlang.marshal.takeslot
 import dev.avinlang.marshal.protocol.{HolderView, TakeSlotView}
 
+// One job as a measurement found it, in the run that started at `startedAt`: its memory, the processor
+// time of its processes, and those processes, to remember.
+data JobSample(id: long, startedAt: long, bytes: long, cpu: Vector[CpuSample], seen: Vector[marshal.Seen])
+
 // What the daemon's thread reads.
 data Message
   // a request, and where its reply goes; `tells` says a `Written` follows once that is written
@@ -70,13 +74,11 @@ data Message
   LeftRunning(id: long, pid: long, found: Vector[marshal.Leftover])
   Swept(id: long, pid: long, left: Vector[long])
   Tick
-  // what a measurement found at `atMs`: memory, processor samples and process groups by job id, the
-  // machine's memory, and the least free disk (-1 unknown)
+  // what a measurement found at `atMs`: what each running job uses, the machine's memory, and the least
+  // free disk (-1 unknown)
   Measured(
     atMs: long,
-    sizes: Vector[(long, long)],
-    cpu: Vector[(long, Vector[CpuSample])],
-    groups: Vector[(long, Vector[long])],
+    samples: Vector[JobSample],
     reading: MemoryReading,
     diskFree: long,
     // take-slot's live runs: pid and the bytes its tree uses
@@ -300,8 +302,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     Tick ->
       reapEnded()
       tick()
-    Measured(at, sizes, cpu, groups, r, disk, outside, load, ticks) ->
-      measured(at, sizes, cpu, groups, r, disk)
+    Measured(at, samples, r, disk, outside, load, ticks) ->
+      measured(at, samples, r, disk)
       machine = machine.sampled(ticks)
       measuredLoad(at, load)
       measuredOutside(at, outside)
@@ -313,10 +315,10 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       for j in jobs.values.toVector
         if alive(j.state) and j.exitedAt > 0
           // its command has ended: it keeps that ending
-          marshal.killLeft(home, j.id, j.pgid, j.known)
+          j.reach().signal(signal.Kill)
           if j.stopWhy.isEmpty then concluded(j) else finish(j, learn.Killed, 0)
         elif alive(j.state)
-          marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
+          j.reach().signal(signal.Kill)
           markKill(j, CauseTerminated, 0)
           finish(j, learn.Killed, 0)
       leave()
@@ -410,7 +412,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       val running = jobs.values.filter(j -> alive(j.state)).toVector
       if running.isEmpty or force
         for j in running
-          marshal.signalGroups(home, j.id, j.pgid, j.known, signal.Kill)
+          j.reach().signal(signal.Kill)
           markKill(j, CauseStopForce, 0)
           finish(j, learn.Killed, 0)
         reply.send(Done("marshal: the daemon has stopped"))
@@ -636,7 +638,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.preemptedBy = 0
     j.peaks = []
     j.cores = -1
-    j.known = []
+    j.seen = []
+    j.child = true
+    j.stopping = None
     j.stopWhy = ""
     j.stopSaid = ""
     j.exitedAt = 0
@@ -658,6 +662,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       Ok(child) ->
         j.pid = child.pid()
         j.pgid = child.group().getOrElse(j.pid)
+        j.seen = marshal.seenNow(j.pid, j.pgid).toVector
         // waited for by pid from here on, so the daemon can hand it to its next image
         val _ = child.detach()
         if takesLanding
@@ -681,12 +686,16 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       if alive(j.state) and j.pid > 0
         for status in process.tryWaitPid(j.pid).ok.flatten.toList do exited(j.id, j.pid, Some(status))
 
-  // A thread that watches job `id`'s process `pid`, which is not this one's child (taken over after a
-  // crash), until it is gone.
-  awaitGone(id: long, pid: long)
+  // A thread that watches job `j`'s process, which is not this one's child (taken over after a crash),
+  // until it is gone. Its number is not held for it, so it is known by when it was started as well.
+  awaitGone(j: Job)
     val events = self.events
+    val id = j.id
+    val pid = j.pid
+    val command = j.seen.find(s -> s.pid == pid)
+    j.child = false
     spawn(() ->
-      while takeslot.alive(pid) do threads.sleep(millis(1000))
+      while command.exists(s -> marshal.stillThere(s)) and takeslot.alive(pid) do threads.sleep(millis(1000))
       events.send(Gone(id, pid)))
 
   // Ends running job `j` for `why` (`preempted`, `evicted`, `killed`): SIGTERM to its whole tree, and
@@ -706,17 +715,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       j,
       [("why", Json.str(why))] ++ cause ++ by ++ (if grew then [("grew_after_settling", Json.Bool(true))] else [])
     )
-    val home = self.home
-    val id = j.id
-    val pgid = j.pgid
-    val known = j.known
+    val reach = j.reach()
+    j.stopping = Some(reach)
     val reaped = j.reaped
     j.killAt = time.monotonic().toMillis + graceMs
     spawn(() ->
-      marshal.signalGroups(home, id, pgid, known, signal.Terminate)
+      reach.signal(signal.Terminate)
       threads.sleep(millis(graceMs))
-      // once the command is reaped its group's number may be another's: `sweep` ends what is left
-      if not reaped.load() then marshal.signalGroups(home, id, pgid, known, signal.Kill)
+      // once the command is reaped, `sweep` ends what is left
+      if not reaped.load() then reach.signal(signal.Kill)
       ())
 
   // Stops running job `j` for good for the memory it uses (`why`: `learn.OverLimit` or
@@ -735,7 +742,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.state = "stopping"
     j.stopWhy = why
     record("stopping", j, [("why", Json.str(why))])
-    val target = deadlines.Target(home, j.id, j.pgid, j.known)
+    val target = j.reach()
+    j.stopping = Some(target)
     val w = deadlines.Watched(j.startedAt, j.deadlineMs, j.spec.quietMs, j.quiet.since, deadlines.Sampling(why))
     val file = s"$home/jobs/${j.id}.sample.txt"
     val grace = config.killGraceMs
@@ -778,6 +786,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       Some(x) if x.pid == pid and alive(x.state) and x.exitedAt == 0 -> x
       _ -> return
     j.reaped.store(true)
+    // what is left in its group is known by its members from here on, beside what stopping it found
+    for r in j.stopping.toList do j.seen = marshal.seenAfter(j.seen, r.seen.load())
+    if j.child and status.isDefined then j.seen = marshal.seenAfter(j.seen, marshal.leftInGroup(j.pgid))
     val (how, code) = status match
       None -> ("lost", long(0))
       Some(ExitStatus.Exited(c)) -> (if j.stopWhy.nonEmpty then j.stopWhy else learn.Exited, long(c))
@@ -788,7 +799,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.exitCode = code
     dirty = true
     val keeps = j.spec.keepChildren and j.stopWhy.isEmpty
-    if not keeps and marshal.mayHaveLeft(home, j.id, j.pgid, j.known) then sweep(j) else concluded(j)
+    if not keeps and j.seen.exists(s -> marshal.stillThere(s)) then sweep(j) else concluded(j)
 
   // Job `id` while what its command `pid` left running is being stopped, None once it has ended.
   sweeping(id: long, pid: long) -> Option[Job] =
@@ -798,17 +809,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // marshal was stopping has had its SIGTERM, and keeps the instant its SIGKILL is due.
   sweep(j: Job)
     j.state = "stopping"
-    val home = self.home
     val events = self.events
     val id = j.id
     val pid = j.pid
-    val pgid = j.pgid
-    val known = j.known
+    val reach = j.reach()
     val term = j.stopWhy.isEmpty
     val left = j.killAt - time.monotonic().toMillis
     val grace = if j.killAt <= 0 then config.preemptGraceMs else larger(left, 0)
     spawn(() ->
-      val still = marshal.sweep(home, id, pgid, known, term, grace, found -> events.send(LeftRunning(id, pid, found)))
+      val still = marshal.sweep(reach, term, grace, found -> events.send(LeftRunning(id, pid, found)))
       events.send(Swept(id, pid, still)))
 
   // Says in job `j`'s log and in a `leftovers` event what its command left running.
@@ -958,7 +967,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // A thread that measures every running job's tree and the machine, and reports back.
   measure()
     measuring = true
-    val snapshot = jobs.values.filter(j -> alive(j.state) and j.pgid > 0).map(j -> (j.id, j.pgid, j.known)).toVector
+    val snapshot = jobs.values.filter(j -> alive(j.state) and j.pgid > 0).map(j -> (j.id, j.startedAt, j.reach())).toVector
     val dirs = ([home] ++ jobs.values.filter(j -> j.state != "ended").map(j -> j.spec.dir).toVector).distinct
     val ours = jobs.values.filter(j -> alive(j.state) and j.pid > 0).map(j -> j.pid).toVector
     val shared = slots
@@ -967,24 +976,27 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val wantLoad = jobs.values.exists(j -> atGate(j) or (j.state == "running" and j.spec.quietLoad > 0))
     spawn(() ->
       val load = if wantLoad then marshal.readLoad() else long(-2)
-      val table = marshal.processTimes()
+      val listing = marshal.listed(Native, () -> marshal.processTimes())
+      val table = listing.rows
       val outside = shared.map(d -> d.holders(ours)).getOrElse([]).map(
         pid -> (pid, marshal.residentOf(takeslot.treeOf(table, pid), p -> Native.footprint(p)))
       )
       val at = time.now().epochMillis
-      val sizes = Buffer[(long, long)]()
-      val cpu = Buffer[(long, Vector[CpuSample])]()
-      val groups = Buffer[(long, Vector[long])]()
-      for (id, pgid, known) in snapshot
-        val tree = marshal.treeOf(home, id, pgid, table, known)
+      val samples = Buffer[JobSample]()
+      for (id, startedAt, reach) in snapshot
+        val tree = marshal.treeOf(table, reach.seen.load(), reach.held())
         val pids = if tree.pids.isEmpty then tree.groups.flatMap(g -> marshal.groupMembers(g)) else tree.pids.toVector
-        sizes += (id, marshal.residentOf(pids, pid -> Native.footprint(pid)))
-        cpu += (id, marshal.jobCpu(tree, table, marshal.measuredByRusage()))
-        groups += (id, tree.groups)
+        samples += JobSample(
+          id,
+          startedAt,
+          marshal.residentOf(pids, pid -> Native.footprint(pid)),
+          marshal.jobCpu(tree, table, marshal.measuredByRusage()),
+          marshal.remembered(listing, tree)
+        )
       val r = marshal.readMemory()
       val disk = marshal.diskFree(dirs).getOrElse(-1)
       val ticks = marshal.machineTicks()
-      events.send(Measured(at, sizes.toVector, cpu.toVector, groups.toVector, r, disk, outside, load, ticks)))
+      events.send(Measured(at, samples.toVector, r, disk, outside, load, ticks)))
 
   // After a sample at `at`: a job sizing itself by measurement whose peak has held still for the
   // settle window settles, and from then on holds what it was measured using (design 3.5, 3.6); the
@@ -1055,33 +1067,30 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   measured(
       at: long,
-      sizes: Vector[(long, long)],
-      cpu: Vector[(long, Vector[CpuSample])],
-      groups: Vector[(long, Vector[long])],
+      samples: Vector[JobSample],
       r: MemoryReading,
       disk: long
   )
     measuring = false
     val ncpu = Native.machine().cpus
-    for (id, bytes) in sizes
-      for j in jobs.get(id).filter(j -> alive(j.state)).toList
+    for s in samples
+      val bytes = s.bytes
+      // a measurement begun in an earlier run of the job says nothing of this one
+      for j in jobs.get(s.id).filter(j -> alive(j.state) and j.startedAt == s.startedAt).toList
+        j.seen = marshal.seenAfter(j.seen, s.seen)
         accrue(j, at, bytes)
         j.measured = bytes
         if bytes > j.peak then j.peak = bytes
         lastingWith(j, bytes)
         settleSize(j, at)
-        // its memory limit, the machine short or not (a measurement begun before this run is not of it)
-        if j.memLimit > 0 and bytes > j.memLimit and at > j.startedAt then stopForMemory(
+        // its memory limit, the machine short or not
+        if j.memLimit > 0 and bytes > j.memLimit then stopForMemory(
           j,
           learn.OverLimit,
           limits.overLimit(bytes, admittedAt(j), j.memLimit)
         )
-    for (id, samples) in cpu
-      for j in jobs.get(id).filter(j -> alive(j.state)).toList
-        j.meter = j.meter.sampled(samples, at, ncpu)
+        j.meter = j.meter.sampled(s.cpu, at, ncpu)
         j.cores = j.meter.peak
-    for (id, gs) in groups
-      for j in jobs.get(id).filter(j -> alive(j.state)).toList do j.known = (j.known ++ gs).distinct
     reading = r
     returning = stillReturning(returning, at)
     if r.swapUsed >= 0 then swaps = (swaps ++ [(at, r.swapUsed)]).filter(s -> s.0 >= at - marshal.SwapWindowMs)
@@ -1521,12 +1530,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       Ok(_) -> ()
       Err(e) -> eprintln(s"marshal: cannot save its state: ${e.message}")
 
-  // Takes over the state an earlier daemon saved. `resumed` says this process wrote it (a restart in
-  // place), so its running jobs are this process's children. A state this version cannot read
+  // Takes over the state an earlier daemon saved. Where this process wrote it (a restart in place) its
+  // running jobs are this process's children; else each is known by when it was started. A state this version cannot read
   // strictly (another version's) is recovered field by field (carry.avin): what cannot be read is
   // reported and defaulted, and no job whose id can be read is dropped, so a resumed daemon never
   // starts empty while its children run. Only a file that is not JSON at all is set aside unread.
-  restore(resumed: bool)
+  restore()
     val file = home + "/" + StateFileName
     if not fs.exists(file) then return
     val text = fs.readText(file).getOrElse("")
@@ -1552,7 +1561,6 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     nominations = s.nominations
     polite = s.polite
     val t = now()
-    val mine = resumed and s.pid == process.pid()
     for j in s.jobs
       jobs(j.id) = j
       j.book = resumedBook(j, learned, settings())
@@ -1567,15 +1575,27 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         j.reaped.store(true)
         sweep(j)
         continue
-      if j.pid <= 0 or (not mine and not takeslot.alive(j.pid))
+      if j.pid <= 0
         finish(j, "lost", 0)
         continue
+      val remembered = j.seen.exists(s -> s.pid == j.pid)
       process.tryWaitPid(j.pid) match
-        Ok(None) -> ()
+        // a child of this daemon holds its number; a version that remembered no processes left none
+        Ok(None) -> if not remembered then j.seen = j.seen ++ marshal.seenNow(j.pid, j.pgid).toVector
         Ok(ended) ->
           exited(j.id, j.pid, ended)
           continue
-        Err(_) -> awaitGone(j.id, j.pid)
+        Err(_) ->
+          if not remembered and marshal.startedAbout(j.pid, j.startedAt) then j.seen = j.seen ++ marshal.seenNow(
+            j.pid,
+            j.pgid
+          ).toVector
+          if not j.seen.exists(s -> s.pid == j.pid and marshal.stillThere(s)) or not takeslot.alive(j.pid)
+            // gone, or its number is another process's now: only what it left running is still its own
+            j.child = false
+            exited(j.id, j.pid, None)
+            continue
+          awaitGone(j)
       // a stop under way when the daemon went is carried through again
       if j.state == "stopping"
         val why = j.stopWhy
@@ -1740,7 +1760,7 @@ run(home: string, resumed: bool = false) -> int
   d.learned = learned
   d.reading = marshal.readMemory()
   d.diskFree = marshal.diskFree([home]).getOrElse(-1)
-  d.restore(resumed)
+  d.restore()
   // ids never go back, even where the state was lost or set aside: its logs would be overwritten
   d.nextId = larger(d.nextId, idsUsed(home) + 1)
   // an earlier image of this daemon (a restart in place) may have left its ticket
