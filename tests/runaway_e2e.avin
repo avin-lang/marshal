@@ -1,0 +1,130 @@
+module tests
+
+// End to end: a job over its memory limit is stopped, says why and is not requeued; what a command
+// leaves running is stopped before its job ends, unless --keep-children; and both survive a restart.
+import avin.fs
+import avin.process
+import avin.signal
+import avin.threads
+import avin.time.millis
+import dev.avinlang.json.Json
+
+// A process of about 200M that stays.
+private val rePerl: string = "$x = 'a' x 200_000_000; sleep 120"
+
+private reEvent(home: string, id: long, name: string) -> Option[Json] =
+  events(home).find(e -> e.get("id").flatMap(v -> v.asLong) == Some(id) and e("event").asString == Some(name))
+
+private reRunning(home: string, id: long) -> bool = within(15000, () -> jobOf(home, id).state == "running")
+
+@test("e2e memory limit: a job over it is stopped for good, its log, WHY and exit status say so, and its kind is not taught the peak")
+overLimitE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val id = submitted(home, "--owner", "o", "--kind", "big", "--mem", "50M", "--mem-limit", "100M", "--", "perl", "-e", rePerl)
+  assertEq(jobOf(home, id).memLimit, 100 * 1024 * 1024)
+  val r = m(home, "wait", id.toString)
+  assertEq(r.code, 137)
+  assert(r.out.contains("over its memory limit of 100M"), r.out)
+  assert(r.out.contains("had booked 50M") and r.out.contains("--mem 1G"), r.out)
+  val j = jobOf(home, id)
+  assertEq((j.state, j.outcome, j.evictions), ("ended", "memlimit", 0))
+  assert(j.why.startsWith("over its memory limit"), j.why)
+  assert(logOf(home, id).contains("marshal: stopped: over its memory limit of 100M"), logOf(home, id))
+  val names = eventsOf(home, id)
+  assert(names.contains("memlimit") and not names.contains("requeued"), s"$names")
+  assert(m(home, "history").out.contains("memlimit"))
+  assert(m(home, "ls").out.contains("over its memory limit"), m(home, "ls").out)
+  // the kind had no peak, so it still books the default
+  assertEq(jobOf(home, submitted(home, "--owner", "o", "--kind", "big", "--hold", "--", "true")).resvFrom, "default")
+
+@test("e2e memory limit: children count, and without a flag the same job is left alone")
+childrenOverLimitE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val free = submitted(home, "--mem", "50M", "--", "perl", "-e", rePerl)
+  val id = submitted(home, "--mem", "50M", "--mem-limit", "100M", "--", "sh", "-c", s"perl -e \"$$x = 'a' x 200_000_000; sleep 120\"; true")
+  assertEq(m(home, "wait", id.toString).code, 137)
+  val j = jobOf(home, free)
+  assertEq((j.state, j.memLimitFrom), ("running", "mem"))
+  assert(j.measured > 100 * 1024 * 1024, s"${j.measured}")
+
+@test("e2e memory limit: amend changes a running job's, not to less than it uses, and a refusal changes nothing")
+amendLimitE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "50M", "--mem-limit", "1G", "--", "perl", "-e", rePerl)
+  assert(within(20000, () -> jobOf(home, id).measured > 100 * 1024 * 1024))
+  val low = m(home, "amend", id.toString, "--mem-limit", "60M")
+  assert(low.code != 0 and low.out.contains("already uses"), low.out)
+  assertEq(jobOf(home, id).memLimit, 1024 * 1024 * 1024)
+  assert(m(home, "amend", id.toString, "--mem-limit", "40G").out.contains("memory budget"))
+  val r = m(home, "amend", id.toString, "--mem-limit", "2G")
+  assert(r.code == 0 and r.out.contains("mem_limit 1.0G → 2.0G"), r.out)
+  assertEq((jobOf(home, id).memLimit, jobOf(home, id).memLimitFrom), (long(2) * 1024 * 1024 * 1024, "amended"))
+  // a restart keeps it
+  assertEq(m(home, "restart").code, 0)
+  assertEq((jobOf(home, id).state, jobOf(home, id).memLimitFrom), ("running", "amended"))
+  assert(m(home, "submit", "--mem", "2G", "--mem-limit", "1G", "--", "true").out.contains("less than its --mem"))
+
+@test("e2e leftovers: a child outliving its command is stopped before the job ends; the job keeps its exit code")
+leftoversE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "50M", "--", "sh", "-c", "sleep 304 & exit 3")
+  assertEq(m(home, "wait", id.toString).code, 3)
+  val j = jobOf(home, id)
+  assertEq((j.outcome, j.code), ("exit", 3))
+  assert(not groupAlive(j.pgid), "the child is gone when the job has ended")
+  assert(j.endedAt - j.startedAt < 1000, s"${j.endedAt - j.startedAt}ms: the sweep is no part of its run")
+  val left = reEvent(home, id, "leftovers").get
+  val p = left("processes")(0)
+  assertEq(p("command").asString, Some("sleep 304"))
+  assert(p("memory").asLong.get > 0 and p("pid").asLong.get > 0)
+  assert(logOf(home, id).contains("sleep 304"), logOf(home, id))
+
+@test("e2e leftovers: one that ignores SIGTERM is killed after the grace, and the job is stopping, and measured, until then")
+leftoversKilledE2e()
+  val home = newHome("{\"memory\": \"10G\", \"preempt_grace\": \"6s\"}")
+  defer cleanUp(home)
+  val script = s"perl -e \"$$SIG{TERM} = 'IGNORE'; $$x = 'a' x 200_000_000; sleep 1 while 1\" & sleep 1"
+  val id = submitted(home, "--mem", "50M", "--", "sh", "-c", script)
+  assert(within(15000, () -> eventsOf(home, id).contains("leftovers")))
+  assertEq(jobOf(home, id).state, "stopping")
+  assert(within(5000, () -> jobOf(home, id).measured > 100 * 1024 * 1024), s"${jobOf(home, id).measured}")
+  assertEq(m(home, "wait", id.toString).code, 0)
+  assert(not groupAlive(jobOf(home, id).pgid))
+
+@test("e2e leftovers: --keep-children leaves them, and the job ends at once")
+keepChildrenE2e()
+  val home = newHome(MoreConfig)
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "50M", "--keep-children", "--", "sh", "-c", "sleep 305 & exit 0")
+  assertEq(m(home, "wait", id.toString).code, 0)
+  threads.sleep(millis(1500))
+  val pgid = jobOf(home, id).pgid
+  assert(groupAlive(pgid), "the child was stopped")
+  assert(not eventsOf(home, id).contains("leftovers"))
+  val _ = process.signal(-pgid, signal.Kill)
+
+@test("e2e leftovers: a restart while they are being stopped goes on, and the job keeps its exit code")
+leftoversRestartE2e()
+  val home = newHome("{\"memory\": \"10G\", \"preempt_grace\": \"5s\"}")
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "50M", "--", "sh", "-c", "sh -c 'trap \"\" TERM; while :; do sleep 0.2; done' & sleep 0.5; exit 4")
+  assert(within(15000, () -> eventsOf(home, id).contains("leftovers")))
+  assertEq(m(home, "restart").code, 0)
+  assertEq(m(home, "wait", id.toString).code, 4)
+  assert(not groupAlive(jobOf(home, id).pgid))
+
+@test("e2e leftovers: a killed job's child that ignores SIGTERM is gone before the job has ended")
+killedLeftoversE2e()
+  val home = newHome("{\"memory\": \"10G\", \"preempt_grace\": \"2s\"}")
+  defer cleanUp(home)
+  val id = submitted(home, "--mem", "50M", "--", "sh", "-c", "sh -c 'trap \"\" TERM; while :; do sleep 0.2; done' & sleep 60")
+  assert(reRunning(home, id))
+  threads.sleep(millis(500))
+  val _ = m(home, "kill", id.toString)
+  assertEq(m(home, "wait", id.toString).code, 143)
+  assert(not groupAlive(jobOf(home, id).pgid))
+  assert(not eventsOf(home, id).contains("leftovers"), "marshal stopped them itself")

@@ -1,0 +1,245 @@
+module tests
+
+// A job's memory limit (`limits`), the runaway stopped on a machine short of memory
+// (`sched.runaway`), what each teaches its kind, and which of the daemon's jobs they judge by what.
+import dev.avinlang.json
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.daemon.Job as DaemonJob
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.learn.{Ending, KeyRecord, Learned, Settings}
+import dev.avinlang.marshal.limits
+import dev.avinlang.marshal.limits.{Expected, Limit}
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{JobView, Spec}
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Config, Critical, Evict, Job, Level, Low, Normal, Reading, Running, StopRunaway, Urgent}
+import dev.avinlang.marshal.sched.{PressureCritical, PressureNormal, PressureUnknown, PressureWarn}
+
+private val rwG: long = 1024 * 1024 * 1024
+private val rwM: long = 1024 * 1024
+private val rwBudget: long = 56 * rwG
+private val rwS: Settings = Settings(8 * rwG, rwBudget)
+
+// A kind of ten runs peaking at half a gigabyte, but for one at 1.8G.
+private val rwCsmith: Vector[long] = [800, 500, 500, 600, 500, 400, 1300, 1400, 500, 1800].map(m -> long(m) * rwM)
+
+private rwLearned(peaks: Vector[long]) -> Learned = Map("emit/csmith" -> KeyRecord(peaks = peaks, runs = peaks.length))
+
+// ---- the limit ----
+
+@test("limit: three times what the job is expected to need, at least 10G more, never over the budget")
+rwLimitFormula()
+  assertEq(limits.limit(0, Expected(2 * rwG, "learned"), rwBudget), Limit(12 * rwG, "learned"))
+  assertEq(limits.limit(0, Expected(5 * rwG, "learned"), rwBudget), Limit(15 * rwG, "learned"))
+  assertEq(limits.limit(0, Expected(8 * rwG, "default"), rwBudget), Limit(24 * rwG, "default"))
+  assertEq(limits.limit(0, Expected(20 * rwG, "learned"), rwBudget), Limit(rwBudget, "learned"))
+  assertEq(limits.limit(0, Expected(long.MaxValue / 2, "learned"), rwBudget), Limit(rwBudget, "learned"))
+  // a given one stands as it is, below or above
+  assertEq(limits.limit(rwG, Expected(20 * rwG, "learned"), rwBudget), Limit(rwG, "given"))
+
+@test("limit: expected is the most of --mem, the kind's reservation and its highest peak; --mem alone, or the default, for a kind unknown")
+rwExpected()
+  val none: Learned = Map()
+  assertEq(limits.expected(none, "emit/csmith", -1, rwS), Expected(8 * rwG, "default"))
+  assertEq(limits.expected(none, "emit/csmith", 2 * rwG, rwS), Expected(2 * rwG, "mem"))
+  // an external job learns under no key
+  assertEq(limits.expected(none, "", 3 * rwG, rwS), Expected(3 * rwG, "mem"))
+  val known = rwLearned(rwCsmith)
+  val e = limits.expected(known, "emit/csmith", -1, rwS)
+  assertEq(e.from, "learned")
+  assert(e.bytes >= 1800 * rwM and e.bytes <= 5 * rwG / 2, s"$e")
+  // a --mem below what the kind is known to use does not tighten the limit, one above it widens it
+  assertEq(limits.expected(known, "emit/csmith", 512 * rwM, rwS).bytes, e.bytes)
+  assertEq(limits.expected(known, "emit/csmith", 20 * rwG, rwS).bytes, 20 * rwG)
+  // one big run among many counts whole: the kind has needed it
+  val spread = rwLearned([1, 1, 1, 1, 1, 1, 1, 1, 1, 20].map(g -> long(g) * rwG))
+  assertEq(limits.expected(spread, "emit/csmith", -1, rwS).bytes, 20 * rwG)
+  // a new subcategory starts from its family
+  assertEq(limits.expected(known, "emit/csmith/new", -1, rwS).from, "family")
+
+@test("limit: refused over the budget or under the job's --mem")
+rwRefusal()
+  assertEq(limits.refusal(10 * rwG, 5 * rwG, rwBudget), None)
+  assertEq(limits.refusal(10 * rwG, -1, rwBudget), None)
+  assert(limits.refusal(57 * rwG, -1, rwBudget).exists(w -> w.contains("memory budget")))
+  assert(limits.refusal(4 * rwG, 5 * rwG, rwBudget).exists(w -> w.contains("--mem, 5.0G")))
+
+// ---- the runaway ----
+
+private rwRun(
+    id: long,
+    expectedG: long,
+    measuredG: long,
+    level: Level = Normal,
+    lastingG: long = -1,
+    stopping: bool = false,
+    exclusive: bool = false,
+    quick: bool = false
+) -> Running = Running(
+  Job(id, id, level, expectedG * rwG, 0, exclusive = exclusive, quick = quick),
+  id,
+  measuredG * rwG,
+  false,
+  stopping,
+  expected = expectedG * rwG,
+  lasting = (if lastingG < 0 then measuredG else lastingG) * rwG
+)
+
+private rwWarn(availG: long = 18) -> Reading = Reading(PressureWarn, availG * rwG)
+
+private rwDecide(running: Vector[Running], r: Reading, cfg: Config = Config(rwBudget), now: long = 100, evictAfter: long = 0) =
+  sched.decide([], running, [], r, cfg, now, evictAfter)
+
+@test("runaway: two and a half times what is expected and 5G more, both")
+rwThreshold()
+  assert(not sched.runaway(rwRun(1, 1, 5)), "5G over 1G is not 5G more")
+  assert(sched.runaway(rwRun(1, 1, 6)))
+  assert(not sched.runaway(rwRun(1, 10, 24)))
+  assert(sched.runaway(rwRun(1, 10, 25)))
+  // a kind's first run is judged against the default
+  assert(not sched.runaway(rwRun(1, 8, 19)))
+  assert(sched.runaway(rwRun(1, 8, 20)))
+  // it acts below the limit every job has
+  for e in [long(1), 2, 5, 8, 12, 18]
+    val least = [e * 25 / 10, e + 5].max
+    assert(least * rwG < limits.limit(0, Expected(e * rwG, ""), rwBudget).bytes, s"$e")
+
+@test("runaway: stopped under warn pressure long before danger, and left alone on a machine with room")
+rwOnlyWhenShort()
+  val r = [rwRun(1, 2, 36), rwRun(2, 4, 5)]
+  assertEq(rwDecide(r, rwWarn()), [StopRunaway(1)])
+  assertEq(rwDecide(r, Reading(PressureNormal, 18 * rwG)), [])
+  // a pressure that could not be read is no shortness
+  assertEq(rwDecide(r, Reading(PressureUnknown, 18 * rwG)), [])
+  // free memory under the kill floor is
+  assertEq(rwDecide(r, Reading(PressureNormal, rwG / 2)), [StopRunaway(1)])
+
+@test("runaway: running jobs measured over the budget is short of memory too; over the polite share alone is not")
+rwOverBudget()
+  val calm = Reading(PressureNormal, 18 * rwG)
+  val r = [rwRun(1, 2, 36), rwRun(2, 20, 21)]
+  assertEq(rwDecide(r, calm), [StopRunaway(1)])
+  assertEq(rwDecide([rwRun(1, 2, 36), rwRun(2, 20, 20)], calm), [])
+  assertEq(rwDecide([rwRun(1, 2, 36)], calm, cfg = Config(20 * rwG, whole = rwBudget)), [])
+
+@test("runaway: the furthest over first, one a round, and before anything else is evicted")
+rwLargestFirst()
+  // job 3 is the youngest, which danger would evict; job 1 is the furthest over
+  val r = [rwRun(1, 2, 30), rwRun(2, 10, 26), rwRun(3, 4, 4)]
+  assertEq(rwDecide(r, Reading(PressureCritical, rwG)), [StopRunaway(1)])
+  assertEq(rwDecide(r, rwWarn(1)), [StopRunaway(1)])
+  // none before the round's quiet instant, nor while one is still on its way out
+  assertEq(rwDecide(r, rwWarn(), evictAfter = 101), [])
+  assertEq(rwDecide([rwRun(1, 2, 30, stopping = true), rwRun(2, 10, 26)], rwWarn()), [])
+  // with no runaway, danger evicts as ever
+  assertEq(rwDecide([rwRun(2, 10, 12), rwRun(3, 4, 4)], Reading(PressureCritical, rwG)), [Evict(3)])
+
+@test("runaway: any level, quick jobs too; a critical one only where no other is; an exclusive one never")
+rwLevels()
+  assertEq(rwDecide([rwRun(1, 2, 20, level = Urgent)], rwWarn()), [StopRunaway(1)])
+  assertEq(rwDecide([rwRun(1, 2, 20, quick = true)], rwWarn()), [StopRunaway(1)])
+  assertEq(rwDecide([rwRun(1, 2, 30, level = Critical), rwRun(2, 2, 10, level = Low)], rwWarn()), [StopRunaway(2)])
+  assertEq(rwDecide([rwRun(1, 2, 30, level = Critical)], rwWarn()), [StopRunaway(1)])
+  assertEq(rwDecide([rwRun(1, 2, 30, exclusive = true)], rwWarn()), [])
+
+@test("runaway: a reservation shields neither its owner's jobs nor another's")
+rwReserved()
+  val r = [rwRun(1, 2, 30)]
+  for owner in ["", "rel"]
+    assertEq(
+      sched.decide([], r, [], rwWarn(), Config(rwBudget), 100, 0, Some(sched.Reservation(owner, 0))),
+      [StopRunaway(1)]
+    )
+
+@test("runaway: a short spike, a first measurement and a run marshal did not start are none")
+rwSpike()
+  assertEq(rwDecide([rwRun(1, 2, 30, lastingG = 3)], rwWarn()), [])
+  assertEq(rwDecide([rwRun(1, 2, 30, lastingG = 0)], rwWarn()), [])
+  val outside = Running(Job(-9, 9, Normal, 2 * rwG, 0), 0, 30 * rwG, false, false, true, expected = 2 * rwG, lasting = 30 * rwG)
+  assertEq(rwDecide([outside], rwWarn()), [])
+
+// ---- the daemon's jobs ----
+
+private rwJob(spec: Spec, resv: long, from: string) -> DaemonJob =
+  DaemonJob(1, spec, "", 0, "normal", "emit", "", "emit/csmith", resv, from, 0, "", state = "running")
+
+@test("runaway: what a job lasts at is the less of its last two measurements, and starts afresh")
+rwLasting()
+  val j = rwJob(Spec(["true"], "/tmp"), 8 * rwG, "default")
+  daemon.lastingWith(j, 30 * rwG)
+  assertEq(j.lasting, 0)
+  daemon.lastingWith(j, 2 * rwG)
+  assertEq(j.lasting, 2 * rwG)
+  daemon.lastingWith(j, 40 * rwG)
+  assertEq(j.lasting, 2 * rwG)
+  daemon.lastingWith(j, 41 * rwG)
+  assertEq(j.lasting, 40 * rwG)
+
+@test("limit: a job of a version that set none gets one when taken over, and is judged by no old measurement")
+rwTakenOver()
+  val j = rwJob(Spec(["true"], "/tmp", mem = 4 * rwG), 4 * rwG, "given")
+  j.measured = 30 * rwG
+  // as that version saved it: without the fields it did not have
+  val now = json.toTree(j).asMembers.get
+  val added = ["memLimit", "memLimitFrom", "expected", "exitedAt", "exitHow", "exitCode", "stopSaid"]
+  val old = json.Json.Obj(now.filter(m -> not added.contains(m.0)))
+  val back = json.decode[DaemonJob](old).ok.get
+  assertEq((back.memLimit, back.expected, back.exitedAt), (0, 0, 0))
+  daemon.setLimit(back, daemon.givenMem(back), Map(), rwS)
+  assertEq((back.memLimit, back.memLimitFrom, back.expected), (14 * rwG, "mem", 4 * rwG))
+  assertEq(back.measured, 30 * rwG)
+  assert(not sched.runaway(daemon.schedRunning(back)), "no measurement of this daemon's yet")
+  daemon.lastingWith(back, 30 * rwG)
+  daemon.lastingWith(back, 30 * rwG)
+  assert(sched.runaway(daemon.schedRunning(back)))
+
+@test("limit: a given or amended one stands when the job's --mem changes; one marshal set follows it")
+rwFollowsMem()
+  val j = rwJob(Spec(["true"], "/tmp"), 8 * rwG, "default")
+  daemon.setLimit(j, -1, Map(), rwS)
+  assertEq((j.memLimit, j.memLimitFrom), (24 * rwG, "default"))
+  daemon.setLimit(j, 2 * rwG, Map(), rwS)
+  assertEq((j.memLimit, j.memLimitFrom), (12 * rwG, "mem"))
+  j.memLimit = 9 * rwG
+  j.memLimitFrom = limits.FromAmended
+  daemon.setLimit(j, 4 * rwG, Map(), rwS)
+  assertEq((j.memLimit, j.expected), (9 * rwG, 4 * rwG))
+
+@test("runaway: a job evicted to a larger reservation is judged by that")
+rwEvictedResv()
+  val j = rwJob(Spec(["true"], "/tmp"), 12 * rwG, "evicted")
+  j.expected = 2 * rwG
+  assertEq(daemon.schedRunning(j).expected, 12 * rwG)
+
+// ---- what it teaches, and how it is told ----
+
+@test("learning: a run stopped for its memory teaches at most twice what its kind reserves")
+rwTeaches()
+  val known = rwLearned(rwCsmith)
+  val before = learn.reservation(known, "emit/csmith", rwS).bytes
+  for how in [learn.OverLimit, learn.RanAway]
+    val after = learn.recorded(known, "emit/csmith", Ending(how, 0, 160000, 67 * rwG), rwS)
+    assertEq(after("emit/csmith").peaks, rwCsmith :+ before * 2)
+    val now = learn.reservation(after, "emit/csmith", rwS).bytes
+    assert(now <= before + rwG, s"$before to $now")
+    // a kind that really grew: its reservation follows within a few runs
+    var grown = known
+    for _ in 0 ..< 5 do grown = learn.recorded(grown, "emit/csmith", Ending(how, 0, 160000, 14 * rwG), rwS)
+    assert(learn.reservation(grown, "emit/csmith", rwS).bytes >= 14 * rwG)
+    // a peak within the reservation teaches nothing, nor does any to a kind without a peak
+    assertEq(learn.recorded(known, "emit/csmith", Ending(how, 0, 160000, rwG), rwS), known)
+    val first = learn.recorded(Map(), "emit/new", Ending(how, 0, 160000, 30 * rwG), rwS)
+    assertEq(learn.reservation(first, "emit/new", rwS).from, learn.FromDefault)
+
+@test("limit: the words say what it used, what it had booked and what to do; both endings exit 137")
+rwWords()
+  assertEq(
+    limits.overLimit(25 * rwG / 2, rwG, 12 * rwG),
+    "over its memory limit of 12G: it used 12.5G and had booked 1.0G; if it needs that much, submit it with --mem 13G"
+  )
+  assert(limits.ranAway(36 * rwG, rwG).startsWith("runaway while the machine was short of memory: it used 36G and had booked 1.0G"))
+  for how in [learn.OverLimit, learn.RanAway]
+    val j = rwJob(Spec(["true"], "/tmp"), rwG, "learned")
+    j.outcome = how
+    j.state = "ended"
+    assertEq(protocol.exitCode(daemon.viewOf(j)), 137)
