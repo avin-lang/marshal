@@ -1,0 +1,306 @@
+module tests
+
+// An urgent or critical job stops running low jobs that started normally, whenever they started
+// (`sched.outranks`; design 3.2, I6, I7): as few as it needs and those that lose the least work, never
+// for nothing, never a job of another level, a quick one, or one stopped `sched.MaxStops` times, and
+// never where a reservation keeps the room for its owner. What the queue's WHY and `marshal audit` say
+// of such a stop, and the whole of it through a real daemon.
+import avin.random.Random
+import dev.avinlang.marshal.audit
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, PressureNormal, Start, Preempt, Nominate, Action}
+import dev.avinlang.marshal.sched.{Level, Low, Normal, Urgent, Critical}
+
+private val ulMin: long = 60000
+private val ulNow: long = 600 * ulMin
+
+// A job waiting since `ulNow`, so submitted after every running one.
+private ulWaits(id: long, level: Level, resvG: long, owner: string = "") -> Job =
+  Job(id, id, level, resvG * scG, ulNow, owner = owner)
+
+// A job that started normally `ranMin` minutes ago, long before any waiting one was submitted.
+private ulRun(
+    id: long,
+    level: Level,
+    resvG: long,
+    ranMin: long,
+    owner: string = "",
+    stops: int = 0,
+    quick: bool = false
+) -> Running =
+  val at = ulNow - ranMin * ulMin
+  scRun(Job(id, id, level, resvG * scG, at, noBorrow = stops > 0, owner = owner, stops = stops, quick = quick), at)
+
+private ulDecide(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    reservation: Option[sched.Reservation] = None
+) -> Vector[Action] = sched.decide(jobs, running, [], scCalm(), scCfg, ulNow, 0, reservation)
+
+private ulStopped(actions: Vector[Action]) -> Vector[long] = actions.flatMap(a -> a match
+  Preempt(id, _) -> [id]
+  _ -> Vector.empty[long]())
+
+@test("urgent stops low: an urgent or a critical job stops a low job that started normally long before it")
+ulStops()
+  val low = ulRun(2, Low, 20, 40)
+  for level in [Urgent, Critical]
+    assertEq(ulDecide([ulWaits(1, level, 20)], [low]), [Preempt(2, 1), Nominate(1, 20 * scG)])
+
+@test("urgent stops low: of a low job that ran 40 minutes and two that ran one, the two go, and no more than needed")
+ulCheapest()
+  val long1 = ulRun(2, Low, 8, 40)
+  val a = ulRun(3, Low, 4, 1)
+  val b = ulRun(4, Low, 4, 1)
+  val rest = ulRun(9, Normal, 16, 50)
+  assertEq(ulStopped(ulDecide([ulWaits(1, Urgent, 8)], [rest, long1, a, b])).sorted, [long(3), long(4)])
+  // one of the two is enough for a smaller job
+  assertEq(ulStopped(ulDecide([ulWaits(1, Urgent, 4)], [rest, long1, a, b])).length, 1)
+  // the one job goes where it has run less than the two together
+  assertEq(ulStopped(ulDecide([ulWaits(1, Urgent, 8)], [rest, ulRun(2, Low, 8, 1), a, b])), [long(2)])
+  // a job that fits stops nothing
+  assertEq(ulDecide([ulWaits(1, Urgent, 8)], [long1, a, b]), [Start(1, false)])
+
+@test("urgent stops low: borrowers and low jobs that started normally are chosen among by loss alone, a lower level first")
+ulWithBorrowers()
+  val head = Job(1, 1, Urgent, 8 * scG, ulNow - 30 * ulMin)
+  val rest = ulRun(9, Normal, 16, 50)
+  val started = ulRun(2, Low, 8, 40)
+  val lent = (level: Level, ran: long) -> scRun(Job(3, 3, level, 8 * scG, 0), ulNow - ran * ulMin, borrower = true)
+  // two low jobs, either enough: the one that ran less goes, whichever borrows
+  assertEq(ulStopped(ulDecide([head], [rest, started, lent(Low, 20)])), [long(3)])
+  assertEq(ulStopped(ulDecide([head], [rest, ulRun(2, Low, 8, 32), scRun(lent(Low, 20).job, ulNow - 29 * ulMin, borrower = true)])), [long(3)])
+  assertEq(ulStopped(ulDecide([head], [rest, ulRun(2, Low, 8, 1), lent(Low, 20)])), [long(2)])
+  // a normal borrower stays while the low job makes the room, though it lost less
+  assertEq(ulStopped(ulDecide([head], [rest, started, lent(Normal, 1)])), [long(2)])
+
+@test("urgent stops low: a job that started normally is stopped by no other level, and no other than a low one is")
+ulOtherLevels()
+  // of the sixteen pairs only urgent and critical stop, and only low is stopped
+  val levels: Vector[Level] = [Low, Normal, Urgent, Critical]
+  for waits in levels
+    for runs in levels
+      val stopped = ulStopped(ulDecide([ulWaits(1, waits, 20)], [ulRun(2, runs, 20, 40)]))
+      val may = runs == Low and (waits == Urgent or waits == Critical)
+      assertEq(stopped, if may then [long(2)] else [], s"$waits waits, $runs runs")
+
+@test("urgent stops low: never a quick job, one of take-slot's, or one already stopping")
+ulNever()
+  val head = ulWaits(1, Urgent, 20)
+  assertEq(ulStopped(ulDecide([head], [ulRun(2, Low, 20, 1, quick = true)])), [])
+  val low = ulRun(2, Low, 20, 40)
+  assertEq(ulDecide([head], [Running(low.job, low.startedAt, 0, false, outside = true)]), [])
+  assertEq(ulDecide([head], [sched.stopped(low)]), [])
+
+@test("urgent stops low: a job stopped MaxStops times is not stopped again, however it started")
+ulBound()
+  val head = ulWaits(1, Urgent, 20)
+  assertEq(ulStopped(ulDecide([head], [ulRun(2, Low, 20, 1, stops = sched.MaxStops - 1)])), [long(2)])
+  assertEq(ulDecide([head], [ulRun(2, Low, 20, 1, stops = sched.MaxStops)]), [])
+
+@test("urgent stops low: a stream of urgent jobs stops one low job MaxStops times, then waits for it")
+ulBoundInTime()
+  // each round the low job starts with nothing waiting, so normally, and an urgent job comes
+  var stops = 0
+  for round in 0 ..< 6
+    val low = Job(2, 2, Low, 20 * scG, ulNow, noBorrow = stops > 0, stops = stops)
+    assertEq(ulDecide([low], []), [Start(2, false)], s"round $round")
+    if ulStopped(ulDecide([ulWaits(long(10 + round), Urgent, 20)], [scRun(low, ulNow - ulMin)])).nonEmpty then stops += 1
+  assertEq(stops, sched.MaxStops)
+
+@test("urgent stops low: nothing is stopped where all it may stop would not make it fit")
+ulNotEnough()
+  // 20G of a normal job stays, so 16G never fits beside it
+  assertEq(ulDecide([ulWaits(1, Urgent, 16)], [ulRun(9, Normal, 20, 50), ulRun(2, Low, 8, 40)]), [])
+  // nor where the machine would not have the memory: a kill is counted to return a quarter
+  val low = scRun(Job(2, 2, Low, 8 * scG, 0), 0, measuredG = 8)
+  val reading = Reading(PressureNormal, 19 * scG)
+  assertEq(sched.decide([ulWaits(1, Urgent, 20)], [low], [], reading, scCfg, ulNow), [])
+
+@test("urgent stops low: the stopped job does not come back into the room while the urgent one waits, and does after")
+ulNoChurn()
+  val head = ulWaits(1, Urgent, 20)
+  val back = Job(2, 2, Low, 20 * scG, ulNow, noBorrow = true, stops = 1)
+  // its room is nominated for the urgent job while another victim still stops
+  val stopping = sched.stopped(ulRun(3, Low, 8, 1))
+  val after = sched.decide([head, back], [stopping], [sched.Nomination(1, 20 * scG)], scCalm(), scCfg, ulNow)
+  assertEq(after.flatMap(a -> a match
+    Start(id, _) -> [id]
+    _ -> Vector.empty[long]()), [long(1)])
+  assertEq(ulDecide([back], [scRun(head, ulNow)]), [])
+  assertEq(ulDecide([back], []), [Start(2, false)])
+
+// ---- reservations ----
+
+@test("urgent stops low: under a whole-machine reservation, another owner's job stops none of the owner's low jobs")
+ulWhole()
+  val rel = Some(sched.Reservation("rel", ulNow - 10 * ulMin))
+  assertEq(ulStopped(ulDecide([ulWaits(1, Urgent, 20, "a")], [ulRun(2, Low, 20, 5, "rel")], rel)), [])
+  // nor one that borrowed past another of the owner's
+  val lent = scRun(Job(2, 2, Low, 20 * scG, 0, owner = "rel"), ulNow, borrower = true)
+  assertEq(ulStopped(ulDecide([ulWaits(1, Critical, 20, "a")], [lent], rel)), [])
+  // another owner's low job it does stop
+  assertEq(ulStopped(ulDecide([ulWaits(1, Urgent, 20, "a")], [ulRun(2, Low, 20, 5, "b")], rel)), [long(2)])
+  // the owner's urgent job stops low jobs of any owner, from before the window too; its normal one does not
+  for owner in ["rel", "a"]
+    assertEq(ulStopped(ulDecide([ulWaits(1, Urgent, 20, "rel")], [ulRun(2, Low, 20, 40, owner)], rel)), [long(2)])
+    assertEq(ulStopped(ulDecide([ulWaits(1, Normal, 20, "rel")], [ulRun(2, Low, 20, 40, owner)], rel)), [])
+
+@test("urgent stops low: beside a share, the owner's low job is not stopped where that only gives the share back its room")
+ulShare()
+  val share = Some(sched.Reservation("rel", ulNow - 10 * ulMin, 12 * scG))
+  val urgent = ulWaits(1, Urgent, 9, "a")
+  // 24G used, 8G of it the owner's: that gone, the share would keep 12G, and 4G be left for 9G
+  assertEq(ulDecide([urgent], [ulRun(2, Low, 8, 40, "rel"), ulRun(9, Normal, 16, 50, "c")], share), [])
+  // the owner holds more than its share without the low job: it goes
+  val beyond = [ulRun(2, Low, 8, 40, "rel"), ulRun(9, Normal, 20, 50, "rel")]
+  assertEq(ulStopped(ulDecide([urgent], beyond, share)), [long(2)])
+  // another owner's low job in the rest goes, though the owner's lost less
+  val both = [ulRun(2, Low, 8, 1, "rel"), ulRun(3, Low, 9, 40, "c"), ulRun(9, Normal, 11, 50, "c")]
+  assertEq(ulStopped(ulDecide([urgent], both, share)), [long(3)])
+  // the owner's urgent job stops a low one of any owner, in its share and beyond it
+  for size in [long(12), long(20)]
+    assertEq(
+      ulStopped(ulDecide([ulWaits(1, Urgent, size, "rel")], [ulRun(3, Low, 24, 40, "c")], share)),
+      [long(3)],
+      s"${size}G"
+    )
+
+// ---- the rules over random states ----
+
+@test("urgent stops low property: over random states, only what may be stopped is, for a job it makes fit, at the least loss")
+ulProperty()
+  val rng = Random(20261224)
+  val levels: Vector[Level] = [Low, Low, Normal, Urgent, Critical]
+  val owners: Vector[string] = ["rel", "a", "b"]
+  var normally = 0
+  var several = 0
+  for step in 0 ..< 12000
+    val reservation = rng.nextInt(3) match
+      0 -> None
+      1 -> Some(sched.Reservation("rel", ulNow - 20 * ulMin))
+      _ -> Some(sched.Reservation("rel", ulNow - 20 * ulMin, 12 * scG))
+    val running = (0 ..< 2 + rng.nextInt(5)).map(i ->
+      val r = ulRun(
+        long(10 + i),
+        levels(rng.nextInt(5)),
+        long(1 + rng.nextInt(12)),
+        long(rng.nextInt(60)),
+        owners(rng.nextInt(3)),
+        rng.nextInt(5),
+        rng.nextInt(8) == 0
+      )
+      if r.job.stops < sched.MaxStops and rng.nextInt(3) == 0 then scRun(r.job, r.startedAt, borrower = true) else r).toVector
+    val head = Job(
+      1,
+      1,
+      levels(rng.nextInt(5)),
+      long(2 + rng.nextInt(24)) * scG,
+      ulNow - long(rng.nextInt(60)) * ulMin,
+      owner = owners(rng.nextInt(3))
+    )
+    val actions = ulDecide([head], running, reservation)
+    val ids = ulStopped(actions)
+    val gone = running.filter(r -> ids.contains(r.job.id))
+    val high = head.level == Urgent or head.level == Critical
+    for r in gone
+      assert(not r.job.quick, s"step $step: quick ${r.job.id}")
+      assert(r.job.stops < sched.MaxStops, s"step $step: job ${r.job.id} stopped a fourth time")
+      if not r.borrower
+        normally += 1
+        assert(r.job.level == Low and high, s"step $step: ${head.level} stopped ${r.job.level} ${r.job.id}")
+      val whole = reservation.exists(v -> v.mem == 0)
+      if whole and head.owner != "rel" and r.job.level == Low
+        assert(r.job.owner != "rel", s"step $step: the owner's job ${r.job.id} was stopped")
+    if ids.nonEmpty
+      assert(sched.fits(head, running, ids, [], scCalm(), scCfg), s"step $step: they do not make it fit")
+      for id in ids
+        assert(not sched.fits(head, running, ids.filter(x -> x != id), [], scCalm(), scCfg) or reservation.exists(v -> v.mem > 0), s"step $step: job $id need not have died")
+      if ids.length > 1 then several += 1
+    // with no reservation, and only low jobs to stop, no choice loses less, and none stood where it waits
+    if reservation.isEmpty and high and not running.exists(r -> r.borrower and r.job.level != Low)
+      val may = running.filter(r -> r.job.level == Low and not r.job.quick and r.job.stops < sched.MaxStops)
+      val loss = gone.map(r -> sched.stopLoss(r, ulNow)).sum
+      for mask in 0 ..< (1 << may.length)
+        val set = (0 ..< may.length).filter(i -> mask >> i & 1 == 1).map(i -> may(i)).toVector
+        if sched.fits(head, running, set.map(r -> r.job.id), [], scCalm(), scCfg)
+          assert(actions.nonEmpty, s"step $step: it waits though ${set.length} stops make room")
+          assert(set.map(r -> sched.stopLoss(r, ulNow)).sum >= loss, s"step $step: a cheaper choice stood")
+  assert(normally > 200, s"only $normally stops of a job that started normally")
+  assert(several > 50, s"only $several passes that stopped more than one")
+
+// ---- what is said of it ----
+
+@test("urgent stops low WHY: a job waiting to run again names the job it was stopped for, and its reason's kind stands")
+ulWhy()
+  val why = daemon.preemptedWhy(12, "blocked (needs 4.0G, 2.0G free)")
+  assertEq(why, "blocked (needs 4.0G, 2.0G free); preempted for #12")
+  assertEq(daemon.whyKind(why), "memory")
+  assertEq(daemon.preemptedWhy(12, "behind #12"), "behind #12; preempted for #12")
+  // where it says it was preempted and waits for that very job, once is enough
+  val waits = "preempted once; waits while #12 (sysl) waits"
+  assertEq(daemon.preemptedWhy(12, waits), waits)
+  assertEq(daemon.preemptedWhy(1, waits), waits + "; preempted for #1")
+  assertEq(daemon.preemptedWhy(0, "behind #12"), "behind #12")
+  assertEq(daemon.preemptedWhy(12, ""), "")
+
+// The log of job 1, running at `level` with `flags`, stopped for waiting job 2 of level `by`.
+private ulLog(level: string, by: string, flags: string = "") -> audit.Audit = auditOf([
+  au(1000, "submitted", 1, "queued", level, 1),
+  au(1001, "started", 1, "running", level, 1, flags),
+  au(1002, "submitted", 2, "queued", by, 1),
+  au(1003, "stopping", 1, "stopping", level, 1, ",\"why\":\"preempted\",\"by\":2" + flags),
+  au(1004, "preempted", 1, "stopping", level, 1, ",\"by\":2" + flags),
+  au(1005, "requeued", 1, "queued", level, 1)
+])
+
+@test("urgent stops low audit: a low job stopped for an urgent or critical one is no problem; a stop no rule allows is")
+ulAudit()
+  for by in ["urgent", "critical"]
+    val a = ulLog("low", by)
+    assertEq(a.wrongStops.length, 0)
+    assert(not audit.text(a).contains("PROBLEM"), audit.text(a))
+  // any borrower may be stopped
+  assertEq(ulLog("normal", "normal", ",\"borrower\":true").wrongStops.length, 0)
+  for (level, by) in [("low", "normal"), ("normal", "urgent"), ("urgent", "critical")]
+    val a = ulLog(level, by)
+    assert(
+      audit.text(a).contains(s"PROBLEM job 1 was stopped for job 2, which may not stop it: a $level job that started normally, for a $by one (I6)"),
+      audit.text(a)
+    )
+    assert(audit.verdict(a).contains("(1 against the rules)"), audit.verdict(a))
+    assertEq(audit.toJson(a)("disruption")("wrong_stops").asVector.get.length, 1)
+  assert(audit.text(ulLog("low", "urgent", ",\"quick\":true")).contains("may not stop it: a quick job"), "a quick job")
+
+// ---- through a real daemon ----
+
+@test("daemon: an urgent job stops a low job already running, which says for which, and finishes after it")
+ulEndToEnd()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val kept = sleeper(home, "--mem", "2G")
+  val low = submitted(home, "--low", "--mem", "6G", "--", "sh", "-c", "sleep 6; echo low is done")
+  assert(reaches(home, kept, "running") and reaches(home, low, "running"), m(home, "ls").out)
+  assert(not view(home, low).borrower, "it started normally")
+  // a normal job waits for it
+  val normal = submitted(home, "--mem", "5G", "--", "true")
+  assert(within(5000, () -> view(home, normal).why.startsWith("blocked")), view(home, normal).why)
+  assertEq(view(home, low).preemptions, 0)
+  assertEq(m(home, "kill", normal.toString).code, 0)
+  val urgent = submitted(home, "--urgent", "--mem", "7G", "--", "sleep", "4")
+  assert(reaches(home, urgent, "running"), m(home, "ls").out)
+  val stopped = view(home, low)
+  assertEq(stopped.state, "queued")
+  assertEq(stopped.preemptions, 1)
+  assert(within(3000, () -> view(home, low).why.endsWith(s"; preempted for #$urgent")), view(home, low).why)
+  assertEq(view(home, kept).preemptions, 0)
+  assert(reaches(home, low, "ended", 40000), m(home, "ls").out)
+  val (l, u) = (view(home, low), view(home, urgent))
+  assertEq(l.outcome, "exit")
+  assertEq(l.code, 0)
+  assertEq(u.state, "ended")
+  assert(l.startedAt >= u.endedAt and l.endedAt > u.endedAt, "the low job ran again after the urgent one")
+  assert(not l.why.contains("preempted for"), l.why)
+  val report = m(home, "audit").out
+  assert(not report.contains("PROBLEM"), report)

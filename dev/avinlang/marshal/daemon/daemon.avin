@@ -613,6 +613,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     val ofKind = j.resvFrom == learn.FromOwn or j.resvFrom == FromGiven
     j.wellKnown = not j.learnKey.isEmpty and ofKind and learn.wellKnown(learned, j.learnKey)
     j.evictedRanMs = 0
+    j.preemptedBy = 0
     j.peaks = []
     j.cores = -1
     j.known = []
@@ -670,10 +671,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     j.stopWhy = why
     // an eviction is marshal protecting the machine, a kill cause of its own (sampling.avin)
     val cause = if why == learn.Evicted then [("cause", Json.str(CauseProtect))] else []
+    // a preempted job names the job it stops for, by which audit judges the stop
+    val by = if why == learn.Preempted and j.stopBy > 0 then [("by", Json.num(j.stopBy))] else []
     record(
       "stopping",
       j,
-      [("why", Json.str(why))] ++ cause ++ (if grew then [("grew_after_settling", Json.Bool(true))] else [])
+      [("why", Json.str(why))] ++ cause ++ by ++ (if grew then [("grew_after_settling", Json.Bool(true))] else [])
     )
     val home = self.home
     val id = j.id
@@ -764,13 +767,14 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       Ok(_) -> ()
       Err(e) -> eprintln(s"marshal: cannot save what it learned: ${e.message}")
 
-  // Puts job `j`, which marshal stopped itself, back in the queue in its place (same seq), never to
-  // borrow again.
+  // Puts job `j`, which marshal stopped itself, back in the queue in its place (same seq), marked as
+  // stopped before (`sched.reborrows`).
   requeue(j: Job, why: string)
     accrue(j, now(), j.measured)
     // a preempted job names the job whose start preempted it
     val by = if why == learn.Preempted and j.stopBy > 0 then [("by", Json.num(j.stopBy))] else []
     record(why, j, [("learn_key", Json.str(j.learnKey))] ++ runTotals(j) ++ by)
+    j.preemptedBy = j.stopBy
     j.stopBy = 0
     j.state = "queued"
     j.noBorrow = true
@@ -1081,8 +1085,8 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
         Start(id, borrower) -> start(jobs(id), borrower, passedOverBy(queued, id, startedIds.toVector))
         Preempt(id, forJob) ->
           victims(forJob) = victims.getOrElse(forJob, []) ++ [id]
-          stopJob(jobs(id), learn.Preempted, config.preemptGraceMs)
           jobs(id).stopBy = forJob
+          stopJob(jobs(id), learn.Preempted, config.preemptGraceMs)
         Nominate(id, memory) ->
           nominations = nominations.filter(n -> n.id != id) ++ [NominationView(id, memory, victims.getOrElse(id, []))]
           dirty = true
@@ -1264,7 +1268,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
       // a job that would start but waits at its quiet gate says how its wait stands
       val why = if said == "starting" and atGate(j)
         marshal.gateWhy(j.gate, t, j.spec.quietLoad, config.quietSettleMs, quietWaitOf(j.spec))
-      else evictedWhy(j.evictedRanMs, admittedAt(j), said)
+      else preemptedWhy(j.preemptedBy, evictedWhy(j.evictedRanMs, admittedAt(j), said))
       if why != j.why
         val kind = whyKind(why)
         val changed = kind != whyKind(j.why)

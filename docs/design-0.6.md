@@ -44,7 +44,7 @@ clock, and the e2e ones against a real daemon.
   (I7), but it preempts and nominates nothing until it could fit, and a job after it that could fit
   still preempts for itself, so it stalls nothing. Its WHY reads as blocked. Without it, readings
   two seconds apart swung `room₀` by 1–2G about a J at the edge: in each moment it read as unable
-  to fit, a normal job started as a non-borrower, which is never preempted, and took its room (the
+  to fit, a normal job started as a non-borrower, which is never preempted (only a low one may be, I6), and took its room (the
   0.6.15 incident, an urgent 22G train passed over for half an hour). No pass preempts a job it
   started itself. The one wait on something outside marshal that
   holds back the jobs behind it is a `--quiet-load` job at its quiet gate (3.4): it would start, but
@@ -75,7 +75,9 @@ clock, and the e2e ones against a real daemon.
   on them (I6); no start does, and no guess of how long a job has left is made. (The quiet gate's settle
   period and longest wait, 3.4, are the daemon's clock; `decide` sees only whether a job's gate is
   shut.) A quick job (3.3c) is one whose limit marshal enforces, not one expected to be short.
-- **I6 Preemption is minimal, and loses the least work.** Preempting for J kills only borrowers of J,
+- **I6 Preemption is minimal, and loses the least work.** Preempting for J kills only borrowers of J
+  and, where J is urgent or critical, low jobs, whether or not they borrow and whenever they started
+  (`sched.outranks`); a job of another level that started normally is never killed to make room. It kills
   only when their removal makes J fit, and never a victim whose survival would still let J fit. A lower
   level goes before a higher one; within a level the victims are those that lose the least work
   (`stopLoss`, 3.2). A borrower of J's own level that has run at least 5 minutes is spared until J has been
@@ -97,7 +99,8 @@ clock, and the e2e ones against a real daemon.
   with marshal's work gone is taken from the room marshal could free (`roomWithout`), with what the jobs
   already started again this way hold, and it starts only in what is left (`roomBeside`). Where it fits
   but is held back by this, no job of a lower level starts in that pass. A job is preempted at most
-  `MaxStops` (3) times; after that it starts by the same rule as a non-borrower, and under another
+  `MaxStops` (3) times; after that it starts by the same rule as a non-borrower, no urgent job stops it
+  though it is low, and under another
   owner's reservation only beside all of that owner's waiting jobs (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
   Linux with cgroups, and on macOS for every process in the job's tree and recorded groups (5.2).
@@ -182,7 +185,7 @@ clock, and the e2e ones against a real daemon.
 | Mechanism | Proven in | What made it work there | How marshal keeps that property |
 | --- | --- | --- | --- |
 | Priority levels, strict order | Slurm QOS, LSF queue priority, Kubernetes PriorityClass | A small fixed set of classes; class dominates every other factor | Four levels; order is level then seq, nothing else (no age, no fair share) |
-| Preemption by kill and requeue | Borg (prod vs batch bands), Kubernetes scheduler preemption, Slurm `PreemptMode=REQUEUE` | Victims are strictly lower priority, the scheduler picks a minimal victim set, the freed room is held for the preemptor (Kubernetes "nominated node"), killed work is requeued | Victims are borrowers of the waiting job only (decided: narrower than Kubernetes), minimal set, freed room nominated for the waiting job, victims requeued |
+| Preemption by kill and requeue | Borg (prod vs batch bands), Kubernetes scheduler preemption, Slurm `PreemptMode=REQUEUE` | Victims are strictly lower priority, the scheduler picks a minimal victim set, the freed room is held for the preemptor (Kubernetes "nominated node"), killed work is requeued | Victims are borrowers of the waiting job, and low jobs for an urgent or critical one (narrower than Kubernetes), minimal set, freed room nominated for the waiting job, victims requeued |
 | Backfill | Slurm backfill | **Every job has an enforced time limit** and is killed at it, so "it will end before the big job can start" is a promise the scheduler keeps | marshal has no enforced short limit, so it does no time-based backfill. Borrowing is space-based and preemptible, which is safe without any duration |
 | Reservation from history | Borg Autopilot, Kubernetes VPA | Per-job history, a high percentile of peaks plus a margin, an OOM raises the limit at once | Per exact command + directory, max of a short window times a margin, a measured overrun raises it at once (section 4) |
 | Two-layer memory admission | Kubernetes: requests vs allocatable at scheduling, kubelet eviction on `memory.available` | Accounting alone misses what runs outside the scheduler; a live threshold catches it | Reservation accounting plus a live check of free memory and pressure (3.3) |
@@ -233,7 +236,10 @@ Config   { budget (polite applied), memFloor, killFloor, evictInterval, cpuLimit
 ```
 
 `borrower` is recorded at start: true when some eligible job ahead was waiting. R is
-**preemptible by J** iff `R.borrower && J ahead of R && J.eligibleSince < R.startedAt`.
+**preemptible by J** iff R is not quick and either
+`R.borrower && J ahead of R && J.eligibleSince <= R.startedAt`, or J outranks it (`sched.outranks`):
+`R.level = low && J.level >= urgent && R.stops < MaxStops`, whenever R started. The reserving owner's
+jobs may stop more, and other owners' jobs less (3.4).
 `nominated` maps a waiting job to memory held for it from the moment it preempts until it starts.
 The amount held is the waiting job's own reservation, not just its victims' memory. Holding only
 the victims' memory would let a borrower take the remaining slack during the grace, so the job
@@ -307,7 +313,9 @@ spared(R, J) = now - R.startedAt ≥ 5m and now - J.eligibleSince < 30m
 Only the first blocked job in order may preempt in a pass. A later blocked job waits for the next
 pass, so two waiting jobs never kill on one another's behalf.
 
-**The choice of victims.** Level comes first, so a low probe goes before a normal build. Within a level
+**The choice of victims.** Level comes first, so a low probe goes before a normal build: a low job that
+started normally goes before a normal borrower, however long it has run, as low work is what an urgent job
+may stop. Within a level borrowers and low jobs that started normally are weighed alike, and
 the set that throws away the least work goes: the time each has run, 15s for the stop itself (so that
 two jobs just started are not preferred to one), once more for each time it was stopped before, so that
 a job stopped already is the likelier to finish. Taking the newest first, until enough had gone, lost
@@ -394,6 +402,8 @@ waiting job J cannot take that room, so it may wait for one more of the jobs tha
 to end; `roomBeside` keeps J's room beside all such jobs together. A held job's WHY names
 what it waits on: `preempted once; waits while #20167 (rel0201) waits`, or, under a reservation at the bound,
 `preempted 3 times; starts once it fits beside rel0201's 2 waiting jobs (31G)` (WHY kind `preempted`).
+While it waits to run again, the WHY of a preempted job ends with the job it was stopped for, unless it
+names it already: `blocked (needs 4.0G, 2.0G free); preempted for #20167`.
 
 ### 3.2a The soft CPU check
 
@@ -554,9 +564,9 @@ delay, as an enforced time limit does for backfill (section 2).
 - **Against higher levels** the same holds: a quick normal job delays an urgent or critical one by at
   most its limit, once, and no further quick job starts in its room. A quick job never goes ahead of a
   higher level in the order.
-- **No borrower is killed for a job that waits only for quick jobs**: they end sooner than the work
-  a kill throws away could be done again. A quick job that waits may itself preempt a borrower that
-  started after it, as any job may, and leaves the first other job of its level its own turn, so there
+- **No job is killed for a job that waits only for quick jobs**: they end sooner than the work
+  a kill throws away could be done again. A quick job that waits may itself preempt as any job of its level may,
+  and leaves the first other job of its level its own turn, so there
   may be a nomination for each of the two (I3a).
 - **What is not bounded.** Only the first blocked job is promised its room. A job that could merely
   borrow behind a blocked one has no such promise, and quick jobs may take that room first.
@@ -573,13 +583,15 @@ delay, as an enforced time limit does for backfill (section 2).
   more than marshal could free now (at most 34G); job 21 waits until it fits`. The job waits with
   the WHY `cannot fit now (…)`, holding nothing back, until the memory outside marshal falls.
 - **Critical needing the whole machine.** It heads the order. Nothing behind it starts except as a
-  borrower. When the jobs that started before it end, the borrowers are preempted and it starts.
-  Its wait is bounded by the deadlines of the non-borrowers running when it arrived, plus
-  `preempt_grace`.
+  borrower. When the jobs above low that started before it end, the borrowers and the low jobs are
+  preempted and it starts. Its wait is bounded by the deadlines of those jobs, and of the low ones already
+  stopped `MaxStops` times, plus `preempt_grace`.
 - **Two critical jobs.** First come, first served. The second may borrow room the first cannot use
   yet. If the first then needs that room, the second is preempted and starts again as soon as it
   fits beside the first, with `noBorrow` set.
-- **Low jobs.** Low jobs borrow like any level. They are first among preemption victims,
+- **Low jobs.** Low jobs borrow like any level. They are first among preemption victims, and an urgent or
+  critical job that does not fit stops those it needs to, though they started normally and before it was
+  submitted (I6). Each is stopped at most `MaxStops` times (I7), and only where the job then fits. They
   run at nice 19 (Linux: `cpu.weight` 1), and never age into normal. A low job may wait forever on a
   busy machine. That is its meaning, as with Slurm's scavenger QOS.
 - **Reservations (owner, 2026-12-12).** `marshal reserve --owner o --for t` declares a window for
@@ -588,11 +600,13 @@ delay, as an enforced time limit does for backfill (section 2).
   `top`. The reserving owner's jobs then preempt those borrowers as they would any other. So the
   machine stays busy in the gaps between a release's jobs, and a release job waits on another owner's
   job only where that one ran before the window opened, or has been stopped `MaxStops` times already
-  (3.2, I7). Jobs already running when the window opens are not borrowers and finish normally.
+  (3.2, I7). Jobs already running when the window opens are not borrowers and finish normally, but that an
+  urgent or critical job of the owner stops low ones as it does outside a window. Another owner's job stops
+  none of the owner's low jobs.
   A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. Precedent: Slurm reservations, made preemptible rather than
-  exclusive. **Outside a reservation, no job that started normally is ever killed to make room.**
-  Only jobs that began as borrowers are preemptible. The owner does not want work that has taken time on the machine killed (the reason
-  open point 6 is decided no).
+  exclusive. **No job that started normally is killed to make room, but a low one for an urgent or
+  critical job** (open point 6): work that has taken time on the machine is worth keeping, and `--low`
+  is how a job says it may be stopped.
 - **A share reserved (`reserve --mem`, 2026-12-23; `sched/reserve.avin`).** `--mem 20G` keeps 20G of the
   budget, and of the machine's memory, for the owner; the rest is scheduled as though there were no
   reservation. The pass has two parts. First come the owner's jobs that fit together, in their order, in
@@ -600,7 +614,8 @@ delay, as an enforced time limit does for backfill (section 2).
   reservation. Then every other job, the owner's further ones among them, by the plain rules: a share
   job that waits makes no borrower of them and takes no turn. What the share still keeps is charged to
   other owners' jobs (`keptFrom`). One that does not fit in the rest starts in what the owner leaves
-  unused, as a borrower the owner's share jobs may stop. One larger than the whole rest (`pastRest`) can
+  unused, as a borrower the owner's share jobs may stop. Another owner's urgent job stops a low job of the
+  owner only where it then fits beside the room the share gets back (`victimsOn`). One larger than the whole rest (`pastRest`) can
   start only so, and holds back nothing while it waits. A job stopped `MaxStops` times that starts in
   the unused share is not stopped again, so the owner may wait for it, as above. `reserve` given again
   for the same owner changes the reservation in place; without `--mem`, or with the whole budget or
@@ -832,7 +847,10 @@ says, so the daemon logs the numbers it decided by and who caused each end, not 
 - **`waiting`**, written when the WHY's kind changes, carries the members a `started` event carries
   for admission (`budget`, `holds`, `counted` (3.3b), `untouched`, `kept` (3.3a), `nominated`, `available`, `pressure`, `mem_floor`,
   `disk_ok`) beside `why_kind`.
-- **`preempted`** has `by`, the id of the job the pass preempted it for. **`killed`** has `cause`
+- **`preempted`**, and the `stopping` before it (whose `why` is `preempted`), has `by`, the id of the job the
+  pass preempted it for. Audit reports a `stopping` that no rule allows (`may not stop it`, I6; JSON
+  `wrong_stops`): of a quick job, or of one that started normally unless it is low and `by` urgent or
+  critical. **`killed`** has `cause`
   (`kill`: `marshal kill <id>` or `top`; `kill_many`: `--owner`, `--description`, `--all`; `stop_force`:
   `stop --force`; `terminated`: the daemon told to end; `restart`: a stop begun before a restart),
   `was` (the state it was killed in: `queued`, `held`, `waiting`, `running`, `stopping`) and `by_pid`,
@@ -1307,10 +1325,9 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
    step-wise path: a client-side `marshal hosts` that reads each host's read-only `/v1/status` and
    picks one, with the job then submitted there over ssh. That is one queue per machine, chosen by
    the client.
-6. **Should critical preempt low jobs that are not its borrowers?** **Decided no (owner,
-   2026-12-12):** "i don't like the idea of killing off work that has taken time on my mac". Only a
-   job that started as a borrower is ever preempted. A release that must not wait uses `reserve`
-   (3.4).
+6. **Should critical preempt low jobs that are not its borrowers?** **Yes, and so does urgent (owner,
+   2026-12-24)**, losing the least work possible (I6) and each low job at most `MaxStops` times (I7). A
+   job of any other level is preempted only where it started as a borrower.
 7. **Repository identity as "directory" in the key (4.1).** Recommend **yes**. Without it every
    fresh worktree is never-seen and gets the default.
 8. **A cap on concurrent jobs for throughput** (not safety). Recommend **none in 0.6**. Watch
@@ -1364,7 +1381,7 @@ in parallel.
    tests are adapted. Tests: e2e for preemption, eviction under `MARSHAL_TEST_PRESSURE`, restart of
    the new daemon across its own state, I10 (kill the client, the job survives), and a reservation
    (another owner's job runs as a borrower and is preempted by the reserving owner's job; a job
-   running before the window opened is never preempted).
+   above low running before the window opened is never preempted).
 8. **CLI and protocol surface.** Every row of section 8, removed options as unknown options
    (section 9), the `ls`/`status`/`history`/`stats` columns and WHY texts, and rewrites of
    `protocol.md` and the README. Also `marshal kinds [--owner o]`, the "new kind" line on

@@ -242,7 +242,8 @@ marshal's own failures (a bad command line, an unknown job, no daemon) exit 2.
 
 Every job has a level, `critical > urgent > normal > low`. The queue's order is level first, then
 arrival: **first come, first served within a level**. `--critical` is for merge trains and patch
-releases; `--low` for work that may wait (it never ages into normal, and runs at nice 19).
+releases; `--low` for work that may wait (it never ages into normal, and runs at nice 19) and that an
+urgent or critical job may stop.
 
 A job starts when its reservation fits the budget beside what running jobs are counted at
 (their use and the pooled room for the rest of what they hold, above), and the machine's own free
@@ -255,6 +256,10 @@ stopped before). It ends each with SIGTERM to the whole job, SIGKILL after `pree
 back in the queue in its original place. The room is held for the waiting job (`nominated`) so nothing
 else takes it.
 
+**An urgent or critical job that does not fit also stops low jobs**, borrowers or not, whenever they
+started: only where that makes it fit, only as many as it needs, and those that lose the least work. They
+are queued again and run from the start; while one waits its WHY ends `; preempted for #12`.
+
 A borrower that has run for five minutes is left to finish by a job of its own level until that job has
 waited 30 minutes; its WHY then ends `; lets #12 finish until it has waited 30m`. A job of a higher level
 does not wait for that, nor does the reserving owner's job for another owner's.
@@ -262,9 +267,9 @@ does not wait for that, nor does the reserving owner's job for another owner's.
 A preempted job starts again wherever the largest job waiting ahead of it would still have room beside
 it. Where it fits but must wait for that, no job of a lower level starts either.
 
-**A job that started normally is never killed to make room.** Only borrowers are preemptible, and a job
-is preempted at most three times: after that it starts as a job that cannot be, or, under another
-owner's reservation, waits for the window to end. Nothing decides on a guessed duration: only on the
+**A normal, urgent or critical job that started normally is never killed to make room.** Only borrowers
+and low jobs are preemptible, and a job is preempted at most three times: after that it starts as a job
+that cannot be (under another owner's reservation, as [below](#reservations)). Nothing decides on a guessed duration: only on the
 order, the memory, and how long a job has run or waited so far.
 
 **Eviction.** The machine is in danger when its memory pressure is critical, when free memory falls
@@ -337,7 +342,9 @@ marshal run --exclusive --quiet-load auto --owner sysl --kind bench -- ./bench.s
 `marshal reserve --owner o --for t` declares a window for one owner's work, such as a release (at
 most 24h; it ends by itself, or with `unreserve`). While it stands, every job of another owner that
 starts starts as a borrower, so the reserving owner's jobs preempt them when they need the room. The
-machine stays busy between a release's jobs. Jobs already running when the window opens finish normally.
+machine stays busy between a release's jobs. Jobs already running when the window opens finish normally,
+unless they are low and an urgent or critical job of the owner needs their room. Another owner's job
+stops none of the owner's low jobs.
 A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. A job
 stopped three times starts once it fits with the room every waiting job of the owner needs still free,
 and is not stopped again, so an owner's job may wait for it, but no longer than one such job takes.
@@ -350,7 +357,8 @@ marshal reserve --owner rel --for 6h --mem 20G
 
 The owner's jobs that fit in the 20G go first and stop what borrowed it. The rest of the budget is
 shared as if nothing were reserved, by the owner's further jobs too. What the owner leaves unused is lent:
-another owner's job that does not fit in the rest starts there as a borrower. Give `reserve` again to
+another owner's job that does not fit in the rest starts there as a borrower, and an urgent one stops no
+low job of the owner where that would only give the share its room back. Give `reserve` again to
 change the size or the time of a reservation in place; without `--mem` it is for the whole machine.
 `status` and `ls` say which: `reserved for rel, 5h left` or `20G reserved for rel, 5h left`.
 
@@ -367,8 +375,9 @@ why it has not started:
 | `blocked (needs 20G, 12G free); lets #31 finish until it has waited 30m` | it could preempt #31, but #31 has run long and is left to finish until then |
 | `blocked (cpu: 19.2 of 18 cores busy)` | a normal or low job: marshal's running jobs use `cpu_limit` cores; `; #12 not measured yet` names a job counted at the whole limit until it is measured |
 | `behind #12` | a job ahead of it waits and holds it back |
-| `nominated (preempting #31)` | room is held for it while the borrowers it preempted stop |
+| `nominated (preempting #31)` | room is held for it while the jobs it preempted stop |
 | `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
+| `…; preempted for #12` | it ran, and was stopped to make room for #12; what it waits for now comes first |
 | `nominated (after quick #32, at most 2m)` | room is held for it until those [quick jobs](#quick-jobs) end; no other takes it |
 | `both quick slots are taken` | a [quick job](#quick-jobs): as many quick jobs run as may at once; it holds back no other job (`all 3 quick slots are taken` where `quick_slots` is 3) |
 | `preempted 3 times; starts once it fits beside sysl's 2 waiting jobs (31G)` | the machine is reserved for sysl; this job will not be stopped again, so it starts only once those jobs' room stays free beside it |
@@ -384,7 +393,8 @@ why it has not started:
 | `polite: blocked (…)` | it does not fit the polite budget |
 | `starting` | it starts on the next pass |
 
-A running job shows `borrowing` while it may be preempted. `ls --json` and `status --json` print the
+A running job shows `borrowing` where the job it passed may preempt it; a low job may be preempted for an
+urgent or critical one whether it shows that or not. `ls --json` and `status --json` print the
 protocol's own objects (`protocol/protocol.avin` documents every field).
 
 ## Deadlines
@@ -483,7 +493,8 @@ What lets it name a cause, not only an outcome:
   `terminated` end with code 0, which is what `code 0` kills in a log are; audit's `kills` section counts
   them apart. A job evicted to protect the machine says `cause` `protect` on its `stopping` event, and
   the section counts those with the run time they lost (`protect: 3 evicted in danger (jobs 12, 14, 15),
-  1m lost`). A preempted job's event names the job it was preempted for (`by`).
+  1m lost`). A preempted job's event names the job it was preempted for (`by`); audit reports
+  one that job had no right to stop.
 - **Order.** A `started` event lists the jobs it passed over (`passed_over`: id and why-kind of each
   eligible job of a higher level or an earlier submission left queued), so a "fitted" inversion says
   what the daemon thought held that job back.
@@ -503,7 +514,7 @@ marshal: job 4991 amended:
 
 | Option | Not started | Running |
 | --- | --- | --- |
-| `--level <l>` | yes, in its place by arrival | yes: it changes whom it is preempted before; critical is evicted last |
+| `--level <l>` | yes, in its place by arrival | yes: it changes whom it is preempted before (a low job by any urgent one); critical is evicted last |
 | `--deadline <t>`, `--deadline +<t>` | yes | yes, if still ahead of it (a quick job's: at most 2m) |
 | `--quick`, `--quick-anyway` | yes | refused |
 | `--description <text>` | yes | yes |

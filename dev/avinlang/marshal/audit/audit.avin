@@ -108,6 +108,9 @@ data Period(level: string, began: long, ended: long)
 // it (0 where the log does not say).
 data Disruption(id: long, how: string, ts: long, by: long = 0)
 
+// A running job stopped for waiting job `by` that no rule lets that job stop: `what` says why not.
+data WrongStop(id: long, by: long, what: string)
+
 // A job that ended as `killed`: its `cause` (the daemon's: `kill`, `kill_many`, `stop_force`,
 // `terminated`, `restart`; empty from an older log), the pid that asked (0 unknown), the state it was
 // `was` in (`queued`, `held`, `waiting`, `running`, `stopping`; empty from an older log) and its code.
@@ -172,6 +175,7 @@ class Audit(val budget: long, val since: long)
   var reservedMiBs: long = 0
   var usedMiBs: long = 0
   val disruptions = Buffer[Disruption]()
+  val wrongStops = Buffer[WrongStop]()
   // jobs preempted or evicted that had settled and then grown past what they held when they settled
   // (design 3.5): the cost of settling down
   var grewPreempted = 0
@@ -244,10 +248,23 @@ class Audit(val budget: long, val since: long)
       // a daemon restarted while the job was stopping stops it again: the same run, counted once
       if not protections.exists(p -> p.id == id and p.began == began)
         protections += Protection(id, ts, if began > 0 and ts > began then ts - began else 0, began)
+    if name == "stopping" and counted and str(ev, "why") == "preempted" and num(ev, "by") > 0
+      for what in wrongStop(j, live.get(num(ev, "by"))).toList do wrongStops += WrongStop(id, num(ev, "by"), what)
     if name == "stopping" and counted and flag(ev, "grew_after_settling")
       if str(ev, "why") == "preempted" then grewPreempted += 1
       if str(ev, "why") == "evicted" then grewEvicted += 1
     j.state = state
+
+  // Why job `j`, being stopped for waiting job `by`, may not be: it is quick, or it is no borrower and
+  // not a low job stopped for an urgent or critical one (`sched.preemptible`). None where it may be,
+  // or where the log does not show `by`.
+  private wrongStop(j: Track, by: Option[Track]) -> Option[string]
+    if j.quick then return Some("a quick job")
+    if j.borrower then return None
+    by match
+      Some(b) if not (j.level == "low" and (b.level == "urgent" or b.level == "critical")) ->
+        Some(s"a ${j.level} job that started normally, for a ${b.level} one")
+      _ -> None
 
   // Memory the jobs running now (but `j`) hold, by reservation, and how many they are.
   private running(j: Track) -> (long, int)
@@ -656,6 +673,7 @@ text(a: Audit) -> string
   )
   val over = a.overPreempted()
   if over.nonEmpty then out += s"  PROBLEM preempted more than ${sched.MaxStops} times (I7): job ${shown(over)}"
+  for w in a.wrongStops do out += s"  PROBLEM job ${w.id} was stopped for job ${w.by}, which may not stop it: ${w.what} (I6)"
   for d in a.disruptions.take(10)
     out += s"  job ${d.id} ${d.how}" + (if d.by > 0 then s" by job ${d.by}" else "")
   if a.killings.nonEmpty or a.protections.nonEmpty
@@ -694,7 +712,7 @@ verdict(a: Audit) -> string
   val over = a.overPreempted().length
   s"$order; wait p90 ${Levels.map(l -> p90Text(a, l)).mkString(" ")}; sizing ratio p50 ${ratioP50(a)}; disruptions $disruptions" + (
     if over > 0 then s" ($over preempted more than ${sched.MaxStops} times)" else ""
-  )
+  ) + (if a.wrongStops.length > 0 then s" (${a.wrongStops.length} against the rules)" else "")
 
 private optNum(v: Option[long]) -> Json = v.map(n -> Json.num(n)).getOrElse(Json.Null)
 
@@ -790,6 +808,14 @@ toJson(a: Audit) -> Json = Json.obj(
       ("settled_grew_preempted", Json.num(a.grewPreempted)),
       ("settled_grew_evicted", Json.num(a.grewEvicted)),
       ("preempted_over_limit", Json.Arr(a.overPreempted().map(i -> Json.num(i)))),
+      (
+        "wrong_stops",
+        Json.Arr(
+          a.wrongStops.toVector.map(
+            w -> Json.obj(("id", Json.num(w.id)), ("by", Json.num(w.by)), ("what", Json.str(w.what)))
+          )
+        )
+      ),
       (
         "preemptions",
         Json.Arr(
