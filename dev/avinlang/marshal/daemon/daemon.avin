@@ -9,8 +9,12 @@ module dev.avinlang.marshal.daemon
 // on a channel of its own for the reply. Each running job has a thread that waits for its process by
 // pid, and each job being stopped a thread that signals it. A ticker sends `Tick` every `TickMs`: the
 // daemon then checks deadlines and quiet logs, and a thread measures the running jobs' trees and reads
-// the machine's memory (`Measured`). After every message the daemon runs one scheduler pass
-// (`sched.decide`), carries out what it answers, and saves its state.
+// the machine's memory (`Measured`). After the messages that may change something, all that are
+// waiting at once, the daemon runs one scheduler pass (`sched.decide`), carries out what it answers, and
+// saves its state. A request that only reads (`readsOnly`) comes after those and is answered from what
+// stands: it costs no pass and no save, and the status and the listing are made once for all who ask.
+// Nothing on this thread starts a program but a job: it would hold up everything else, and its end is a
+// child's end, which this thread looks into.
 //
 // A client that goes away never touches its job: nothing the daemon does depends on a connection
 // staying open, so `marshal wait <id>` picks a job up again.
@@ -64,7 +68,7 @@ data JobSample(id: long, startedAt: long, bytes: long, cpu: Vector[CpuSample], s
 // What the daemon's thread reads.
 data Message
   // a request, and where its reply goes; `tells` says a `Written` follows once that is written
-  FromClient(request: Request, reply: Channel[Reply], tells: bool = true)
+  FromClient(request: Request, reply: Channel[Answer], tells: bool = true)
   // a child of this process has ended, one or more, and is not reaped yet (`Daemon.reapEnded`)
   ChildEnded
   // job `id`'s process `pid`, not a child of this process, is gone
@@ -93,14 +97,38 @@ data Message
   Written
   Terminate
 
+// A reply on its way to a client: `line` is the line that carries it (`protocol.replyLine`) where it is
+// already made, one line for all who are told the same, and "" where the connection makes it.
+data Answer(reply: Reply, line: string = "")
+
+// Whether `request` changes nothing, so that it needs no pass and no save. Waiting for a job only adds
+// one to be told of its end.
+readsOnly(request: Request) -> bool = request match
+  Wait(_) | Find(_) | Ls | Overview | Hello | Kinds(_) -> true
+  Polite(fraction) -> fraction < 0.0
+  _ -> false
+
+// A reply made for every client that asks while the daemon's state is the one of `revision` and the
+// clock is in second `second`, since the reply tells times to the second.
+data Shared(revision: long, second: long, answer: Answer)
+
 // Who a request's reply goes to. `send` puts it in `outbox`, which the daemon empties once what the
 // request changed is saved (`Daemon.deliver`), so no client hears of what a crash could still undo.
-class Asker(val back: Channel[Reply], val tells: bool, private val outbox: Buffer[(Asker, Reply)])
-  send(reply: Reply)
-    outbox += (self, reply)
+class Asker(val back: Channel[Answer], val tells: bool, private val outbox: Buffer[(Asker, Answer)])
+  send(reply: Reply) = tell(Answer(reply))
+
+  tell(answer: Answer)
+    outbox += (self, answer)
 
 // How often the daemon looks at the time and measures, in milliseconds (the design's 2s).
 val TickMs: long = 2000
+
+// How long the daemon answers requests that only read, in milliseconds, before it looks again whether
+// something else has come: a measurement, a tick or a submission waits for them no longer than this.
+val ReadSliceMs: long = 20
+
+// How long the local time zone is kept before it is read from its file again, in milliseconds.
+val ZoneKeptMs: long = 60000
 
 // How many ended jobs the daemon keeps at hand, and saves.
 val KeptEnded: int = 200
@@ -148,12 +176,27 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   val waiters: MutableMap[long, Buffer[Asker]] = MutableMap[long, Buffer[Asker]]()
   // the replies made and not handed to their connections yet, and how many were handed over and are
   // not written yet
-  val outbox: Buffer[(Asker, Reply)] = Buffer[(Asker, Reply)]()
+  val outbox: Buffer[(Asker, Answer)] = Buffer[(Asker, Answer)]()
   var owed: int = 0
   // while the daemon is about to restart or stop: when it stops waiting for the replies it owes, and
   // the requests that came meanwhile, which it does not carry out
   var owedUntil: Option[time.Duration] = None
   val leftAlone: Buffer[Message] = Buffer[Message]()
+  // the messages taken from `events` and not handled yet: those that may change something, and the
+  // requests that only read, each in the order they came
+  val changes: Deque[Message] = Deque[Message]()
+  val reads: Deque[Message] = Deque[Message]()
+  // counts the times the state may have changed, and the status and listing as last made for a client
+  var revision: long = 0
+  var statusMade: Option[Shared] = None
+  var listingMade: Option[Shared] = None
+  // the local time zone, and when it was read (monotonic, ms)
+  var zoneRead: Option[(long, time.Zone)] = None
+  // how many passes were run, states saved, statuses and listings made and zones read
+  var passes: long = 0
+  var saves: long = 0
+  var made: long = 0
+  var zoneReads: long = 0
   var nextId: long = 1
   var paused: bool = false
   var reservation: Option[SavedReservation] = None
@@ -257,25 +300,59 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
   serve()
     loop
-      val m = events.receive() match
-        Some(x) -> x
-        None -> break
-      handle(m)
-      deliver()
+      if changes.isEmpty and reads.isEmpty
+        events.receive() match
+          Some(m) -> sort(m)
+          None -> break
+      takeWaiting()
+      if changes.nonEmpty then carryOut()
       if finished then break
-      pass()
-      save()
-      deliver()
+      answerReads()
+      // the replies it owed may all be written
       settle()
       if finished then break
+
+  // Puts message `m` where it is handled from. A reply written is only counted.
+  sort(m: Message) = m match
+    Written -> owed -= 1
+    FromClient(request, _, _) if readsOnly(request) -> reads.append(m)
+    _ -> changes.append(m)
+
+  // Takes every message waiting. A client waits for its reply before it asks again, so they are few.
+  takeWaiting()
+    loop
+      events.tryReceive() match
+        Some(m) -> sort(m)
+        None -> break
+
+  // Handles the messages that may change something, all of them, and then runs one pass and saves once,
+  // where any of them is one to run a pass for.
+  carryOut()
+    var due = false
+    while changes.nonEmpty and not finished
+      if handle(changes.removeHead()) then due = true
+    deliver()
+    if finished or not due then return
+    revision += 1
+    pass()
+    save()
+    deliver()
+
+  // Answers requests that only read, those waiting or as many as `ReadSliceMs` allows, at least one.
+  answerReads()
+    val until = time.monotonic() + millis(ReadSliceMs)
+    while reads.nonEmpty
+      _ = handle(reads.removeHead())
+      deliver()
+      if time.monotonic() >= until then break
 
   // Saves what the replies made tell of, and hands each to its connection to write.
   deliver()
     if outbox.isEmpty then return
     save()
-    for (asker, reply) in outbox
+    for (asker, answer) in outbox
       if asker.tells then owed += 1
-      asker.back.send(reply)
+      asker.back.send(answer)
     outbox.clear()
 
   // Whether the daemon has agreed to restart or stop, and does so once the replies it owes are written.
@@ -297,36 +374,40 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     for m in leftAlone do events.send(m)
     leftAlone.clear()
 
-  handle(m: Message) = m match
-    FromClient(_, _, _) if ending() -> leftAlone += m
-    FromClient(request, reply, tells) -> answer(request, Asker(reply, tells, outbox))
-    ChildEnded -> reapEnded()
-    Gone(id, pid) -> exited(id, pid, None)
-    LeftRunning(id, pid, found) -> for j in sweeping(id, pid).toList do leftRunning(j, found)
-    Swept(id, pid, left) -> for j in sweeping(id, pid).toList do swept(j, left)
-    Tick ->
-      reapEnded()
-      tick()
-    Measured(at, samples, r, disk, outside, load, ticks) ->
-      measured(at, samples, r, disk)
-      machine = machine.sampled(ticks)
-      measuredLoad(at, load)
-      measuredOutside(at, outside)
-      tidyProcesses()
-    Written -> owed -= 1
-    Terminate ->
-      // a TERM, or the tests' watched process gone: nothing of marshal's is left running
-      stopHow = "terminated"
-      for j in jobs.values.toVector
-        if alive(j.state) and j.exitedAt > 0
-          // its command has ended: it keeps that ending
-          j.reach().signal(signal.Kill)
-          if j.stopWhy.isEmpty then concluded(j) else finish(j, learn.Killed, 0)
-        elif alive(j.state)
-          j.reach().signal(signal.Kill)
-          markKill(j, CauseTerminated, 0)
-          finish(j, learn.Killed, 0)
-      leave()
+  // Handles message `m`; whether a pass is to follow. The end of a child that is no job's (a program a
+  // measurement ran) changes nothing.
+  handle(m: Message) -> bool
+    m match
+      FromClient(_, _, _) if ending() -> leftAlone += m
+      FromClient(request, reply, tells) -> answer(request, Asker(reply, tells, outbox))
+      ChildEnded -> return reapEnded()
+      Gone(id, pid) -> exited(id, pid, None)
+      LeftRunning(id, pid, found) -> for j in sweeping(id, pid).toList do leftRunning(j, found)
+      Swept(id, pid, left) -> for j in sweeping(id, pid).toList do swept(j, left)
+      Tick ->
+        _ = reapEnded()
+        tick()
+      Measured(at, samples, r, disk, outside, load, ticks) ->
+        measured(at, samples, r, disk)
+        machine = machine.sampled(ticks)
+        measuredLoad(at, load)
+        measuredOutside(at, outside)
+        tidyProcesses()
+      Written -> owed -= 1
+      Terminate ->
+        // a TERM, or the tests' watched process gone: nothing of marshal's is left running
+        stopHow = "terminated"
+        for j in jobs.values.toVector
+          if alive(j.state) and j.exitedAt > 0
+            // its command has ended: it keeps that ending
+            j.reach().signal(signal.Kill)
+            if j.stopWhy.isEmpty then concluded(j) else finish(j, learn.Killed, 0)
+          elif alive(j.state)
+            j.reach().signal(signal.Kill)
+            markKill(j, CauseTerminated, 0)
+            finish(j, learn.Killed, 0)
+        leave()
+    true
 
   // ---- requests ----
 
@@ -343,8 +424,12 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
             b += reply
             waiters(id) = b
     Find(id) -> reply.send(jobs.get(id).map(j -> Found(view(j))).getOrElse(Failed(s"no job $id")))
-    Ls -> reply.send(Listing(listed(), status()))
-    Overview -> reply.send(Status(status()))
+    Ls ->
+      listingMade = Some(shared(listingMade, () -> Listing(listed(), status())))
+      reply.tell(listingMade.get.answer)
+    Overview ->
+      statusMade = Some(shared(statusMade, () -> Status(status())))
+      reply.tell(statusMade.get.answer)
     Kill(id, by) -> jobs.get(id) match
       None -> reply.send(Failed(s"no job $id"))
       Some(j) ->
@@ -456,6 +541,25 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     Rerun(id, anyway, key) -> reply.send(madeBy(key).getOrElse(rerunJob(self, id, anyway, key)))
     Polite(fraction) -> reply.send(setPolite(self, fraction))
     Kinds(owner) -> reply.send(Done(ledger.kindsText(learned, owner, settings())))
+
+  // `last` where it still tells how things stand, else what `make` answers, to be told to every client that
+  // asks until something changes or the second is over.
+  shared(last: Option[Shared], make: () -> Reply) -> Shared
+    val second = now() / 1000
+    for x in last.toList do if x.revision == revision and x.second == second then return x
+    made += 1
+    val reply = make()
+    Shared(revision, second, Answer(reply, protocol.replyLine(reply)))
+
+  // The local time zone, read again once it is `ZoneKeptMs` old: the budget in force hangs on it, and is
+  // asked for many times in a pass.
+  localZone() -> time.Zone
+    val t = time.monotonic().toMillis
+    for (at, zone) in zoneRead.toList do if t - at < ZoneKeptMs then return zone
+    zoneReads += 1
+    val zone = time.localZone()
+    zoneRead = Some((t, zone))
+    zone
 
   // Job `j` as a client sees it, its ETA counting down from what its kind has learned.
   view(j: Job) -> JobView = viewOf(j, learn.typicalMs(learned, j.learnKey))
@@ -698,10 +802,15 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   // Reaps every job's process that has ended, and records each end. Only the daemon's thread does this,
   // the thread that saves the state and restarts the daemon, so an exit status is never read and then
   // lost to a restart: one not read yet is still there for the next image, which has the same children.
-  reapEnded()
+  // Answers whether any had ended.
+  reapEnded() -> bool
+    var any = false
     for j in jobs.values.toVector
       if alive(j.state) and j.pid > 0
-        for status in process.tryWaitPid(j.pid).ok.flatten.toList do exited(j.id, j.pid, Some(status))
+        for status in process.tryWaitPid(j.pid).ok.flatten.toList
+          exited(j.id, j.pid, Some(status))
+          any = true
+    any
 
   // A thread that watches job `j`'s process, which is not this one's child (taken over after a crash),
   // until it is gone. Its number is not held for it, so it is known by when it was started as well.
@@ -1182,6 +1291,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
     )
 
   pass()
+    passes += 1
     settleWaiting()
     lookAtTakeSlot()
     val t = now()
@@ -1559,6 +1669,7 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
   save()
     if not dirty then return
     dirty = false
+    saves += 1
     val state = SavedState(
       reportedVersion(),
       process.pid(),
@@ -1705,9 +1816,9 @@ class Daemon(val home: string, val config: Config, val events: Channel[Message])
 
 // The daemon's reply to `request`, asked as a client asks it; None where the daemon has stopped.
 asked(events: Channel[Message], request: Request) -> Option[Reply]
-  val back = Channel[Reply](1)
+  val back = Channel[Answer](1)
   events.send(FromClient(request, back, false))
-  back.receive()
+  back.receive().map(a -> a.reply)
 
 // For the tests: `$MARSHAL_TEST_REPLY_DELAY_MS` holds back the writing of a submission's reply that long.
 private delayReply(reply: Reply) = reply match
@@ -1724,14 +1835,15 @@ connection(conn: UnixStream, events: Channel[Message])
       Ok(Some(l)) -> l
       _ -> break
     val request = protocol.requestOf(line)
-    val reply = request match
+    val answer = request match
       Ok(r) ->
-        val back = Channel[Reply]()
+        val back = Channel[Answer]()
         events.send(FromClient(r, back))
-        back.receive().getOrElse(Failed("the daemon has stopped"))
-      Err(e) -> Failed(s"not a request: $e")
-    delayReply(reply)
-    val wrote = conn.writeText(protocol.replyLine(reply) + "\n")
+        back.receive().getOrElse(Answer(Failed("the daemon has stopped")))
+      Err(e) -> Answer(Failed(s"not a request: $e"))
+    delayReply(answer.reply)
+    val text = if answer.line.nonEmpty then answer.line else protocol.replyLine(answer.reply)
+    val wrote = conn.writeText(text + "\n")
     if request.isOk then events.send(Written)
     if wrote.isErr then break
   val _ = conn.close()

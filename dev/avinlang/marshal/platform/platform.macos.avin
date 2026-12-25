@@ -7,6 +7,7 @@ import avin.c.{Errno, ESRCH, EPERM}
 import avin.fs
 import avin.io
 import avin.io.IoError
+import avin.process
 import avin.process.Command
 
 @c(const: "RUSAGE_INFO_V2")
@@ -80,19 +81,32 @@ private readProcessCpu(pid: long) -> Result[(long, long), Errno]
       Ok((own, reaped))
     Err(e) -> Err(e)
 
-// Whether `pid` has ended and waits to be reaped: `ps` writes a `Z` first in the state of such a
-// process.
-private readIsZombie(pid: long) -> bool =
-  pid > 0 and Command("ps", "-o", "stat=", "-p", pid.toString).output().getOrElse("").trim.startsWith("Z")
+@c(const: "PROC_PIDT_SHORTBSDINFO")
+private val shortBsdInfo: int
 
-// The pids of the ended processes whose parent is `parent`.
+// The state of a process that has ended and waits to be reaped (`p_stat`).
+@c(const: "SZOMB")
+private val zombieState: int
+
+// The `uint32_t`s of `struct proc_bsdshortinfo`, and the one that is the process's state: after its
+// number, its parent's and its group's.
+private val shortInfoWords = 16
+private val stateAt = 3
+
+@c("int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, length(buffer) int buffersize)")
+private pidInfo(pid: int, flavor: int, arg: long, into: Array[int]) -> int
+
+// Whether `pid` has ended and waits to be reaped, as the kernel says: no program is started for it,
+// since the daemon asks at every pass. An `arg` of 1 has `proc_pidinfo` answer for an ended process too;
+// this flavor is answered for any user's process.
+private readIsZombie(pid: long) -> bool
+  if pid <= 0 or pid > long(int.MaxValue) then return false
+  val info = Array.fill(shortInfoWords, 0)
+  pidInfo(int(pid), shortBsdInfo, 1, info) > stateAt * 4 and info(stateAt) == zombieState
+
+// The pids of the ended processes whose parent is `parent`; the system lists a child until it is reaped.
 private listZombieChildren(parent: long) -> Vector[long] =
-  Command("ps", "-A", "-o", "pid=,ppid=,stat=").output().getOrElse("").split("\n").flatMap(
-    line ->
-      val f = line.trim.split(" ").filter(w -> w.nonEmpty)
-      if f.length >= 3 and f(1).toLongOption == Some(parent) and f(2).startsWith("Z") then f(0).toLongOption.toList
-      else []
-  ).toVector
+  process.children(parent).getOrElse([]).filter(pid -> readIsZombie(pid))
 
 @c(const: "HOST_CPU_LOAD_INFO")
 private val hostCpuLoadInfo: int

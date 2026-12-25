@@ -1,0 +1,139 @@
+module tests
+
+// What a request costs the daemon, counted on a daemon served by the test itself: the passes it runs,
+// the times it saves its state and how often it makes the status, with clients on threads of their own.
+import avin.fs
+import avin.threads
+import avin.threads.{Channel, spawn}
+import avin.time
+import avin.time.millis
+import dev.avinlang.marshal
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.protocol.{Reply, Request, Spec, StatusView}
+
+private val chG: long = 1073741824
+
+// A daemon of a new home, with nothing left to save, and that home.
+private chDaemon(events: Channel[daemon.Message], paused: bool = true) -> daemon.Daemon
+  val home = fs.createTempDir("marshal-ch-").ok.get
+  fs.createDirAll(home + "/jobs").ok.get
+  val d = daemon.Daemon(home, marshal.Config(64 * chG), events)
+  d.slots = None
+  d.paused = paused
+  d.save()
+  d
+
+private chSubmit() -> Request = Request.Submit(Spec(["true"], "/tmp"), "")
+
+private chStatus(events: Channel[daemon.Message]) -> StatusView = daemon.asked(events, Request.Overview) match
+  Some(Reply.Status(s)) -> s
+  other -> fail(s"no status: $other")
+
+@test("cheap: 50 clients asking in a loop run no pass, save nothing, and share the statuses made")
+readsCostNothing()
+  val events = Channel[daemon.Message]()
+  val d = chDaemon(events)
+  defer fs.removeDirAll(d.home)
+  val (passes, saves) = (d.passes, d.saves)
+  val clients = 50
+  val each = 40
+  spawn(() ->
+    threads.scope(s ->
+      for c in 0 ..< clients
+        _ = s.spawn(() ->
+          for i in 0 ..< each
+            val request = (c + i) rem 5 match
+              0 -> Request.Ls
+              1 -> Request.Find(1)
+              2 -> Request.Hello
+              3 -> Request.Polite(-1.0)
+              _ -> Request.Overview
+            assert(daemon.asked(events, request).isDefined))
+    )
+    events.send(daemon.Terminate))
+  val began = time.monotonic()
+  d.serve()
+  val seconds = (time.monotonic() - began).toMillis / 1000 + 2
+  assertEq(d.passes, passes)
+  // the daemon's end saves what it leaves
+  assert(d.saves <= saves + 1, s"${d.saves - saves} saves")
+  assert(d.made <= 2 * seconds, s"${d.made} statuses and listings made in at most $seconds s")
+  assert(d.zoneReads <= 1 + seconds / 60, s"the zone was read ${d.zoneReads} times")
+
+@test("cheap: what changes something goes ahead of the requests that only read, and many of them cost one pass")
+changesGoFirst()
+  val events = Channel[daemon.Message]()
+  val d = chDaemon(events)
+  defer fs.removeDirAll(d.home)
+  val replies = Channel[daemon.Answer]()
+  for _ in 0 ..< 200 do events.send(daemon.FromClient(Request.Overview, replies, false))
+  val submitted = Channel[daemon.Answer]()
+  for _ in 0 ..< 10 do events.send(daemon.FromClient(chSubmit(), submitted, false))
+  events.send(daemon.Measured(1, [], marshal.Unread, 4096))
+  val seen = Channel[Vector[(int, long)]](1)
+  spawn(() ->
+    val all = Buffer[(int, long)]()
+    for _ in 0 ..< 200
+      replies.receive().get.reply match
+        Reply.Status(s) -> all += (s.queued, s.diskFree)
+        other -> fail(s"no status: $other")
+    seen.send(all.toVector)
+    events.send(daemon.Terminate))
+  d.serve()
+  // the first status told already counts the jobs submitted after it was asked for, and the measurement
+  assertEq(seen.receive().get.distinct, [(10, long(4096))])
+  // one pass for the eleven, none for the statuses
+  assertEq(d.passes, long(1))
+
+@test("cheap: a status asked for right after a submission shows the job, one made in the same second or not")
+statusAfterSubmit()
+  val events = Channel[daemon.Message]()
+  val d = chDaemon(events)
+  defer fs.removeDirAll(d.home)
+  val seen = Channel[Vector[int]](1)
+  spawn(() ->
+    val counts = Buffer[int]()
+    for _ in 0 ..< 5
+      counts += chStatus(events).queued
+      assert(daemon.asked(events, chSubmit()).isDefined)
+    counts += chStatus(events).queued
+    seen.send(counts.toVector)
+    events.send(daemon.Terminate))
+  d.serve()
+  assertEq(seen.receive().get, [0, 1, 2, 3, 4, 5])
+  assertEq(d.passes, long(5))
+
+@test("cheap: a child's end that is no job's runs no pass; a tick and a submission each do")
+strayChildEndIsNoPass()
+  val events = Channel[daemon.Message]()
+  val d = chDaemon(events)
+  defer fs.removeDirAll(d.home)
+  d.measuring = true
+  spawn(() ->
+    for _ in 0 ..< 20
+      events.send(daemon.ChildEnded)
+      _ = chStatus(events)
+    events.send(daemon.Tick)
+    _ = chStatus(events)
+    _ = daemon.asked(events, chSubmit())
+    events.send(daemon.Terminate))
+  d.serve()
+  assertEq(d.passes, long(2))
+
+@test("cheap: a request that may change something is no reading one, whatever it asks")
+whichOnlyRead()
+  for r in [Request.Ls, Request.Overview, Request.Hello, Request.Find(1), Request.Wait(1), Request.Kinds("a"), Request.Polite(-1.0)]
+    assert(daemon.readsOnly(r), s"$r")
+  for r in [
+    chSubmit(),
+    Request.Polite(0.0),
+    Request.Polite(0.5),
+    Request.Hold(1),
+    Request.Release(1),
+    Request.Pause,
+    Request.Resume,
+    Request.Unreserve,
+    Request.Kill(1, 0),
+    Request.Stop(false, false)
+  ]
+    assert(not daemon.readsOnly(r), s"$r")

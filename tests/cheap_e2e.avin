@@ -1,0 +1,106 @@
+module tests
+
+// What the daemon does while it is asked, end to end: the programs it starts, counted by a stand-in
+// for `ps` on its PATH that notes each call before it answers.
+import avin.fs
+import avin.net.UnixStream
+import avin.process
+import avin.process.{Command, ExitStatus}
+import avin.threads
+import avin.threads.{Atomic, spawn}
+import avin.time
+import avin.time.millis
+import dev.avinlang.marshal.protocol
+import dev.avinlang.marshal.protocol.{Reply, Request}
+
+// The one listing of the machine's processes a measurement makes, as the stand-in notes it.
+private val Listing: string = "-A -o pid=,ppid=,pgid=,time="
+
+private val NotingPs: string = """
+#!/bin/sh
+echo "$*" >> "$(dirname "$0")/ps.calls"
+exec /bin/ps "$@"
+"""
+
+// The calls of `ps` noted in `home` so far.
+private psCalls(home: string) -> Vector[string] =
+  fs.readText(home + "/bin/ps.calls").getOrElse("").lines.filter(l -> l.nonEmpty).toVector
+
+// A home whose daemon, started here, shares `tsSlots(home)` and finds the noting `ps` first.
+private notingHome() -> string
+  val home = newHome(SmallConfig)
+  fs.createDirAll(tsSlots(home) + "/slot-units").ok.get
+  fs.createDirAll(tsSlots(home) + "/slot-waiting").ok.get
+  fs.createDirAll(home + "/bin").ok.get
+  fs.writeText(home + "/bin/ps", NotingPs.trim + "\n").ok.get
+  assertEq(Command("chmod", "+x", home + "/bin/ps").run().ok, Some(ExitStatus.Exited(0)))
+  val env = [
+    ("MARSHAL_TEST_SAMPLE_MS", "1"),
+    ("MARSHAL_TAKE_SLOT_DIR", tsSlots(home)),
+    ("PATH", home + "/bin:" + process.env("PATH").getOrElse("/usr/bin:/bin"))
+  ]
+  assertEq(mWith(home, env, "status").code, 0)
+  home
+
+// `clients` connections to `home`'s daemon, each asking for the status again as soon as it is told,
+// for `ms`; how many answers came.
+private askedFor(home: string, clients: int, ms: long) -> int
+  val answers = Atomic[int](0)
+  val until = time.monotonic() + millis(ms)
+  threads.scope(s ->
+    for _ in 0 ..< clients
+      _ = s.spawn(() ->
+        val c = UnixStream.connect(home + "/sock").ok.get
+        while time.monotonic() < until
+          c.writeText(protocol.requestLine(Request.Overview) + "\n").ok.get
+          if c.readLine().ok.flatten.isDefined then _ = answers.add(1)
+        val _ = c.close())
+  )
+  answers.load()
+
+@test("cheap: while a critical job holds land.lock and take-slot runs wait, asking the daemon starts no program")
+criticalJobStartsNoPrograms()
+  val home = notingHome()
+  defer cleanUp(home)
+  val waiter = tsProcess()
+  defer tsStop(waiter)
+  fs.writeText(tsSlots(home) + s"/slot-waiting/1700000000.000000-$waiter", "1\n").ok.get
+  val id = sleeper(home, "--critical", "--mem", "1G")
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  assertEq(tsLanding(home), view(home, id).pid.toString)
+  val before = psCalls(home).length
+  val began = time.monotonic()
+  val answers = askedFor(home, 3, 6000)
+  val took = (time.monotonic() - began).toMillis
+  val calls = psCalls(home).drop(before)
+  assert(answers > 0, "the daemon answers")
+  assertEq(calls.filter(c -> c != Listing), [])
+  // one listing a tick, however slow the machine
+  assert(long(calls.length) <= took / 2000 + 2, s"${calls.length} listings in $took ms")
+  assertEq(tsLanding(home), view(home, id).pid.toString)
+
+@test("cheap: under 50 clients that ask without end the machine is measured as before, and a submission is taken at once")
+floodDelaysNothing()
+  val home = notingHome()
+  defer cleanUp(home)
+  val waiter = tsProcess()
+  defer tsStop(waiter)
+  fs.writeText(tsSlots(home) + s"/slot-waiting/1700000000.000000-$waiter", "1\n").ok.get
+  val id = sleeper(home, "--critical", "--mem", "1G")
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  // every measurement writes a `sample`
+  val samples = () -> events(home).count(e -> e("event").asString == Some("sample"))
+  val before = samples()
+  val began = time.monotonic()
+  var submitMs: long = 0
+  threads.scope(s ->
+    _ = s.spawn(() -> askedFor(home, 50, 10000))
+    threads.sleep(millis(2000))
+    val asked = time.monotonic()
+    _ = sleeper(home, "--mem", "1G")
+    submitMs = (time.monotonic() - asked).toMillis)
+  val took = (time.monotonic() - began).toMillis
+  // a measurement every tick of 2 s; half of them leaves room for a loaded machine
+  val taken = samples() - before
+  assert(long(taken) >= took / 4000, s"$taken measurements in $took ms")
+  assert(submitMs < 5000, s"a submission took $submitMs ms")
