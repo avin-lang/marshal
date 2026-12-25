@@ -135,8 +135,27 @@ class Job(
 sampledNow(j: Job, startedAt: long) -> bool = alive(j.state) and j.startedAt == startedAt
 
 // An owner reservation: for whom, opened at `since`, standing until `until` (wall clock), and the bytes
-// of the budget it is for, 0 for the whole machine.
-data SavedReservation(owner: string, since: long, until: long, mem: long = 0) derives JsonEncoder, JsonDecoder
+// of the budget it is for, 0 for the whole machine; `alone` where no other owner's job starts meanwhile.
+data SavedReservation(
+    owner: string,
+    since: long,
+    until: long,
+    mem: long = 0,
+    alone: bool = false,
+) derives JsonEncoder, JsonDecoder
+
+// Reservation `v` as the scheduler takes it.
+schedReservation(v: SavedReservation) -> sched.Reservation =
+  sched.Reservation(v.owner, v.since, v.mem, v.alone)
+
+// What job `j` waits for at `now` where `reservation` keeps it from starting (`sched.barred`); empty
+// where it does not.
+aloneWhy(j: sched.Job, reservation: Option[SavedReservation], now: long) -> string =
+  reservation.filter(v -> sched.barred(j, Some(schedReservation(v)))).map(v ->
+    marshal.aloneText(v.owner, v.until - now)).getOrElse("")
+
+// The `whyKind` of a job that waits for a reservation for another owner alone to end (`aloneWhy`).
+val ReservedKind: string = "reserved"
 
 // What the daemon saves after every change, and reads when it starts: the pid of the process that
 // wrote it, the next job's id, whether the queue is paused, the reservation standing, the instant
@@ -497,12 +516,13 @@ slotWhy(running: Vector[sched.Running], cfg: sched.Config) -> string
 // marshal could free), `preempted` (a job stopped before, held back as a borrower: `sched.reborrows`),
 // `behind higher`, `polite`, `memory` (what running jobs hold),
 // `machine` (the live reading), `cpu` (the soft CPU check), `quick slots` (`slotWhy`), `quiet` (waiting
-// for quiet, `--quiet-load`) or `starting`.
+// for quiet, `--quiet-load`), `reserved` (the machine is another owner's alone, `aloneWhy`) or `starting`.
 whyKind(why: string) -> string
   if why.isEmpty then return ""
   if why contains "quick slot" then return QuickSlotsKind
   val kinds = [
     ("held", "held"),
+    (marshal.AloneStart, ReservedKind),
     ("after #", "after"),
     ("queue paused", "paused"),
     ("pressure", "pressure"),
@@ -597,7 +617,8 @@ ownerWaitsText(owner: string, n: int, bytes: long) -> string
 // (`ownerWaitsText`; empty where it does not). Beside a share reserved, `kept` is the room it keeps from
 // the job for the owner `keptFor` (`sched.keptFrom`), and `past` the reservation where the job is larger
 // than all it leaves (`sched.pastRest`). `slots` is what a quick job that waits for a slot says
-// (`slotWhy`; empty where it does not).
+// (`slotWhy`; empty where it does not), and `alone` what one that a reservation for another owner alone
+// keeps from starting says (`aloneWhy`; empty where none does), ahead of all that is judged by room.
 whyOf(
     j: sched.Job,
     state: string,
@@ -618,11 +639,13 @@ whyOf(
     kept: long = 0,
     keptFor: string = "",
     past: Option[sched.Reservation] = None,
-    slots: string = ""
+    slots: string = "",
+    alone: string = "",
 ) -> string
   if state == "held" then return "held"
   for id in firstAfter.toList do return s"after #$id"
   if paused then return "queue paused"
+  if alone.nonEmpty then return alone
   if reading.pressure == sched.PressureWarn then return "pressure (warn)"
   if reading.pressure == sched.PressureCritical then return "pressure (critical)"
   if not reading.diskOk then return "disk low"

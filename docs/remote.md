@@ -63,7 +63,7 @@ On `/v1/status`:
   kept for the rest of what they hold.
 - `held_bytes` is what running jobs hold: each job's reservation or its measured memory, whichever
   is larger.
-- `reservation` is the owner reservation standing, `{"owner", "until", "left_s", "mem_bytes"}`, or `null`; `mem_bytes` is the share of the budget it is for, `null` for the whole machine.
+- `reservation` is the owner reservation standing, `{"owner", "until", "left_s", "mem_bytes", "alone"}`, or `null`; `mem_bytes` is the share of the budget it is for, `null` for the whole machine, and `alone` is true where no other owner's job starts while it stands (`reserve --alone`).
 
 A `Job` is `{"id", "level", "state", "owner", "kind", "description", "dir", "why", "resv_bytes",
 "resv_from", "measured_bytes", "peak_bytes", "borrower", "preempted", "preemptions", "evictions",

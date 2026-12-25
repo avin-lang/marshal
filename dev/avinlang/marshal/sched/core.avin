@@ -58,6 +58,7 @@ module dev.avinlang.marshal.sched
 //   Under another owner's reservation it then needs the room of all that owner's waiting jobs beside it,
 //   but those of a lower level than its own.
 // - A reservation (`Reservation`) is for the whole machine or for a share of the budget (reserve.avin).
+//   While one for its owner alone stands, no job of another owner starts (`barred`).
 // - An exclusive job is charged the whole budget and starts only when nothing runs; while it runs
 //   nothing starts.
 // - A job whose quiet gate is shut (`quietGate`, `--quiet-load`) does not start where it would fit:
@@ -232,8 +233,9 @@ val PoolPercent: long = 50
 // machine. While one for the whole machine stands, the owner's eligible jobs are taken first, every
 // job of another owner starts only as a borrower, and a borrower of another owner that started inside
 // the window is preemptible by any job of the owner of its level or a higher one. A job that was running when the window opened is
-// not touched by it. What one for a share does is in reserve.avin.
-data Reservation(owner: string, since: long, mem: long = 0)
+// not touched by it. What one for a share does is in reserve.avin. While one that is for its owner `alone`
+// (`--alone`) stands, no job of another owner starts at all (`barred`); it is always for the whole machine.
+data Reservation(owner: string, since: long, mem: long = 0, alone: bool = false)
 
 // Memory freed for waiting job `id` by preemption, held for it until it starts.
 data Nomination(id: long, memory: long)
@@ -825,6 +827,9 @@ private coverOf(ordered: Vector[Running], need: long) -> Vector[Running]
 // it. Under one for a share of the budget that is so of the jobs and the room of the share alone, and
 // the rest is scheduled as though it did not stand (reserve.avin). In one or out of one, the only job that
 // started normally and may be preempted is a low one, for an urgent or critical job (`outranks`).
+// Under one for its owner alone the pass goes as if no other owner's job waited (`barred`): none starts,
+// is given room or holds back a job of the owner, whatever its level, and one that had room nominated
+// loses it.
 //
 // Every pass prunes the nominations, so no path can leave one standing (the daemon's own drops,
 // when a job starts or ends, only come sooner): the
@@ -851,7 +856,7 @@ decide(
     reservation: Option[Reservation] = None
 ) -> Vector[Action]
   val out = Buffer[Action]()
-  val open = withSlots(jobs, running, cfg)
+  val open = withSlots(jobs.filter(j -> not barred(j, reservation)), running, cfg)
   val waiting = open.filter(j -> eligible(j) and not j.outside).map(j -> j.id)
   for n in nominated
     if not waiting.contains(n.id) then out += Unnominate(n.id)

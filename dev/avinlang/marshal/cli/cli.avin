@@ -51,8 +51,8 @@ val Commands: Vector[(string, string)] = [
   ("pause", "holds the whole queue: running jobs go on, nothing new starts"),
   ("resume", "releases the queue"),
   (
-    "reserve --owner <o> --for <t> [--mem <size>]",
-    "for a release: while it stands, other owners' jobs start only as borrowers, which the owner's jobs of the same or a higher level preempt; at most 24h. --mem reserves only that much, and the rest is shared as usual. Given again, it changes the reservation"
+    "reserve --owner <o> --for <t> [--mem <size> | --alone]",
+    "for a release: while it stands, other owners' jobs start only as borrowers, which the owner's jobs of the same or a higher level preempt; at most 24h. --mem reserves only that much, and the rest is shared as usual. --alone reserves the whole machine for that owner alone: no other owner's job starts until it ends, of any level or --quick; each keeps its place, and those running go on. Given again, it changes the reservation"
   ),
   ("unreserve", "ends the reservation"),
   ("tail <id> [-f] [-n <lines>]", "the job's log; -f follows it until the job ends"),
@@ -552,8 +552,9 @@ list(args: Vector[string]) -> int
     return 0
   for r in st.reservation.toList
     println(
-      s"${marshal.reservedText(r.owner, r.mem)}, ${marshal.formatMillis(r.leftMs)} left: " + (
-        if r.mem <= 0 then "other owners' jobs start as borrowers"
+      s"${marshal.reservedText(r.owner, r.mem, r.alone)}, ${marshal.formatMillis(r.leftMs)} left: " + (
+        if r.alone then "no other owner's job starts"
+        elif r.mem <= 0 then "other owners' jobs start as borrowers"
         else s"other owners' jobs run in the rest, and borrow what ${r.owner} leaves unused"
       )
     )
@@ -651,7 +652,8 @@ statusText(s: StatusView) -> string
     lines += s"nominated: ${size(n.memory)} for #${n.id}" + (
       if n.victims.isEmpty then "" else s", preempting ${n.victims.map(v -> s"#$v").mkString(", ")}"
     )
-  for r in s.reservation.toList do lines += s"${marshal.reservedText(r.owner, r.mem)}, ${marshal.formatMillis(r.leftMs)} left"
+  for r in s.reservation.toList
+    lines += s"${marshal.reservedText(r.owner, r.mem, r.alone)}, ${marshal.formatMillis(r.leftMs)} left"
   for t in s.takeSlot.toList do lines += takeSlotLine(t)
   lines.mkString("\n")
 
@@ -725,10 +727,12 @@ reserve(args: Vector[string]) -> int
   var owner = ""
   var forMs: long = 0
   var mem: long = 0
+  var alone = false
   var i = 0
   while i < args.length
     val word = args(i)
     word match
+      "--alone" -> alone = true
       "--owner" | "--for" | "--mem" ->
         if i + 1 >= args.length then return complain(s"marshal: $word needs a value")
         val v = args(i + 1)
@@ -747,8 +751,10 @@ reserve(args: Vector[string]) -> int
         i += 1
       _ -> return complain(unknownOption(word))
     i += 1
-  if owner.isEmpty or forMs <= 0 then return complain("marshal: reserve --owner <name> --for <t> [--mem <size>]")
-  simple(Request.Reserve(owner, forMs, mem))
+  if owner.isEmpty or forMs <= 0
+    return complain("marshal: reserve --owner <name> --for <t> [--mem <size> | --alone]")
+  if alone and mem > 0 then return complain(s"marshal: ${protocol.AloneTakesNoMem}")
+  simple(Request.Reserve(owner, forMs, mem, alone))
 
 // A request whose reply is printed: what it says when done (as a listing where `listing`), its
 // refusal otherwise.

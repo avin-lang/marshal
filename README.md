@@ -190,7 +190,7 @@ and exits 2. A removed or unknown option or command exits 2 with a pointer to `m
 | `kill <id>` / `kill --owner o` / `--description text` / `--all` `[--include-critical]` | ends a job's whole process tree, or every job selected; critical jobs only with `--include-critical` |
 | `hold <id>`, `release <id>` | keeps a queued job from starting, in its place; lets it start again |
 | `pause`, `resume` | holds the whole queue (running jobs go on), and releases it |
-| `reserve --owner o --for t [--mem size]`, `unreserve` | [a reservation](#reservations) for one owner's work, at most 24h, of the whole machine or of a share |
+| `reserve --owner o --for t [--mem size \| --alone]`, `unreserve` | [a reservation](#reservations) for one owner's work, at most 24h: of the whole machine, of a share, or, with `--alone`, with no other owner's job starting |
 | `amend <id> [options]` | changes a job in place ([Amending and rerunning](#amending-and-rerunning)) |
 | `rerun <id> [--quick-anyway]` | submits an ended job again; prints the new id |
 | `tail <id> [-f] [-n lines]`, `grep <id> <pattern> [options]` | read a job's log ([Reading logs](#reading-logs)) |
@@ -379,6 +379,22 @@ job of another owner stops one of those that fill the share, as that would only 
 change the size or the time of a reservation in place; without `--mem` it is for the whole machine.
 `status` and `ls` say which: `reserved for rel, 5h left` or `20G reserved for rel, 5h left`.
 
+With `--alone`, no other owner's job starts at all while the reservation stands, not even as a borrower,
+however much room there is:
+
+```sh
+marshal reserve --owner rel --for 3h --alone
+```
+
+That holds for every level, critical included, and for `--quick`. Other owners' queued and new jobs wait
+in their places and start by the usual rules once the reservation ends: its time is over, `unreserve`, or
+`reserve` given again without `--alone`. Jobs already running go on; none is stopped to clear the machine.
+The owner's own jobs are admitted as under a plain reservation. A job that waits says so in its WHY, `the
+machine is reserved for rel alone, 2h41m left`, and `run`, `submit` and `rerun` print it as they queue
+one. `status`, `ls` and `top` read `reserved for rel alone`. `--alone` means the whole machine, so it is
+refused with `--mem`. It is a rule for marshal's jobs: the runs of
+[take-slot.zsh](#sharing-the-machine-with-take-slotzsh), which marshal does not start, are not held by it.
+
 ## Reading the queue
 
 `marshal ls` lists the jobs queued and running, then every job that ended in the last hour (at least the last 10): ID, OWNER, KIND, LEVEL, STATE,
@@ -401,6 +417,7 @@ why it has not started:
 | `preempted 3 times; starts once it fits beside sysl's 2 waiting jobs (31G)` | the machine is reserved for sysl; this job will not be stopped again, so it starts only once those jobs' room stays free beside it |
 | `blocked (needs 12G, 6.0G free; 20G kept for sysl)` | the free room leaves out what a [reservation](#reservations) of 20G still keeps for sysl |
 | `cannot fit beside the 20G reserved for sysl (needs 40G); borrows what sysl leaves unused` | it is larger than all the reservation leaves; it starts when sysl uses little enough of its share, stopping borrowers of a lower level for that where it can |
+| `the machine is reserved for avin alone, 3h12m left` | a [reservation](#reservations) made with `--alone`: no other owner's job starts until it ends, whatever room there is |
 | `pressure (warn)`, `pressure (critical)` | the machine's memory pressure holds every start |
 | `evicted under memory pressure after 12s; waits until its 3.0G fits: blocked (machine: 2.5G free)` | it was evicted to protect the machine, and waits until its whole reservation fits; what blocks it now follows the colon |
 | `disk low` | free disk is under `disk_min` |

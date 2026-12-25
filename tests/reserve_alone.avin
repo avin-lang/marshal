@@ -1,0 +1,342 @@
+module tests
+
+// A reservation for its owner alone (`marshal reserve --alone`, `sched.barred`): while it stands no other
+// owner's job starts, of any level, quick or not, with room free or not. Those jobs keep their places and
+// start by the usual rules once it ends; what runs goes on; the owner's jobs are admitted as under a plain
+// reservation for the whole machine.
+import avin.random.Random
+import avin.threads
+import avin.time.millis
+import dev.avinlang.marshal
+import dev.avinlang.marshal.audit
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.protocol.ReservationView
+import dev.avinlang.marshal.remote
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.top
+
+import dev.avinlang.marshal.sched.{
+  Job, Running, Reading, Config, Nomination, Action, Start, Preempt, Nominate, Unnominate,
+  Reservation
+}
+
+import dev.avinlang.marshal.sched.{
+  Level, Low, Normal, Urgent, Critical, PressureNormal, PressureWarn
+}
+
+private val raCfg: Config = Config(32 * scG)
+private val raAlone: Option[Reservation] = Some(Reservation("rel", 50, alone = true))
+private val raPlain: Option[Reservation] = Some(Reservation("rel", 50))
+
+private raJob(
+    id: long,
+    level: Level,
+    resvG: long,
+    owner: string,
+    since: long = 0,
+    exclusive: bool = false,
+    quick: bool = false,
+) -> Job =
+  Job(
+    id,
+    id,
+    level,
+    resvG * scG,
+    since,
+    exclusive,
+    owner = owner,
+    quick = quick,
+  )
+
+private raPass(
+    jobs: Vector[Job],
+    running: Vector[Running],
+    noms: Vector[Nomination] = [],
+    reservation: Option[Reservation] = raAlone,
+) -> Vector[Action] =
+  sched.decide(jobs, running, noms, scCalm(), raCfg, 100, 0, reservation)
+
+// ---- the pass ----
+
+@test("reserve alone: no other owner's job starts with the machine empty, of any level, quick or exclusive")
+raNoneStarts()
+  for level in [Low, Normal, Urgent, Critical]
+    for quick in [false, true]
+      val j = raJob(1, level, 1, "dev", quick = quick)
+      assertEq(raPass([j], []), [])
+      // a plain reservation lets it start, and so does none
+      assert(raPass([j], [], reservation = raPlain).nonEmpty, "a plain reservation lets it start")
+      assert(
+        raPass([j], [], reservation = None).nonEmpty,
+        "it starts once the reservation has ended",
+      )
+  assertEq(raPass([raJob(1, Normal, 1, "dev", exclusive = true)], []), [])
+
+@test(
+  "reserve alone: other owners' waiting jobs hold back none of the owner's, whatever their level"
+)
+raHoldBackNone()
+  val others = [
+    raJob(1, Critical, 30, "dev"),
+    raJob(2, Urgent, 1, "dev", quick = true),
+    raJob(3, Normal, 1, "dev", exclusive = true),
+  ]
+  val own = [raJob(4, Low, 20, "rel"), raJob(5, Low, 10, "rel")]
+  assertEq(raPass(others ++ own, []), [Start(4, false), Start(5, false)])
+
+@test("reserve alone: a running job goes on, and the owner's exclusive job waits for it as ever")
+raRunningGoOn()
+  val before = scRun(raJob(1, Normal, 20, "dev"), 10)
+  assertEq(raPass([raJob(2, Normal, 20, "rel")], [before]), [])
+  assertEq(raPass([raJob(2, Normal, 10, "rel")], [before]), [Start(2, false)])
+  assertEq(raPass([raJob(2, Normal, 10, "rel", exclusive = true)], [before]), [])
+  // another owner's exclusive job that runs has the machine until it ends
+  val whole = scRun(raJob(1, Normal, 1, "dev", exclusive = true), 10)
+  assertEq(raPass([raJob(2, Normal, 1, "rel")], [whole]), [])
+
+@test(
+  "reserve alone: a room nominated for another owner's job is given up, so the owner's job takes it"
+)
+raNominationGoes()
+  val j = raJob(1, Urgent, 30, "dev")
+  val own = raJob(2, Normal, 20, "rel")
+  assertEq(raPass([j, own], [], [Nomination(1, 30 * scG)]), [Unnominate(1), Start(2, false)])
+
+@test("reserve alone: the owner's jobs go as they would under a plain reservation with no other job waiting")
+raProperty()
+  val r = Random(20261225)
+  var starts = 0
+  for step in 1..3000
+    val some = (id: long) -> raJob(
+      id,
+      [Low, Normal, Urgent, Critical](r.nextInt(4)),
+      long(1 + r.nextInt(30)),
+      ["a", "b", "rel"](r.nextInt(3)),
+      long(r.nextInt(90)),
+      r.nextInt(12) == 0,
+      r.nextInt(4) == 0,
+    )
+    val waiting = (1..(1 + r.nextInt(7))).map(i -> some(long(i))).toVector
+    val running = (11..(11 + r.nextInt(4))).map(i ->
+      scRun(some(long(i)), long(r.nextInt(90)), long(r.nextInt(8)), r.nextInt(2) == 0)).toVector
+    val noms = waiting.take(r.nextInt(3)).map(j -> Nomination(j.id, j.resv))
+    val own = waiting.filter(j -> j.owner == "rel")
+    val acts = raPass(waiting, running, noms)
+    val shown = s"step $step: $waiting beside $running: $acts"
+    assertEq(acts, raPass(own, running, noms, raPlain), shown)
+    for a in acts
+      a match
+        Start(id, _) ->
+          starts += 1
+          assert(own.exists(j -> j.id == id), shown)
+        Nominate(id, _) -> assert(own.exists(j -> j.id == id), shown)
+        Preempt(_, by) -> assert(own.exists(j -> j.id == by), shown)
+        _ -> ()
+  // enough of the passes start something for their likeness to say something
+  assert(starts > 200, s"$starts starts")
+
+@test("reserve alone: a job it keeps out counts its wait for a long borrower from the end, and a held one does not")
+raKeptOut()
+  val j = raJob(1, Normal, 1, "dev")
+  val kept = (x: Job, reservation: Option[Reservation]) ->
+    val terms = sched.termsOf(x, [], [], [], [], scCalm(), raCfg, reservation)
+    sched.keptOut(x, terms, [], [], [], scCalm(), raCfg, 100, reservation)
+  assert(kept(j, raAlone), "kept out though it would fit")
+  assert(not kept(j, raPlain), "a plain reservation lets it start")
+  assert(not kept(raJob(1, Normal, 1, "rel"), raAlone), "the owner's job is not kept out")
+  assert(
+    not kept(Job(1, 1, Normal, scG, 0, held = true, owner = "dev"), raAlone),
+    "a held job is not kept out by it",
+  )
+
+// ---- what is said ----
+
+@test(
+  "reserve alone: the WHY says for whom and how long in whole minutes, and is a kind of its own"
+)
+raWords()
+  val minute: long = 60000
+  assertEq(
+    marshal.aloneText("avin", 192 * minute + 59999),
+    "the machine is reserved for avin alone, 3h12m left",
+  )
+  assertEq(
+    marshal.aloneText("avin", 60 * minute),
+    "the machine is reserved for avin alone, 1h00m left",
+  )
+  assertEq(
+    marshal.aloneText("avin", 60 * minute - 1),
+    "the machine is reserved for avin alone, 59m left",
+  )
+  assertEq(marshal.aloneText("avin", minute), "the machine is reserved for avin alone, 1m left")
+  assertEq(
+    marshal.aloneText("avin", minute - 1),
+    "the machine is reserved for avin alone, under 1m left",
+  )
+  assertEq(daemon.whyKind(marshal.aloneText("avin", minute)), "reserved")
+  assertEq(daemon.whyKind(daemon.preemptedWhy(4, marshal.aloneText("avin", minute))), "reserved")
+  assertEq(marshal.reservedText("rel", 0, true), "reserved for rel alone")
+  // top's narrow STATE cell
+  assertEq(top.whyText(marshal.aloneText("avin", minute)), "reserved")
+
+@test("reserve alone: the WHY comes after a hold, a dependency and a pause, and before pressure and quick slots")
+raWhyOrder()
+  val alone = marshal.aloneText("rel", 3600000)
+  val why = (state: string, after: Option[long], paused: bool) -> daemon.whyOf(
+    raJob(1, Normal, 1, "dev", quick = true),
+    state,
+    after,
+    paused,
+    Reading(PressureWarn, 0),
+    [],
+    [],
+    None,
+    raCfg,
+    None,
+    Some("rel"),
+    slots = "both quick slots are taken",
+    alone = alone,
+  )
+  assertEq(why("held", None, false), "held")
+  assertEq(why("waiting", Some(3), false), "after #3")
+  assertEq(why("queued", None, true), "queue paused")
+  assertEq(why("queued", None, false), alone)
+
+@test("reserve alone: the audit takes a start past a job kept out so as by design")
+raAudit()
+  val jumped = jumpOver("reserved")
+  assertEq(jumped.jumps.toVector.map(x -> x.reason), ["reserved"])
+  assertEq(jumped.orderProblems(), 0)
+  assert(audit.text(jumped).contains("held 0, reserved 1, cannot fit 0"), audit.text(jumped))
+  val higher = auditOf(orderLog(",\"passed_over\":[{\"id\":2,\"why_kind\":\"reserved\"}]"))
+  assertEq(higher.inversions.toVector.map(i -> (i.fit, i.because)), [("not fitted", "reserved")])
+  assertEq(higher.orderProblems(), 0)
+  assert(audit.text(higher).contains("not fitted 1 (reserved 1)"), audit.text(higher))
+  assert(not audit.text(higher).contains("PROBLEM"), audit.text(higher))
+
+@test("reserve alone: top's header and the remote API's status say alone")
+raShown()
+  val s = st(Some(ReservationView("rel", 0, 3600000, alone = true)))
+  val text = screen(drawn(withOverview(top.overviewOf(listing(), s))))
+  assert(text.contains("reserved for rel alone (1:00:00 left)"), text)
+  assertEq(remote.statusJson(s, "h")("reservation")("alone").asBool, Some(true))
+  val plain = st(Some(ReservationView("rel", 0, 3600000)))
+  assertEq(remote.statusJson(plain, "h")("reservation")("alone").asBool, Some(false))
+
+// ---- in the daemon ----
+
+// How many passes a job is watched not to start for: the daemon makes one every two seconds.
+private val RaWatchMs: long = 5000
+
+private raWaits(home: string, id: long) -> bool =
+  within(10000, () -> view(home, id).why.startsWith("the machine is reserved for rel alone, "))
+
+@test("reserve alone: in the daemon others wait in their places while the owner's jobs run, and start once unreserved")
+raDaemon()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  val before = sleeper(home, "--owner", "dev", "--mem", "1G")
+  assert(reaches(home, before, "running"), m(home, "ls").out)
+  val r = m(home, "reserve", "--owner", "rel", "--for", "2h", "--alone")
+  assertEq(r.code, 0)
+  assert(
+    r.out.contains(
+      "reserved for rel alone for 2h00m: no other owner's job starts; those running go on"
+    ),
+    r.out,
+  )
+  val normal = sleeper(home, "--owner", "dev", "--mem", "1G")
+  val urgent = sleeper(home, "--owner", "dev", "--urgent", "--mem", "1G")
+  val critical = sleeper(home, "--owner", "other", "--critical", "--mem", "1G")
+  val quick = sleeper(home, "--owner", "dev", "--quick", "--mem", "1G")
+  val rel = sleeper(home, "--owner", "rel", "--low", "--mem", "1G")
+  assert(reaches(home, rel, "running"), m(home, "ls").out)
+  assert(not view(home, rel).borrower, "the owner's job is no borrower")
+  threads.sleep(millis(RaWatchMs))
+  for id in [normal, urgent, critical, quick]
+    assert(raWaits(home, id), view(home, id).why)
+    assertEq(view(home, id).state, "queued")
+  assertEq(view(home, before).state, "running")
+  assertEq(view(home, before).preemptions, 0)
+  val listed = m(home, "ls").out
+  assert(listed.contains("reserved for rel alone, 1h59m left: no other owner's job starts"), listed)
+  assert(listed.contains("the machine is reserved for rel alone, 1h59m left"), listed)
+  assert(
+    m(home, "status").out.contains("\nreserved for rel alone, 1h59m left"),
+    m(home, "status").out,
+  )
+  // a new level does not start a job, and a hold is said first
+  assertEq(m(home, "amend", normal.toString, "--level", "urgent").code, 0)
+  assertEq(m(home, "hold", urgent.toString).code, 0)
+  assert(within(10000, () -> view(home, urgent).why == "held"), view(home, urgent).why)
+  assertEq(m(home, "release", urgent.toString).code, 0)
+  assertEq(m(home, "pause").code, 0)
+  assert(within(10000, () -> view(home, normal).why == "queue paused"), view(home, normal).why)
+  assertEq(m(home, "resume").code, 0)
+  threads.sleep(millis(RaWatchMs))
+  for id in [normal, urgent] do assert(raWaits(home, id), view(home, id).why)
+  // the owner's start passed over the others by design
+  assert(not m(home, "audit").out.contains("PROBLEM"), m(home, "audit").out)
+  assertEq(m(home, "unreserve").code, 0)
+  for id in [normal, urgent, critical, quick]
+    assert(reaches(home, id, "running"), m(home, "ls").out)
+  assert(not view(home, normal).borrower, "it starts by the usual rules")
+
+@test(
+  "reserve alone: it stands after a restart, and reserve again without --alone lets others borrow"
+)
+raRestartAndReplace()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h", "--alone").code, 0)
+  val other = sleeper(home, "--owner", "dev", "--mem", "1G")
+  assert(raWaits(home, other), view(home, other).why)
+  val r = m(home, "restart")
+  assert(r.code == 0, r.out)
+  threads.sleep(millis(RaWatchMs))
+  assertEq(view(home, other).state, "queued")
+  assert(m(home, "status").out.contains("reserved for rel alone, "), m(home, "status").out)
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h").code, 0)
+  assert(reaches(home, other, "running"), m(home, "ls").out)
+  assert(view(home, other).borrower, "under a plain reservation it borrows")
+  assert(not m(home, "status").out.contains("alone"), m(home, "status").out)
+
+@test("reserve alone: run says what it waits for, and the job starts when the time is over")
+raRunAndTimeOut()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "8s", "--alone").code, 0)
+  val r = m(home, "run", "--owner", "dev", "--mem", "1G", "--", "true")
+  assertEq(r.code, 0)
+  assert(
+    r.out.contains("marshal: the machine is reserved for rel alone, under 1m left; job "),
+    r.out,
+  )
+  assert(r.out.contains(" waits until it ends"), r.out)
+  // with it over, and for the owner's own job, nothing is said
+  assert(
+    not m(home, "run", "--owner", "dev", "--mem", "1G", "--", "true").out.contains("reserved for"),
+    "it is over",
+  )
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h", "--alone").code, 0)
+  val own = m(home, "run", "--owner", "rel", "--mem", "1G", "--", "true")
+  assertEq(own.code, 0)
+  assert(not own.out.contains("reserved for"), own.out)
+
+@test("reserve alone: with --mem it is refused, in either order, and no reservation is made")
+raRefusesMem()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  for args in [["--mem", "4G", "--alone"], ["--alone", "--mem", "4G"]]
+    val r = m(home, (["reserve", "--owner", "rel", "--for", "1h"] ++ args)*)
+    assertEq(r.code, 2)
+    assert(
+      r.out.contains("marshal: --alone reserves the whole machine, so it takes no --mem"),
+      r.out,
+    )
+  assert(not m(home, "status").out.contains("reserved for"), m(home, "status").out)
+  val help = m(home, "reserve", "--help").out
+  assert(
+    help.contains("[--mem <size> | --alone]") and help.contains("no other owner's job starts"),
+    help,
+  )

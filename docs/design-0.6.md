@@ -693,6 +693,28 @@ delay, as an enforced time limit does for backfill (section 2).
   The owner's jobs beyond its share are borrowers like any other: they may be stopped, the least work lost first,
   while its others are still counted at the whole share (`insideShare`). Those that fill the share are not, as
   their room would go back to the share. Nor are jobs, borrowers or not, that ran before the job was submitted.
+- **The machine for one owner alone (`reserve --alone`, owner, 2026-12-24).** While such a reservation
+  stands no job of another owner starts, not even as a borrower and not even with room free
+  (`sched.barred`). A borrower gives its memory back when it is stopped, but takes processors from the
+  owner's work until then. A reservation without `--alone` is unaffected.
+  - *The pass.* `decide` goes as if no other owner's job waited, critical, urgent and `--quick` ones
+    included. None starts, preempts, keeps a nomination or holds back a job of the owner. They stay
+    queued in their places, so the first pass after the end (`--for` over, `unreserve`, or `reserve` again
+    without `--alone`) takes them by the usual rules. Nothing is stopped to clear the machine; the owner's
+    jobs are admitted, and may preempt, as under a plain reservation of the whole machine.
+  - *Beside other rules.* `hold`, `pause` and `--after` keep a job as ever, and its WHY names them first.
+    Another owner's `--exclusive` job that already runs has the machine until it ends; one that waits
+    holds up nothing. `amend` changes a waiting job in its place, and no level it is given starts it. The
+    time a job is kept out does not count toward the 30 minutes after which it may stop a borrower that
+    has run long (`keptOut`, `spared`), so the queue does not stop long work the moment the reservation ends.
+  - *What is said.* The WHY is `the machine is reserved for avin alone, 3h12m left`, of the kind
+    `reserved`. It comes before pressure and room, as neither would start the job. It counts whole
+    minutes, so the saved state changes for it once a minute at most. The submitter is told the same on
+    standard error. The audit takes a start past such a job as by design, not as an order problem.
+  - *Refused with `--mem`,* as the whole machine is what it means. It is saved with the reservation and
+    stands after a restart. take-slot's runs are not marshal's to start, so it does not hold them;
+    marshal's ticket in take-slot's queue stays that of its first waiting job (`wantedTicket`), whoever
+    owns it.
 - **Exclusive.** `--exclusive` reserves the whole budget and starts only when nothing runs; while
   it runs nothing starts. It is ordered like any job of its level, so a normal exclusive job waits
   behind urgent work and ahead of later normal work.
@@ -1358,7 +1380,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `pause` / `resume` with no id | keep | holds or releases the whole queue, for maintenance |
 | `pause <id>` / `resume <id>` | drop | SIGSTOP frees no memory; preemption is the honest form |
 | `polite` | keep | now scales only the memory budget; `polite_schedule` kept |
-| `reserve`, `unreserve` | keep, changed | while a reservation stands, other owners' jobs start only as preemptible borrowers (3.4), instead of not at all; `--mem` reserves a share alone |
+| `reserve`, `unreserve` | keep, changed | while a reservation stands, other owners' jobs start only as preemptible borrowers (3.4), instead of not at all, unless it is given `--alone`; `--mem` reserves only a share |
 | `tail`, `grep` | keep | |
 | `status` | keep | drops units; adds pressure, available, containment mode, nominations |
 | `history`, `stats` | keep | `--level` added, `--kind` filters by the new kind; `stats` groups by learning key (owner/kind, or the command when there is no kind) |
