@@ -1,0 +1,85 @@
+module tests
+
+// Memory a running job does not use, end to end through the executable under test: `amend --mem` lowers
+// a running job and a waiting one starts in the room; and a job whose memory is quiet leaves room, takes
+// it back at a new peak, and is not quiet after a restart until it has been watched as long again.
+import avin.fs
+import dev.avinlang.json
+import dev.avinlang.marshal.protocol.{JobView, StatusView}
+
+// A budget of 10G, and a settle window no test reaches, so that a job holds its --mem.
+private val QmConfig: string =
+  "{\"memory\": \"10G\", \"settle_window\": \"30m\", \"preempt_grace\": \"1s\", \"kill_grace\": \"1s\"}"
+
+// About 200M, and 300M more once the file `grow` is in `home`.
+private qmGrower(home: string) -> Vector[string] = [
+  "--", "perl", "-e",
+  "$x = 'x' x ($ARGV[0] << 20); sleep 1 until -e $ARGV[1]; $y = 'y' x ($ARGV[2] << 20); sleep 300",
+  "200", home + "/grow", "300"
+]
+
+@test("e2e amend --mem: a running job is lowered to no less than it uses, its limit stays, and a waiting job starts in the room")
+qmLowerE2e()
+  val home = newHome(QmConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 40 * G)
+  val big = submitted(home, (["--mem", "8G"] ++ qmGrower(home))*)
+  assert(within(20000, () -> view(home, big).measured > long(200 * 1024 * 1024)), m(home, "ls").out)
+  val waiting = sleeper(home, "--mem", "6G")
+  assert(within(10000, () -> view(home, waiting).why == "blocked (needs 6.0G, 2.0G free)"), view(home, waiting).why)
+  val limit = jobOf(home, big).memLimit
+  val raise = m(home, "amend", big.toString, "--mem", "9G")
+  assert(raise.code == 2 and raise.out.contains("reserves 8.0G") and raise.out.contains("9.0G is more"), raise.out)
+  // the level beside it is not changed either
+  val below = m(home, "amend", big.toString, "--mem", "100M", "--level", "low")
+  assert(below.code == 2 and below.out.contains("uses ") and below.out.contains("100M, which is less"), below.out)
+  assertEq((view(home, big).resv, view(home, big).level, view(home, waiting).state), (8 * G, "normal", "queued"))
+  assert(not eventsOf(home, big).contains("amended"), "a refusal changes nothing")
+  val r = m(home, "amend", big.toString, "--mem", "3G")
+  assert(r.code == 0 and r.out.contains("mem 8.0G → 3.0G") and not r.out.contains("mem_limit"), r.out)
+  assert(reaches(home, waiting, "running"), m(home, "ls").out)
+  assertEq((view(home, big).resv, view(home, big).resvFrom, view(home, big).state), (3 * G, "given", "running"))
+  assertEq(jobOf(home, big).memLimit, limit)
+  // with a limit given too, that is what changes it
+  assertEq(m(home, "amend", big.toString, "--mem", "2G", "--mem-limit", "4G").code, 0)
+  assertEq((view(home, big).resv, jobOf(home, big).memLimit), (2 * G, 4 * G))
+  assertEq(m(home, "kill", big.toString).code, 0)
+  assertEq(m(home, "wait", big.toString).code, 143)
+  val ended = m(home, "amend", big.toString, "--mem", "1G")
+  assert(ended.code == 2 and ended.out.contains("has ended"), ended.out)
+
+@test("e2e amend --mem: a running external job keeps its size")
+qmLowerExternalE2e()
+  val home = newHome(QmConfig)
+  defer cleanUp(home)
+  val id = sleeper(home, "--external", "--mem", "4G")
+  assert(reaches(home, id, "running"), m(home, "ls").out)
+  val r = m(home, "amend", id.toString, "--mem", "2G")
+  assert(r.code == 2 and r.out.contains("is external"), r.out)
+  assertEq(view(home, id).resv, 4 * G)
+
+@test("e2e quiet memory: a quiet job leaves room for a waiting one, counts whole again at a new peak, and after a restart")
+qmQuietE2e()
+  val home = newHome(QmConfig)
+  defer cleanUp(home)
+  setPressure(home, 1, 0, 40 * G)
+  val q = (args: Vector[string]) -> mWith(home, [("MARSHAL_TEST_MEM_QUIET_MS", "10000")], args*)
+  val counted = () -> json.decode[StatusView](q(["status", "--json"]).out.trim).ok.get.counted
+  val r = q(["submit", "--mem", "8G"] ++ qmGrower(home))
+  assert(r.code == 0, r.out)
+  val big = idIn(r.out)
+  assert(reaches(home, big, "running"), m(home, "ls").out)
+  assertEq(counted(), 8 * G)
+  // its use and a quarter of the rest
+  assert(within(40000, () -> counted() < 3 * G), s"counted ${counted()}")
+  assertEq(view(home, big).resv, 8 * G)
+  // a new peak: whole again, until it has been quiet as long again
+  fs.writeText(home + "/grow", "").ok.get
+  assert(within(10000, () -> counted() == 8 * G), s"counted ${counted()}")
+  assert(within(40000, () -> counted() < 3 * G), s"counted ${counted()}")
+  assertEq(m(home, "restart").code, 0)
+  assertEq(counted(), 8 * G)
+  // a job that needs the room waits, and starts once the big one has been watched long enough
+  val waiting = sleeper(home, "--mem", "6G")
+  assert(within(5000, () -> view(home, waiting).why == "blocked (needs 6.0G, 2.0G free)"), view(home, waiting).why)
+  assert(within(40000, () -> view(home, waiting).state == "running"), m(home, "ls").out)

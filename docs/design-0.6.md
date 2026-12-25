@@ -19,7 +19,7 @@ clock, and the e2e ones against a real daemon.
 
 - **I1 Memory fit.** No job starts unless `counted(running) + Σ nominated + resv(J) ≤ budget` and the
   live check (3.3) passes. `counted` is what running jobs use and the pooled room for the rest of
-  their holds (3.3b), never more than `Σ held(running)`. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
+  their holds (3.3b), and for a quiet job a quarter of that rest (3.3d), never more than `Σ held(running)`. `held(R) = max(hold(R), measured(R))`, where `hold(R)` is what R holds
   now: its reservation, or, once it has settled, twice its peak, 1.1 times for a well-known kind (at
   least 1G, and at most its `--mem` or learned reservation) (3.6), or its booking (3.6a).
 - **I2 No pressure starts.** While the platform reports pressure `warn` or `critical`, nothing starts.
@@ -531,8 +531,9 @@ once, eviction in danger (3.5) is the backstop, as for the booking (3.6a).
 
 ```
 whole           = the running jobs not measured yet, and take-slot's runs
-shared          = the other running jobs
-counted(running) = Σ held(whole) + Σ measured(shared) + pooled(shared)
+quiet           = the other running jobs whose memory is quiet                    // 3.3d
+shared          = the rest
+counted(running) = Σ held(whole) + Σ quietCharge(quiet) + Σ measured(shared) + pooled(shared)
 ```
 
 With only the live check pooled, the budget became the limit: a minute after 0.6.17 started, 57G was
@@ -600,6 +601,40 @@ delay, as an enforced time limit does for backfill (section 2).
 - **A kind known to run longer is refused** at submit, amend and rerun (`deadlines.quickUnfit`): a run
   of it was stopped at a deadline of the limit or longer with no clean run since, or at least three
   clean runs have a median over the limit. `--quick-anyway` insists.
+
+### 3.3d Quiet jobs count for less (user, 2026-12-25; the definition proposed)
+
+```
+newPeak(R, m)  = m > p + max(5% of p, 64M)      p = the last new peak; the first measurement is one
+quiet(R)       = watched for 15 minutes since the last new peak
+quietCharge(R) = measured(R) + untouched(R) / 4                          // never below its use
+```
+
+Jobs given far more than they use kept others out: 67G held under a 56G budget, 27G measured, 27G of the
+machine free and 59 jobs waiting. The pool (3.3a) still counts the largest untouched hold whole and half
+of the others, however long nothing has touched them. So after 15 minutes without growth a job's
+untouched hold leaves the pool and a quarter of it is counted. Where it grows after all, eviction in
+danger (3.5) is the backstop, as for the pool.
+
+- **Its hold, not its `--mem`.** The quarter is of `hold(R) − measured(R)`, as everywhere (3.3a). A
+  settled job already holds less than it reserved (3.6), and a quarter of the rest of its `--mem` could
+  be more than it counted before.
+- **A new peak ends it at once,** in the pass after the measurement, and the 15 minutes start again. The
+  noise allowed is measured from the last new peak, not from the last measurement, so a slow climb is a
+  new peak each time it has added up to 5%. Use that falls and comes back is none.
+- **Only watched time counts.** The time between two measurements is added up, and none of a gap over a
+  minute, so a machine that slept has no quiet jobs by it. The watch is not in the state file: a
+  restarted daemon starts from the run's highest measurement with no time watched, so no job is quiet
+  for its first 15 minutes.
+- **Only the budget.** The live check keeps `pooled` over every untouched hold, a quiet job's too. The
+  eviction in danger, the memory limit and the runaway rule read what is measured, and `ls`, `held` and
+  `reserved` show the same hold. Where the budget passes a job that the machine has no room for, it
+  waits as `blocked (machine: …)`.
+- **Never quiet:** an `--external` job, whose use cannot be measured; an `--exclusive` one, which is
+  charged the whole budget; a job not measured yet and a take-slot run, counted whole (3.3b).
+- **Still monotone,** as each quiet job is counted by itself: one leaving takes its charge with it. A job
+  turning quiet never raises the count, as the pool counts at least half of what it holds untouched.
+- **In a share** (reserve.avin) the owner's quiet jobs fill less of it, as its use is `counted` too.
 
 ### 3.4 Cases
 
@@ -927,6 +962,27 @@ hold(R)   = max(book, measured(R) × 1.1)   // never below what it uses now; fol
   booked as it is taken over (`resumedBook`), and a running one settles; the learned file keeps version 7 and reads a key without `avgs` as
   none learned.
 
+### 3.6b Lowering a running job (user, 2026-12-25; the details proposed)
+
+`amend <id> --mem <size>` on a running job lowers its reservation, so a size guessed too high is given
+back without losing the work. The pass after it offers the room to the waiting jobs.
+
+- **Only down, and not below its use.** What it has is `max(resv(R), hold(R))`: a job with no `--mem` may
+  hold more than it reserved. More than that, or less than its last measurement, is refused with both
+  figures and changes nothing. So is any size before the first measurement (after a daemon restart too),
+  as its use is not known.
+- **What it does.** The size becomes its `--mem`: the most it holds from then on (3.6), and a booking
+  (3.6a) above it comes down to it. No figure of its hold rises. A job that already holds less frees
+  nothing now, but can no longer grow into the rest.
+- **`--mem learned`** is the same with the learned size: refused where that is more, or less than it
+  uses. It is refused too where nothing is learned of the kind: without a `--mem` such a job holds twice
+  its peak with no ceiling, so dropping it could raise the hold.
+- **`--external`** keeps its size, as its use cannot be measured. A job already being stopped for good is
+  refused, as for a new deadline.
+- **Its next run** (after a preemption) and `rerun` take the lowered size, as they take any amended one.
+- *Alternative.* Letting it go below the present use: the job would be charged its use anyway (`held`), so
+  the size would say nothing true.
+
 ### 3.7 What the event log records for the audit
 
 The audit (`marshal audit`) can explain a wait, a kill or an order problem only from what the log
@@ -1166,7 +1222,9 @@ expected(J) = max(--mem, reservation(kind), highest recent peak(kind))   // --me
 limit(J)    = --mem-limit ?: min(budget, max(3 × expected, expected + 10G))
 ```
 
-It is set at the submission, as a deadline is, and follows a `--mem` amended later. One measurement
+It is set at the submission, as a deadline is, and follows a `--mem` amended before the start. A running
+job whose `--mem` is lowered keeps both its limit and its `expected` (5.3): it gives room back and is not
+stopped any sooner for it. One measurement
 above it stops the job, with an eviction's grace, since it goes on growing meanwhile. `--mem` is no
 limit itself: it is a ceiling on what the job *holds* (3.6), and jobs pass it daily (sysl's gate parts,
 given 6G, peak at 20G). Hence a second flag. An `--external` job's limit is of its own processes, an
@@ -1376,7 +1434,7 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 | `hold`/`release` with filters, `groups` | drop | they existed to clear the way for urgent work; levels do that |
 | `priority <id> <n>` / `--up` / `--down` | drop | first come, first served within a level; numbers were a third ordering |
 | `priority --urgent` / `--low` | change to `amend <id> --level <l>` | one way to change a level; `top`'s u/w/n keys call it, and `c` is added for critical |
-| `amend` | keep, narrower | queued: `--level`, `--mem` (or `--mem learned`, which drops a given size for the learned one, as if submitted without `--mem`; a running job then holds it until it settles; `--external` refuses), `--deadline`, `--label`, `--after`; running: `--deadline`, `--label`, `--mem learned`, `--level` (it changes the job's preemption rank, and critical is evicted last) |
+| `amend` | keep, narrower | queued: `--level`, `--mem` (or `--mem learned`, which drops a given size for the learned one, as if submitted without `--mem`; `--external` refuses), `--deadline`, `--label`, `--after`; running: `--deadline`, `--label`, `--mem` lowered (3.6b), `--level` (it changes the job's preemption rank, and critical is evicted last) |
 | `pause` / `resume` with no id | keep | holds or releases the whole queue, for maintenance |
 | `pause <id>` / `resume <id>` | drop | SIGSTOP frees no memory; preemption is the honest form |
 | `polite` | keep | now scales only the memory budget; `polite_schedule` kept |

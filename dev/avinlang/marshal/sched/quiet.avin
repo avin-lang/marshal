@@ -1,0 +1,53 @@
+module dev.avinlang.marshal.sched
+
+// Jobs whose memory is quiet: what they hold and do not use counts at a quarter against the budget.
+//
+//     quiet(R)  = R has been watched for QuietAfterMs (15 minutes) with no new peak
+//     new peak  = a measurement above the last one by more than 5%, and by more than 64M
+//     charge(R) = measured(R) + untouched(R) / 4          // a quiet job, in `counted`
+//
+// The first measurement of a run is a new peak, and so is the first a restarted daemon takes, which
+// starts from the highest the run has reached: the time before it is not known to have been quiet.
+// Only the time between measurements is added up, and none of a gap over `QuietGapMs` (the machine
+// slept), so a job is never quiet by time in which it was not watched.
+//
+// Only the budget counts a quiet job so: the live check keeps its room for untouched holds
+// (`pooled`) as for any other, and what a job holds (`holding`) is the same, quiet or not.
+
+// How long a run goes without a new peak before its memory is quiet.
+val QuietAfterMs: long = 900000
+
+// The longest time between two measurements that counts as watched.
+val QuietGapMs: long = 60000
+
+// The part of a quiet job's untouched hold the budget counts, in percent.
+val QuietPercent: long = 25
+
+// How far above the last new peak a measurement must be to be a new one, in percent of it.
+val QuietNoisePercent: long = 5
+
+// The least a measurement must be above the last new peak to be a new one, in bytes.
+val QuietNoiseMin: long = 64 * 1024 * 1024
+
+// What is known of how long a run's use has gone without a new peak: the last new `peak`, how long it
+// was watched since (`forMs`), and when it was last measured (`at`). A run not measured yet has peak 0.
+data QuietWatch(peak: long = 0, forMs: long = 0, at: long = 0)
+
+// The most a measurement may be without being a new peak after one of `peak` bytes.
+quietCeiling(peak: long) -> long = peak + larger(peak * QuietNoisePercent / 100, QuietNoiseMin)
+
+// `w` after a measurement of `bytes` at `at`, in a run whose highest measurement so far, this one
+// counted, is `highest`. One of 0 found nothing to measure, and says nothing.
+watched(w: QuietWatch, at: long, bytes: long, highest: long) -> QuietWatch
+  if bytes <= 0 then return QuietWatch(w.peak, w.forMs, at)
+  if w.peak <= 0 then return QuietWatch(larger(highest, bytes), 0, at)
+  if bytes > quietCeiling(w.peak) then return QuietWatch(bytes, 0, at)
+  val since = at - w.at
+  QuietWatch(w.peak, if since > 0 and since <= QuietGapMs then w.forMs + since else w.forMs, at)
+
+// Whether a run watched as `w` says is quiet, `after` being how long that takes.
+isQuiet(w: QuietWatch, after: long = QuietAfterMs) -> bool = w.peak > 0 and w.forMs >= after
+
+// What the budget counts quiet running job `r` at: what it is measured using, never less, and
+// `QuietPercent` percent of the rest of its hold.
+quietCharge(r: Running) -> long = r.measured + untouched(r) * QuietPercent / 100

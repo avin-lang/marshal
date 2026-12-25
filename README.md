@@ -157,6 +157,15 @@ way: what they are measured using, and that pooled room. A job not measured yet 
 is counted at its whole hold, so jobs submitted together never start with more reserved than the
 budget. `marshal status` shows both figures: `counted`, against the budget, and `reserved`.
 
+**A job whose memory is quiet counts for less.** Once a job has gone 15 minutes without a new peak,
+the budget counts what it uses and a quarter of the rest of its hold, whatever the other jobs hold. A
+new peak is a measurement above the last one by more than 5% and more than 64M; it brings the full
+count back at once, and the 15 minutes start again. A job is never counted below what it uses. Time in
+which nothing was measured (the machine slept) does not count, and after a daemon restart each job is
+watched for 15 minutes afresh. `--external` and `--exclusive` jobs are never quiet. What a job holds,
+the room kept in the machine's real memory, eviction and the memory limit are the same for a quiet job
+as for any other.
+
 ## Install
 
 With Homebrew:
@@ -585,9 +594,16 @@ marshal: job 4991 amended:
 | `--deadline <t>`, `--deadline +<t>` | yes | yes, if still ahead of it (a quick job's: at most 2m) |
 | `--quick`, `--quick-anyway` | yes | refused |
 | `--description <text>` | yes | yes |
-| `--mem <size>` | yes | refused: it was admitted on it |
+| `--mem <size>` | yes | lower only, and no less than it uses now |
+| `--mem learned` | yes: drops a given `--mem` for the learned size | the same, where that lowers it |
 | `--mem-limit <size>` | yes | yes, if more than it uses now |
 | `--after`, `--after-ok`, `--after-any <ids>` | yes (`none` for none; not while held) | refused |
+
+A running job that asked for far more memory than it uses can give some back: `marshal amend <id>
+--mem 6G` lowers its reservation, and waiting jobs that now fit start at once. More than it has, or
+less than it uses now, is refused with both figures, as is a job started seconds ago and not measured
+yet. The memory limit it started with stays, unless `--mem-limit` is given. `--mem learned` is refused on a
+running job when nothing is learned of its kind, and `--external` jobs keep their size.
 
 Every value is checked before any is applied, so a refusal (exit 2) changes nothing. Each amend is
 logged as an `amended` event with each change's `from` and `to`. An ended job is not amended:

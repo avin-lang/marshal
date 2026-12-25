@@ -1,0 +1,228 @@
+module tests
+
+// Memory a running job does not use, without a daemon: when its use is quiet (`sched.watched`,
+// `sched.isQuiet`), what a quiet job is counted at against the budget and what that lets start, that
+// the live check is the same for it (design 3.3d), and what lowering a running job's reservation takes,
+// refuses and leaves alone (3.6b).
+import dev.avinlang.json
+import dev.avinlang.marshal.daemon
+import dev.avinlang.marshal.learn
+import dev.avinlang.marshal.protocol.Spec
+import dev.avinlang.marshal.sched
+import dev.avinlang.marshal.sched.{Job, Running, Reading, Config, Start, QuietWatch, Reservation}
+import dev.avinlang.marshal.sched.{Normal, PressureNormal}
+
+private val qmG: long = 1073741824
+private val qmM: long = 1048576
+private val qmMinute: long = 60000
+
+private val qmCfg: Config = Config(56 * qmG)
+private val qmFree: Reading = Reading(PressureNormal, 100 * qmG)
+
+private qmRun(id: long, holdG: long, usedG: long, quiet: bool, owner: string = "") -> Running =
+  Running(Job(id, id, Normal, holdG * qmG, 0, owner = owner), 0, usedG * qmG, false, quiet = quiet)
+
+// A watch measured at `bytes` every two seconds for `ms` from `w` on.
+private qmSteady(w: QuietWatch, bytes: long, ms: long) -> QuietWatch
+  var out = w
+  var at = w.at
+  while at < w.at + ms
+    at += 2000
+    out = sched.watched(out, at, bytes, bytes)
+  out
+
+// A running daemon job given `resv`, or reserving it from `from`, measured using `used`.
+private qmJob(resv: long, used: long, from: string = "given", spec: Spec = Spec(["true"], "/tmp")) -> daemon.Job
+  val j = daemon.Job(7, spec, "/dev/null", 0, "normal", "o", "d", "o/k", resv, from, 0, "default")
+  j.state = "running"
+  j.startedAt = 1000
+  qmMeasure(j, 1000, used)
+  j
+
+private qmMeasure(j: daemon.Job, at: long, bytes: long)
+  j.measured = bytes
+  if bytes > j.peak then j.peak = bytes
+  daemon.lastingWith(j, bytes)
+  daemon.watchMemory(j, at, bytes)
+
+@test("quiet memory: a run is quiet after 15 minutes without a new peak, not a sample before")
+qmFifteenMinutes()
+  val first = sched.watched(QuietWatch(), 5000, 2 * qmG, 2 * qmG)
+  assertEq(first, QuietWatch(2 * qmG, 0, 5000))
+  val under = qmSteady(first, 2 * qmG, 15 * qmMinute - 2000)
+  assertEq(under.forMs, 15 * qmMinute - 2000)
+  assert(not sched.isQuiet(under), "just under")
+  assert(sched.isQuiet(sched.watched(under, under.at + 2000, 2 * qmG, 2 * qmG)), "15 minutes")
+  assert(sched.isQuiet(qmSteady(under, 2 * qmG, 4000)), "just over")
+  assert(not sched.isQuiet(QuietWatch()), "no measurement yet")
+  assert(not sched.isQuiet(QuietWatch(), 0), "nor with no time asked")
+
+@test("quiet memory: a new peak is over 5% and over 64M above the last; use that falls and comes back is none")
+qmNewPeak()
+  val quiet = QuietWatch(10 * qmG, 20 * qmMinute, 0)
+  val edge = 10 * qmG + 10 * qmG / 20
+  assert(sched.isQuiet(sched.watched(quiet, 2000, edge, edge)), "within the noise")
+  val ended = sched.watched(quiet, 2000, edge + 1, edge + 1)
+  assertEq(ended, QuietWatch(edge + 1, 0, 2000))
+  assert(not sched.isQuiet(ended))
+  // the 15 minutes start again
+  assert(not sched.isQuiet(qmSteady(ended, qmG, 15 * qmMinute - 2000)))
+  assert(sched.isQuiet(qmSteady(ended, qmG, 15 * qmMinute)))
+  // a small run: 64M
+  val small = QuietWatch(100 * qmM, 20 * qmMinute, 0)
+  assert(sched.isQuiet(sched.watched(small, 2000, 164 * qmM, 164 * qmM)))
+  assert(not sched.isQuiet(sched.watched(small, 2000, 165 * qmM, 165 * qmM)))
+  // down and back up to where it was
+  val back = sched.watched(sched.watched(quiet, 2000, qmG, 10 * qmG), 4000, 10 * qmG, 10 * qmG)
+  assertEq(back, QuietWatch(10 * qmG, 20 * qmMinute + 4000, 4000))
+
+@test("quiet memory: a slow climb, each step within the noise, is a new peak each time it adds up")
+qmSlowClimb()
+  var w = sched.watched(QuietWatch(), 1000, 10 * qmG, 10 * qmG)
+  var bytes = 10 * qmG
+  for i in 1 ..< 1801
+    // 100M a minute
+    if i rem 30 == 0 then bytes += 100 * qmM
+    w = sched.watched(w, 1000 + long(i) * 2000, bytes, bytes)
+    assert(not sched.isQuiet(w), s"sample $i")
+
+@test("quiet memory: time in which nothing was measured is not quiet time")
+qmGaps()
+  val w = QuietWatch(qmG, 14 * qmMinute, 1000)
+  assertEq(sched.watched(w, 1000 + 8 * 60 * qmMinute, qmG, qmG).forMs, 14 * qmMinute, "the machine slept")
+  assertEq(sched.watched(w, 500, qmG, qmG).forMs, 14 * qmMinute, "the clock went back")
+  assertEq(sched.watched(w, 1000 + qmMinute, qmG, qmG).forMs, 15 * qmMinute, "a slow sample")
+  // a measurement that found nothing adds no time, before the first peak or after
+  assertEq(sched.watched(w, 3000, 0, qmG), QuietWatch(qmG, 14 * qmMinute, 3000))
+  assertEq(sched.watched(QuietWatch(), 3000, 0, 0), QuietWatch(0, 0, 3000))
+
+@test("quiet memory: a quiet job counts its use and a quarter of the rest of its hold, never less than its use")
+qmCharge()
+  assertEq(sched.counted([qmRun(1, 20, 4, false)], qmCfg), 20 * qmG)
+  assertEq(sched.counted([qmRun(1, 20, 4, true)], qmCfg), 8 * qmG)
+  // at its reservation, and above it
+  assertEq(sched.counted([qmRun(1, 4, 4, true)], qmCfg), 4 * qmG)
+  assertEq(sched.counted([qmRun(1, 4, 9, true)], qmCfg), 9 * qmG)
+  // not measured yet: whole
+  assertEq(sched.counted([qmRun(1, 20, 0, true)], qmCfg), 20 * qmG)
+  // the others are pooled among themselves: 8G, and 2G + 10G + 6G + half of 2G
+  val three = [qmRun(1, 20, 4, true), qmRun(2, 12, 2, false), qmRun(3, 8, 6, false)]
+  assertEq(sched.counted(three, qmCfg), 27 * qmG)
+  // marked as being ended, it counts the same
+  assertEq(sched.counted([sched.stopped(qmRun(1, 20, 4, true))], qmCfg), 8 * qmG)
+  // what it holds and what is untouched of it are as before
+  assertEq((sched.held(three(0)), sched.pooled(three, qmCfg)), (20 * qmG, 22 * qmG))
+
+@test("quiet memory: a job turning quiet never raises the count")
+qmNeverRaises()
+  for a in 0 ..< 13
+    for b in 0 ..< 13
+      for used in 1 ..< 4
+        val others = [qmRun(2, long(b), long(used), false), qmRun(3, 7, 2, false)]
+        val busy = sched.counted(qmRun(1, long(a), long(used), false) +: others, qmCfg)
+        val quiet = sched.counted(qmRun(1, long(a), long(used), true) +: others, qmCfg)
+        assert(quiet <= busy, s"$a $b $used: $quiet over $busy")
+
+@test("quiet memory: a waiting job starts in what a quiet job leaves, but not where the machine has no room")
+qmStartsQueued()
+  val j = Job(9, 9, Normal, 30 * qmG, 0)
+  val pass = (quiet: bool, reading: Reading) ->
+    sched.decide([j], [qmRun(1, 40, 4, quiet)], [], reading, qmCfg, 1000)
+  assert(not pass(false, qmFree).contains(Start(9, false)), "counted whole: 40G of 56G")
+  assert(pass(true, qmFree).contains(Start(9, false)), "quiet: 13G of 56G")
+  // the live check keeps the whole 36G it has not touched, and the 2G floor
+  assert(not pass(true, Reading(PressureNormal, 67 * qmG)).contains(Start(9, false)))
+  assert(pass(true, Reading(PressureNormal, 68 * qmG)).contains(Start(9, false)))
+
+@test("quiet memory: in a share of the budget the owner's quiet job fills less of it")
+qmShare()
+  val v = Reservation("o", 0, 30 * qmG)
+  assertEq(sched.shareFree(v, [qmRun(1, 20, 4, false, "o")], qmCfg), 10 * qmG)
+  assertEq(sched.shareFree(v, [qmRun(1, 20, 4, true, "o")], qmCfg), 22 * qmG)
+
+// Measures `j` using 4G every two seconds for 15 minutes.
+private qmSteadyJob(j: daemon.Job)
+  for i in 1 ..< 451 do qmMeasure(j, 1000 + long(i) * 2000, 4 * qmG)
+
+@test("quiet memory: a daemon job turns quiet by its measurements; an external or exclusive one never; a restart starts afresh")
+qmDaemonJob()
+  val j = qmJob(20 * qmG, 4 * qmG)
+  assert(not daemon.schedRunning(j).quiet)
+  qmSteadyJob(j)
+  assert(daemon.schedRunning(j).quiet)
+  // taken over by another daemon: not quiet, and 5G is no new peak of a run that reached 6G
+  j.peak = 6 * qmG
+  val back = json.decode[daemon.Job](json.encode(j)).ok.get
+  assert(not daemon.schedRunning(back).quiet, "a restart")
+  qmMeasure(back, 5000000, 4 * qmG)
+  assertEq((back.memWatch.peak, back.memWatch.forMs, back.memQuiet), (6 * qmG, 0, false))
+  // a new peak ends it at once
+  qmMeasure(j, 1000 + 451 * 2000, 8 * qmG)
+  assert(not daemon.schedRunning(j).quiet)
+  for spec in [Spec(["true"], "/tmp", external = true), Spec(["true"], "/tmp", exclusive = true)]
+    val whole = qmJob(20 * qmG, 4 * qmG, spec = spec)
+    qmSteadyJob(whole)
+    assert(not daemon.schedRunning(whole).quiet)
+
+@test("lowering: down to what the job uses, no lower, never up; each refusal gives the figures")
+qmLoweringRules()
+  val j = qmJob(20 * qmG, 4 * qmG)
+  assertEq(daemon.loweringRefusal(j, 10 * qmG), None)
+  assertEq(daemon.loweringRefusal(j, 4 * qmG), None, "exactly what it uses")
+  assertEq(daemon.loweringRefusal(j, 20 * qmG), None, "what it has")
+  val below = daemon.loweringRefusal(j, 3 * qmG).get
+  assert(below.contains("uses 4096M") and below.contains("3.0G"), below)
+  assert(daemon.loweringRefusal(j, 4 * qmG - 1).isDefined)
+  val raise = daemon.loweringRefusal(j, 30 * qmG).get
+  assert(raise.contains("reserves 20G") and raise.contains("30G"), raise)
+  // over its reservation there is nothing to give back
+  val over = qmJob(4 * qmG, 6 * qmG)
+  assert(daemon.loweringRefusal(over, 3 * qmG).isDefined and daemon.loweringRefusal(over, 5 * qmG).isDefined)
+  // not measured in this run, or by this daemon
+  val back = json.decode[daemon.Job](json.encode(j)).ok.get
+  assert(daemon.loweringRefusal(back, 10 * qmG).get.contains("not measured yet"))
+  // a job with no --mem that settled above the default it reserved: what it holds is what it has
+  val grown = qmJob(8 * qmG, 10 * qmG, "default")
+  grown.settledPeak = 10 * qmG
+  assertEq(daemon.reservedNow(grown), 20 * qmG)
+  assertEq(daemon.loweringRefusal(grown, 12 * qmG), None)
+  assert(daemon.loweringRefusal(grown, 8 * qmG).isDefined)
+
+@test("lowering: the job holds no more than its new size, settling, settled, booked or evicted")
+qmLoweringHolds()
+  val held = (j: daemon.Job) -> sched.holding(daemon.schedRunning(j))
+  val settling = qmJob(20 * qmG, 4 * qmG)
+  daemon.lower(settling, 6 * qmG, "given")
+  assertEq(held(settling), 6 * qmG)
+  // settled: it held 8G, twice its peak
+  val settled = qmJob(20 * qmG, 4 * qmG, "learned")
+  settled.settledPeak = 4 * qmG
+  assertEq(held(settled), 8 * qmG)
+  daemon.lower(settled, 10 * qmG, "given")
+  assertEq(held(settled), 8 * qmG, "already less")
+  daemon.lower(settled, 5 * qmG, "given")
+  assertEq(held(settled), 5 * qmG)
+  val booked = qmJob(20 * qmG, 4 * qmG, "learned")
+  booked.book = 9 * qmG
+  daemon.lower(booked, 12 * qmG, "given")
+  assertEq(held(booked), 9 * qmG)
+  daemon.lower(booked, 6 * qmG, "given")
+  assertEq((held(booked), booked.book), (6 * qmG, 6 * qmG))
+  val evicted = qmJob(20 * qmG, 4 * qmG, "evicted")
+  evicted.evictions = 1
+  daemon.lower(evicted, 6 * qmG, "given")
+  assertEq(held(evicted), 6 * qmG)
+
+@test("lowering: what the job is stopped at, and what a runaway is judged by, stay as they were")
+qmLoweringLimit()
+  val j = qmJob(20 * qmG, 4 * qmG)
+  daemon.setLimit(j, 20 * qmG, Map(), learn.Settings(8 * qmG, 56 * qmG))
+  val was = (j.memLimit, j.memLimitFrom, daemon.schedRunning(j).expected)
+  assertEq(was, (56 * qmG, "mem", 20 * qmG))
+  daemon.lower(j, 5 * qmG, "given")
+  assertEq((j.memLimit, j.memLimitFrom, daemon.schedRunning(j).expected), was)
+  // one an eviction raised is judged by its raised size
+  val raised = qmJob(12 * qmG, 4 * qmG, "evicted")
+  raised.expected = 2 * qmG
+  daemon.lower(raised, 5 * qmG, "given")
+  assertEq(daemon.schedRunning(raised).expected, 12 * qmG)

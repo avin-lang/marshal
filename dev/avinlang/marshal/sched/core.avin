@@ -14,7 +14,7 @@ module dev.avinlang.marshal.sched
 //   once it settles: `holding`) and the room nominated for other waiting jobs, the live check
 //   passes (the machine's free memory, less the room kept for what running jobs hold but have not
 //   touched, leaves `memFloor` beside it), the disk is not full, and no exclusive job stands in the
-//   way. Running jobs seldom reach their holds together, so that room is pooled (`pooled`): the
+//   way. The budget counts a quarter of the untouched hold of a job whose memory is quiet (quiet.avin). Running jobs seldom reach their holds together, so that room is pooled (`pooled`): the
 //   largest untouched hold in full and a share of the others. Eviction in danger is the backstop.
 // - A job that starts while an eligible job ahead of it does not fit is a borrower. A borrower is
 //   preemptible by a job ahead of it that became eligible before it started.
@@ -185,7 +185,9 @@ data Running(
     // what the job is expected to need (`limits.expected`), 0 where that is not judged; and the less of
     // its last two measurements, 0 until it has two: what it uses beyond a short spike (`runaway`)
     expected: long = 0,
-    lasting: long = 0
+    lasting: long = 0,
+    // whether its memory is quiet (`isQuiet`): the budget then counts it at `quietCharge`
+    quiet: bool = false
 )
 
 // What the platform reads of the machine: its pressure, the bytes it has available, whether the
@@ -334,11 +336,12 @@ held(r: Running) -> long = larger(holding(r), r.measured)
 // rest of it to others. Two kinds are counted at their whole hold (`held`): a job not measured yet
 // (`measured` 0), as what it uses is not known, so jobs started together between two readings never
 // reserve more than the budget among them; and take-slot's runs (`outside`), which marshal does not
-// size. A job leaving `running` never makes it larger, whichever job it is. It is never more than the
+// size. A quiet job is counted at `quietCharge`, outside the pool. A job leaving `running` never makes it larger, whichever job it is. It is never more than the
 // sum of the holds.
 counted(running: Vector[Running], cfg: Config) -> long
   val (whole, shared) = running.partition(r -> r.outside or r.measured <= 0)
-  whole.map(r -> held(r)).sum + shared.map(r -> r.measured).sum + pooled(shared, cfg)
+  val (quiet, busy) = shared.partition(r -> r.quiet)
+  whole.map(r -> held(r)).sum + quiet.map(r -> quietCharge(r)).sum + busy.map(r -> r.measured).sum + pooled(busy, cfg)
 
 // What a running job is judged over its reservation against: its own reservation, or for a settled
 // job what it held when it settled (`grewAfterSettling`).
@@ -505,7 +508,7 @@ charge(j: Job, cfg: Config) -> long = if j.exclusive then cfg.budget else j.resv
 
 // `r` marked as being ended.
 stopped(r: Running) -> Running =
-  Running(r.job, r.startedAt, r.measured, r.borrower, true, r.outside, r.peak, r.sizing, r.cores)
+  Running(r.job, r.startedAt, r.measured, r.borrower, true, r.outside, r.peak, r.sizing, r.cores, quiet = r.quiet)
 
 larger(a: long, b: long) -> long = if a > b then a else b
 

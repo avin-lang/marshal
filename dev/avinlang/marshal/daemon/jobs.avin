@@ -111,6 +111,10 @@ class Job(
   var gate: QuietGate = QuietGate()
   // its peak after each of its last few samples, oldest first, while it settles (`sched.settles`)
   var peaks: Vector[long] = []
+  // how long its memory has gone without a new peak, and whether it is quiet by that (`sched.isQuiet`);
+  // a restart starts both afresh, so no job is quiet by time its daemon did not see
+  var memWatch: sched.QuietWatch = sched.QuietWatch()
+  var memQuiet: bool = false
   // memory over the current run, in MiB-milliseconds: what it was measured using, and what it held
   // in the books, each summed over the time between samples; and when it was last sampled
   var memMiBMs: long = 0
@@ -340,8 +344,46 @@ schedRunning(j: Job, cores: long = -1) -> sched.Running =
     cores,
     // an eviction may have raised its reservation past what it was expected to need when submitted
     if j.expected > 0 and j.resv > j.expected then j.resv else j.expected,
-    j.lasting
+    j.lasting,
+    j.memQuiet
   )
+
+// Takes measurement `bytes` of running job `j` at `at`, its peak already counting it, into whether its
+// memory is quiet, `after` being how long that takes. An `--external` job never is, as what it uses
+// cannot be measured, nor an `--exclusive` one, which is charged the whole budget.
+watchMemory(j: Job, at: long, bytes: long, after: long = sched.QuietAfterMs)
+  j.memWatch = sched.watched(j.memWatch, at, bytes, j.peak)
+  j.memQuiet = unbound(j) and sched.isQuiet(j.memWatch, after)
+
+// What running job `j` has of the books, which an amend may only lower: its reservation, or what it
+// holds now where that is more (a job with no `--mem` may have grown past what it reserved).
+reservedNow(j: Job) -> long = sched.larger(j.resv, sched.holding(schedRunning(j)))
+
+// Why running job `j`'s reservation cannot be lowered to `bytes`, or None when it can (`lower`): it is
+// more than it has, or less than the job uses, or what it uses is not known yet.
+loweringRefusal(j: Job, bytes: long) -> Option[string]
+  val has = reservedNow(j)
+  if bytes == has then return None
+  if bytes > has then return Some(
+    s"job ${j.id} is running and reserves ${marshal.roundSize(has)}: its memory can only be lowered, and ${marshal.roundSize(bytes)} is more"
+  )
+  if j.sample <= 0 then return Some(
+    s"job ${j.id} is running and not measured yet: its memory can be lowered in a few seconds, to no less than it uses"
+  )
+  // in whole megabytes, rounded up: a size --mem takes that would do
+  if bytes < j.sample then return Some(
+    s"job ${j.id} uses ${(j.sample + 1048575) / 1048576}M now: its memory cannot be lowered to ${marshal.roundSize(bytes)}, which is less"
+  )
+  None
+
+// Lowers running job `j`'s reservation to `bytes`, which came from `from`. It then holds no more than
+// that unless it uses more, and a booking above it comes down to it. What the job is stopped at does
+// not change: its memory limit stays, and so does what a runaway is judged by.
+lower(j: Job, bytes: long, from: string)
+  if j.expected > 0 and j.resv > j.expected then j.expected = j.resv
+  j.resv = bytes
+  j.resvFrom = from
+  if j.book > bytes then j.book = bytes
 
 // Sets what job `j` is expected to need and, where nobody gave it one, its memory limit, from what its
 // kind has learned now and its `mem` (below 0 for none), under a budget of `s.budget`.

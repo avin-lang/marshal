@@ -118,9 +118,11 @@ private runsAgain(j: Job) -> bool =
 // Changes job `id` in place (protocol `Amend`). A job that has not started takes a new level,
 // memory, deadline, description and jobs to wait for, and keeps its place; a running one only a new level
 // (which changes whom it is preempted and evicted before), deadline, memory limit and description, and
-// `--mem learned` (`mem` is `protocol.MemLearned`): a given `--mem` is dropped and the job sized as
-// one submitted without it, from what its key has learned; a running job then holds that until its
-// memory settles. Every value is
+// less memory: its reservation is lowered to no less than it uses now (`loweringRefusal`), and what it
+// is stopped at stays as it was unless a memory limit is given too. `--mem learned` (`mem` is
+// `protocol.MemLearned`) drops a given `--mem`, and the job is sized as one submitted without it, from
+// what its key has learned; for a running job that is a lowering like any other, and one whose key has
+// learned nothing keeps its size, as without a `--mem` it would have no ceiling. Every value is
 // checked before any is applied, so a refusal changes nothing. Each change is logged in an `amended`
 // event, with what it was and what it became. A request whose key `ask` the job has was carried out
 // before, and changes nothing more.
@@ -149,21 +151,29 @@ amendJob(
   if mem == protocol.MemLearned
     if j.spec.external then return Failed(s"job $id is external: it must give --mem, and its --mem stays")
   elif mem >= 0
-    if running then return Failed(
-      s"job $id is running: it was admitted on its memory; kill it and submit it again"
-    )
     if j.spec.external then return Failed(s"job $id is external: its --mem is its whole reservation and stays")
-    if mem > d.config.budget then return Failed(
+    if not running and mem > d.config.budget then return Failed(
       s"--mem ${marshal.roundSize(mem)} is more than the memory budget, ${marshal.roundSize(d.config.budget)}"
     )
+  // what `--mem learned` makes of a job with a given one
+  val learnt =
+    if mem == protocol.MemLearned and (j.spec.mem >= 0 or j.resvFrom == FromGiven)
+      Some(learn.reservation(d.learned, j.learnKey, d.settings()))
+    else None
   // the signal is sent and nothing takes it back; one stopped to run again keeps the new deadline
-  if (deadlineMs > 0 or memLimit > 0) and j.state == "stopping" and not runsAgain(j)
+  if (deadlineMs > 0 or memLimit > 0 or mem >= 0 or learnt.isDefined) and j.state == "stopping" and not runsAgain(j)
     if j.stopWhy.isEmpty then return Failed(s"job $id's command has ended: marshal stops what it left running")
-    val what = if deadlineMs > 0 then "deadline" else "memory limit"
+    val what = if deadlineMs > 0 then "deadline" elif memLimit > 0 then "memory limit" else "size"
     return Failed(s"job $id is already being stopped (${j.stopWhy}): a new $what comes too late")
+  if running
+    if learnt.exists(r -> r.from == learn.FromDefault) then return Failed(
+      s"job $id is running and nothing is learned of its kind to size it by: give --mem a size to lower it to"
+    )
+    val to = if mem >= 0 then Some(mem) else learnt.map(r -> r.bytes)
+    for bytes in to.toList do for why in loweringRefusal(j, bytes).toList do return Failed(why)
   // a limit and a --mem are checked against each other as they will be: each new, or as it stands
   val memThen = if mem >= 0 then mem elif mem == protocol.MemLearned then long(-1) else givenMem(j)
-  if memLimit > 0 or (mem >= 0 and limits.isGiven(j.memLimitFrom))
+  if memLimit > 0 or (mem >= 0 and not running and limits.isGiven(j.memLimitFrom))
     val limitThen = if memLimit > 0 then memLimit else j.memLimit
     for why in limits.refusal(limitThen, memThen, d.config.budget).toList do return Failed(why)
     if j.state == "running" and limitThen <= j.measured then return Failed(
@@ -200,25 +210,29 @@ amendJob(
   if level.nonEmpty and level != j.level
     changes += ("level", j.level, level)
     j.level = level
-  if mem >= 0 and mem != j.resv
+  if running and mem >= 0 and mem != reservedNow(j)
+    changes += ("mem", marshal.roundSize(reservedNow(j)), marshal.roundSize(mem))
+    lower(j, mem, FromGiven)
+  if not running and mem >= 0 and mem != j.resv
     changes += ("mem", marshal.roundSize(j.resv), marshal.roundSize(mem))
     j.resv = mem
     j.resvFrom = FromGiven
     j.book = bookingOf(d.learned, j.learnKey, j.resv, j.resvFrom, d.settings())
-  if mem == protocol.MemLearned and (j.spec.mem >= 0 or j.resvFrom == FromGiven)
-    val r = learn.reservation(d.learned, j.learnKey, d.settings())
+  for r in learnt.toList
     changes += ("mem", marshal.roundSize(j.resv), marshal.roundSize(r.bytes) + " (learned)")
     j.spec = specWithoutMem(j.spec)
-    j.resv = r.bytes
-    j.resvFrom = r.from
-    j.wellKnown = running and r.from == learn.FromOwn and learn.wellKnown(d.learned, j.learnKey)
-    j.book = if running then 0 else bookingOf(d.learned, j.learnKey, r.bytes, r.from, d.settings())
+    if running then lower(j, r.bytes, r.from)
+    else
+      j.resv = r.bytes
+      j.resvFrom = r.from
+      j.wellKnown = false
+      j.book = bookingOf(d.learned, j.learnKey, r.bytes, r.from, d.settings())
   val limitWas = j.memLimit
   if memLimit > 0
     j.memLimit = memLimit
     j.memLimitFrom = limits.FromAmended
-  // what it is expected to need follows its --mem, and so does a limit nobody gave
-  if changes.exists(c -> c.0 == "mem") then setLimit(j, givenMem(j), d.learned, d.settings())
+  // what a job not started is expected to need follows its --mem, and so does a limit nobody gave
+  if not running and changes.exists(c -> c.0 == "mem") then setLimit(j, givenMem(j), d.learned, d.settings())
   if j.memLimit != limitWas
     changes += ("mem_limit", marshal.roundSize(limitWas), marshal.roundSize(j.memLimit))
   if toQuick
