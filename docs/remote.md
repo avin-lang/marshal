@@ -77,7 +77,8 @@ A `Job` is `{"id", "level", "state", "owner", "kind", "description", "dir", "why
   `parent`, `default` or `external`.
 - `measured_bytes` and `peak_bytes` are its memory now and at most.
 - `borrower` means the job started while a job ahead of it waited, so it may be preempted.
-- `preempted` means it has been preempted or evicted once, and so never borrows again.
+- `preempted` means it has been preempted or evicted at least once; `preemptions` and `evictions` count how
+  often. Stopped three times in all, it borrows no more and is not preempted again.
 - `outcome` is set once the job has ended: `exit`, `signal`, `killed`, `timeout`, `quiet`,
   `evicted`, `oom`, `lost` or `cancelled`.
 - `exit` is the status `marshal wait` exits with (`143` for a kill, `124` for a timeout).

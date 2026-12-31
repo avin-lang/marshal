@@ -48,7 +48,7 @@ preemptsBorrower()
   val cv = view(home, c)
   assertEq(cv.state, "queued")
   assertEq(cv.preemptions, 1)
-  assert(cv.noBorrow, "a preempted job never borrows again")
+  assert(cv.noBorrow, "it is marked as stopped before")
   assert(eventsOf(home, c).contains("preempted"), eventsOf(home, c).mkString(","))
   assert(eventsOf(home, c).contains("requeued"), eventsOf(home, c).mkString(","))
   assertEq(m(home, "kill", b.toString).code, 0)
@@ -93,7 +93,7 @@ evictsUnderPressure()
   assert(eventsOf(home, id).contains("evicted"), eventsOf(home, id).mkString(","))
   val v = view(home, id)
   assertEq(v.state, "queued")
-  assert(v.noBorrow, "an evicted job never borrows again")
+  assert(v.noBorrow, "it is marked as stopped before")
   assert(
     v.why.startsWith("evicted under memory pressure after ")
       and v.why.endsWith(": pressure (critical)"),
@@ -149,9 +149,9 @@ reservationPreemptsOtherOwners()
   assertEq(view(home, other).preemptions, 1)
   assertEq(view(home, other).state, "queued")
   assert(m(home, "ls").out.contains("reserved for rel"), m(home, "ls").out)
-  // while a job of the owner waits, the preempted job waits too, and says for which, and which stopped it
+  // while a job of the owner waits, the preempted job waits only for room, and says which job stopped it
   val rel2 = sleeper(home, "--owner", "rel", "--mem", "6G")
-  val waits = s"preempted once; waits while #$rel2 (rel) waits; preempted for #$rel"
+  val waits = s"blocked (needs 6.0G, 4.0G free); preempted for #$rel"
   assert(within(10000, () -> view(home, other).why == waits), view(home, other).why)
   // the owner's first job ends and its second starts: none of the owner's waits, but there is no room
   assertEq(m(home, "kill", rel.toString).code, 0)
@@ -161,6 +161,32 @@ reservationPreemptsOtherOwners()
   assertEq(m(home, "kill", rel2.toString).code, 0)
   assert(reaches(home, other, "running"), m(home, "ls").out)
   assert(view(home, other).borrower, "it borrows again")
+
+@test("daemon: a displaced job borrows while the job ahead waits, is stopped again up to three times, and then keeps its room")
+stoppedUpToThreeTimes()
+  val home = newHome(SmallConfig)
+  defer cleanUp(home)
+  assertEq(m(home, "reserve", "--owner", "rel", "--for", "1h").code, 0)
+  val other = sleeper(home, "--owner", "dev", "--mem", "6G")
+  for stops in 1..3
+    assert(reaches(home, other, "running"), m(home, "ls").out)
+    assert(view(home, other).borrower, s"it borrows after ${stops - 1} stops")
+    val rel = sleeper(home, "--owner", "rel", "--mem", "6G")
+    assert(reaches(home, rel, "running"), m(home, "ls").out)
+    assertEq(view(home, other).preemptions, stops)
+    if stops == 3
+      // it waits for the room of the owner's waiting job from now on, and says so
+      val next = sleeper(home, "--owner", "rel", "--mem", "6G")
+      val waits = s"preempted 3 times; starts once it fits beside rel's waiting job (6.0G); preempted for #$rel"
+      assert(within(10000, () -> view(home, other).why == waits), view(home, other).why)
+      assertEq(m(home, "kill", next.toString).code, 0)
+    assertEq(m(home, "kill", rel.toString).code, 0)
+  assert(reaches(home, other, "running"), m(home, "ls").out)
+  assert(not view(home, other).borrower, "stopped three times, it borrows no more")
+  val last = sleeper(home, "--owner", "rel", "--mem", "6G")
+  assert(within(10000, () -> view(home, last).why.startsWith("blocked")), view(home, last).why)
+  assertEq(view(home, other).state, "running")
+  assertEq(view(home, other).preemptions, 3)
 
 @test("daemon: a share reserved is kept for its owner, said in words, and changed in place by reserve again")
 reservationShare()

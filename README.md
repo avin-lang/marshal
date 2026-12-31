@@ -278,8 +278,10 @@ does not wait for that, nor does the reserving owner's job for another owner's b
 another owner's reservation kept the job out, the 30 minutes count from when it last did, and the WHY ends
 `until it has waited 30m since a reservation kept it out`.
 
-A preempted job starts again wherever the largest job waiting ahead of it would still have room beside
-it. Where it fits but must wait for that, no job of a lower level starts either.
+A preempted job may use spare memory again on the same terms as a new one: it borrows past a job that
+waits, and may be stopped again. A job stopped three times is stopped no more, so it starts only where the
+largest job waiting ahead of it would still have room beside it. Where it fits but must wait for that, no
+job of a lower level starts either.
 
 **A normal, urgent or critical job that started normally is never killed to make room.** Only borrowers
 and low jobs are preemptible, and a job is preempted at most three times: after that it starts as a job
@@ -369,7 +371,7 @@ its own go on starting meanwhile. Work that must not wait for others' normal or 
 machine stays busy between a release's jobs. Jobs already running when the window opens finish normally,
 unless they are low and an urgent or critical job of the owner needs their room. Another owner's job
 stops none of the owner's jobs but a borrower that started past it.
-A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. A job
+A job the owner's work preempted borrows again wherever a new job would. A job
 stopped three times starts once it fits with the room every waiting job of the owner of its level or a
 higher one needs still free, and is not stopped again, so an owner's job may wait for it.
 
@@ -419,7 +421,7 @@ why it has not started:
 | `blocked (cpu: 19.2 of 18 cores busy)` | a normal or low job: marshal's running jobs use `cpu_limit` cores; `; #12 not measured yet` names a job counted at the whole limit until it is measured |
 | `behind #12` | a job ahead of it waits and holds it back |
 | `nominated (preempting #31)` | room is held for it while the jobs it preempted stop |
-| `preempted once; waits while #12 (sysl) waits` | it was preempted (or `evicted`), and would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
+| `preempted 3 times; waits while #12 (sysl) waits` | it was preempted (or `evicted`, or `stopped` where it was both) as often as a job may be and will not be stopped again; it would take room that a job waiting ahead of it needs, so it waits; #12 is the first of those |
 | `…; preempted for #12` | it ran, and was stopped to make room for #12; what it waits for now comes first |
 | `nominated (after quick #32, at most 2m)` | room is held for it until those [quick jobs](#quick-jobs) end; no other takes it |
 | `both quick slots are taken` | a [quick job](#quick-jobs): as many quick jobs run as may at once; it holds back no other job (`all 3 quick slots are taken` where `quick_slots` is 3) |

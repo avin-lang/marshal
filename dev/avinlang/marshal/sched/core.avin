@@ -47,16 +47,16 @@ module dev.avinlang.marshal.sched
 //   could fit (`couldFit`): readings that swing by a
 //   gigabyte would otherwise let a normal job that started normally, never preempted, take its room in
 //   each moment it read as unable to fit.
-// - A job preempted or evicted before (`noBorrow`) starts past a waiting job again only where any one
-//   job that could preempt it fits beside it: the largest of the eligible jobs passed over earlier in
-//   the pass that could fit with marshal's work gone (blocked, held by the CPU check, or itself held
-//   back this way) is charged against the room marshal could free (`roomBeside`), with the jobs already
-//   started again this way, and it starts only in what is left. So a job waiting that will never need
-//   its room does not hold it back; under a reservation it lets another owner's preempted job use the
-//   room the reserving owner leaves idle. Held back though it fits, it holds back every job of a lower
-//   level. Stopped `MaxStops` times, it starts by the same rule as a non-borrower: not stopped again.
-//   Under another owner's reservation it then needs the room of all that owner's waiting jobs beside it,
-//   but those of a lower level than its own.
+// - A job preempted or evicted before starts, borrows and may be stopped as one never stopped, until
+//   it has been stopped `MaxStops` times (`spent`). From then on it is not stopped again, so it starts
+//   as a non-borrower, and past a waiting job only where any one job that could have preempted it fits
+//   beside it: the largest of the eligible jobs passed over earlier in the pass that could fit with
+//   marshal's work gone (blocked, held by the CPU check, or itself held back this way) is charged
+//   against the room marshal could free (`roomBeside`), with the running jobs stopped as often, and it
+//   starts only in what is left. So a job waiting that will never need its room does not hold it back.
+//   Held back though it fits, it holds back every job of a lower level. Under another owner's
+//   reservation it needs the room of all that owner's waiting jobs beside it, but those of a lower
+//   level than its own.
 // - A reservation (`Reservation`) is for the whole machine or for a share of the budget (reserve.avin).
 //   While one for its owner alone stands, no job of another owner starts (`barred`).
 // - An exclusive job is charged the whole budget and starts only when nothing runs; while it runs
@@ -105,7 +105,7 @@ data Pressure
 
 // A job not running. `seq` is the number it got at submission and keeps across a requeue;
 // `eligibleSince` is when it last became eligible, on the daemon's clock; `resv` its reservation in
-// bytes. `noBorrow` is set once it has been preempted or evicted. `held` is a job held by the user,
+// bytes. `held` is a job held by the user,
 // and `ready` says every job in its `--after` has ended as it requires (the daemon knows outcomes;
 // the core does not). A job is eligible while it is neither held nor unready. `outside` is a waiter
 // marshal does not start (take-slot.zsh's, which starts itself): it never starts or preempts, and no
@@ -123,7 +123,6 @@ data Job(
     resv: long,
     eligibleSince: long,
     exclusive: bool = false,
-    noBorrow: bool = false,
     held: bool = false,
     ready: bool = true,
     owner: string = "",
@@ -141,6 +140,10 @@ data Job(
 // stop throws its run away, so after this many it starts only as a non-borrower, and an urgent job no
 // longer stops it, though it is a low one (`outranks`).
 val MaxStops: int = 3
+
+// Whether job `j` has been stopped as often as a job may be (`MaxStops`): it is not stopped again, so
+// it borrows no more, and starts past a waiting job only where it is in the way of none (`mayPass`).
+spent(j: Job) -> bool = j.stops >= MaxStops
 
 // How the reservation a running job holds in the books is sized while it runs (design 3.5, 3.6).
 // `Fixed`: what it reserved at its start, all its run: an `--external` or `--exclusive` job's
@@ -243,10 +246,10 @@ data Reservation(owner: string, since: long, mem: long = 0, alone: bool = false)
 data Nomination(id: long, memory: long)
 
 // What the daemon does. `Start` starts a job, recording whether it is a borrower. `Preempt` ends a
-// running job (SIGTERM, SIGKILL after the grace, requeued with `noBorrow`) for waiting job `forJob`.
+// running job (SIGTERM, SIGKILL after the grace, requeued with the stop counted) for waiting job `forJob`.
 // `Nominate` sets the room held for waiting job `id` to `memory`, what it is charged when it starts
 // (`charge`). `Unnominate` drops the room held for job `id`. `Evict` ends one running job in danger
-// (`protectionVictims`; requeued with `noBorrow`, up to `MaxStops` times). The daemon also drops a job's nomination when it starts
+// (`protectionVictims`; requeued with the stop counted, up to `MaxStops` times). The daemon also drops a job's nomination when it starts
 // or leaves the queue. `AwaitQuiet` says job `id` would start now but waits at its quiet gate; the
 // pass ends there, starting nothing after it.
 data Action
@@ -384,7 +387,7 @@ borrowsPast(r: Running, j: Job) -> bool =
 // `j` is urgent or critical, and `r` low and stopped fewer than `MaxStops` times, the bound on the
 // work thrown away.
 outranks(j: Job, r: Job) -> bool =
-  r.level == Low and rank(j.level) >= rank(Urgent) and r.stops < MaxStops
+  r.level == Low and rank(j.level) >= rank(Urgent) and not spent(r)
 
 // Whether running job `r` may be preempted for waiting job `j`, with `reservation` standing for `j`
 // (`Terms.claim`): as `preemptible`, or `j` is the reserving owner's and `r` a borrower of another
@@ -396,30 +399,29 @@ preemptibleUnder(r: Running, j: Job, reservation: Option[Reservation]) -> bool =
   Some(v) if r.job.owner == v.owner -> borrowsPast(r, j)
   _ -> preemptible(r, j)
 
-// Whether job `j`, preempted or evicted before (`noBorrow`), may start as a borrower now, where
+// Whether job `j`, stopped as often as a job may be (`spent`), may start past the waiting jobs now, where
 // `preemptorWaits` says an eligible job passed over earlier in the pass could fit with marshal's work
-// gone, and `beside` is the room left beside every such job (`roomBeside`). Who can preempt a
-// borrower started now is a waiting job ahead of it (`preemptible`: every job waiting now became
+// gone, and `beside` is the room left beside every such job (`roomBeside`). It starts as a non-borrower, so
+// no job stops it, and it must be in the way of none that could stop a borrower started now: that is a waiting job ahead of it (`preemptible`: every job waiting now became
 // eligible before the start) or, under a reservation, a waiting job of the reserving owner
 // of its level or a higher one (`preemptibleUnder`); each such job comes earlier in the pass order, and one that could not fit even
-// with marshal's work gone preempts nothing (I3). So with no such job waiting it borrows; with some
-// waiting, it borrows only where its charge fits in `beside`, so that each job that could preempt it
-// fits beside it once the rest of marshal's work is gone. A job stopped `MaxStops` times starts by the
-// same rule, but not as a borrower, so it is not preempted again: the bound on the work thrown away.
-reborrows(j: Job, preemptorWaits: bool, beside: long, cfg: Config) -> bool =
+// with marshal's work gone preempts nothing (I3). So with no such job waiting it starts; with some
+// waiting, it starts only where its charge fits in `beside`, so that each of them fits beside it once
+// the rest of marshal's work is gone.
+mayPass(j: Job, preemptorWaits: bool, beside: long, cfg: Config) -> bool =
   not preemptorWaits or charge(j, cfg) <= beside
 
-// The room a job stopped before may take beside the jobs that could preempt it: what any one job
+// The room a `spent` job may take beside the jobs waiting ahead of it: what any one job
 // could reserve with marshal's work gone (`roomWithout`), less `ahead`, the most any one eligible job
 // passed over earlier in the pass that could fit with marshal's work gone is charged (`charge`), and
-// less what the running jobs started again this way hold (`held`), so that they and any one of the
-// jobs waiting fit together. The waiting jobs are not summed: they take their turns, and a queue of
+// less what the running jobs that are `spent` hold (`held`), so that they and any one of the jobs
+// waiting fit together. A job stopped fewer times is not counted, as one never stopped is not: it is a
+// borrower that the waiting job may stop, or it ran before that job came. The waiting jobs are not summed: they take their turns, and a queue of
 // them would otherwise hold back for hours a job that is in the way of none. The holds are taken
 // whole, not `counted`: the room must still be left once each has grown to its hold.
 roomBeside(running: Vector[Running], reading: Reading, cfg: Config, ahead: long) -> long
-  val again = running.filter(r ->
-    r.job.noBorrow and (r.borrower or r.job.stops >= MaxStops) and not r.stopping and not r.outside)
-  roomWithout(running, reading, cfg) - ahead - again.map(r -> held(r)).sum
+  val staying = running.filter(r -> spent(r.job) and not r.stopping and not r.outside)
+  roomWithout(running, reading, cfg) - ahead - staying.map(r -> held(r)).sum
 
 // Whether job `x`, passed over in the pass, holds back job `j` after it: it is of `j`'s level or a higher
 // one, as any is but a job a reservation takes first. That one could not stop `j` (`borrowsFrom`).
@@ -912,10 +914,10 @@ decide(
   var nearAhead = false
   // the jobs this pass started, none of which it preempts
   val startedNow = Buffer[long]()
-  // the eligible jobs passed over earlier in the pass that could fit with marshal's work gone: a job
-  // stopped before leaves the largest its room (`mostAhead`, `roomBeside`)
+  // the eligible jobs passed over earlier in the pass that could fit with marshal's work gone: a
+  // `spent` job leaves the largest its room (`mostAhead`, `roomBeside`)
   var passed: Vector[Job] = []
-  // the highest level (`rank`) of a job stopped before that fits but is held back: no job of a lower
+  // the highest level (`rank`) of a `spent` job that fits but is held back: no job of a lower
   // level starts in the room it was refused
   var passable = 0
   // some eligible job ahead is held by the CPU check: only the first such may keep a nomination
@@ -1039,24 +1041,23 @@ decide(
     if terms.past and not fitsNow()
       // it holds back none of the jobs after it, but it stops those of a lower level that borrow
       val may = not blockedAhead and not lentTurn and not cpuHeld(j, live, cfg)
-        and (not j.noBorrow
-          or reborrows(j, aheadMost > 0, roomBeside(live, reading, limits, aheadMost), cfg))
+        and (not spent(j)
+          or mayPass(j, aheadMost > 0, roomBeside(live, reading, limits, aheadMost), cfg))
       if may and lentNow() then lentTurn = true
       if nearFit(j, live, reading, cfg) then lentWaits = lentWaits ++ [j]
       continue
     // whether it could fit with marshal's work gone: passed over, it is one that could preempt a
     // borrower started after it (`aheadMost`)
     val standing = not terms.past and nearFit(j, live, reading, limits)
-    // a job stopped before borrows only where each job that could preempt it fits beside it; held back
-    // where it would fit now, it holds back every job of a lower level too, so none passes it
-    val refused = borrowing and j.noBorrow
-      and not reborrows(j, aheadMost > 0, roomBeside(live, reading, limits, aheadMost), cfg)
+    // a `spent` job starts only where each job waiting ahead of it fits beside it; held back where it would fit now, it holds back every job of a lower level too, so none passes it
+    val refused = borrowing and spent(j)
+      and not mayPass(j, aheadMost > 0, roomBeside(live, reading, limits, aheadMost), cfg)
     if refused or rank(j.level) < passable
       if refused and rank(j.level) > passable and fitsNow() then passable = rank(j.level)
       if standing then passed = passed ++ [j]
       continue
-    // whether it starts as a borrower, if it starts: one stopped `MaxStops` times is not stopped again
-    val borrows = borrowing and j.stops < MaxStops
+    // whether it starts as a borrower, if it starts: a `spent` one is not stopped again
+    val borrows = borrowing and not spent(j)
     // the soft CPU check holds every normal and low job alike, so none after it starts either; it
     // preempts nothing and nominates nothing, and a room already nominated for it stands as long as
     // it would for a job blocked by memory, so that it starts first once cores free up

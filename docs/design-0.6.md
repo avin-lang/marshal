@@ -28,7 +28,7 @@ clock, and the e2e ones against a real daemon.
   is preempted the moment J would fit without it.) Two waits are longer, and both bounded: J leaves a
   borrower of its own level that has run long alone until J has been eligible for `spareWait`, 30 minutes, not
   counting the time until another owner's reservation last kept it out (I6), and a
-  job stopped `MaxStops` times is not stopped again, but starts only where J fits beside it (I7).
+  job stopped `MaxStops` times is not stopped again, but starts past J only where J fits beside it (I7).
   Under a reservation the owner's jobs come first in the pass whatever their level, and "behind" keeps its
   meaning by level: a job of the owner may wait on others' borrowers of a higher level (3.4), and holds
   back no job of a higher level than its own.
@@ -44,7 +44,7 @@ clock, and the e2e ones against a real daemon.
   marshal's own work once the machine has the room. A J that the budget's side of `room₀` admits and
   the machine's reading falls short of by no more than `fitSlack` (a twentieth of `J.resv`, at
   least 1G; `sched.nearFit`) is between the two: the books are exact, only a reading swings. The jobs
-  after it start only as borrowers, and a job stopped before waits behind it rather than borrow
+  after it start only as borrowers, and a job stopped `MaxStops` times waits behind it rather than start
   (I7), but it preempts and nominates nothing until it could fit, and a job after it that could fit
   still preempts for itself, so it stalls nothing. Its WHY reads as blocked. Without it, readings
   two seconds apart swung `room₀` by 1–2G about a J at the edge: in each moment it read as unable
@@ -102,14 +102,14 @@ clock, and the e2e ones against a real daemon.
   (I3) and for jobs that ended since the last reading (I3a), so a J at the boundary of what
   marshal could free does not preempt, and a J that preempts fits once its victims are gone.
 - **I7 Preemption is bounded, and being stopped puts no job behind a lower level.** A job stopped
-  before (preempted or evicted) starts past a waiting job again only where any one job that could
-  preempt it fits beside it: the largest charge of the eligible jobs earlier in the pass that could fit
-  with marshal's work gone is taken from the room marshal could free (`roomWithout`), with what the jobs
-  already started again this way hold, and it starts only in what is left (`roomBeside`). Where it fits
-  but is held back by this, no job of a lower level starts in that pass. A job is preempted at most
-  `MaxStops` (3) times; after that it starts by the same rule as a non-borrower, no urgent job stops it
-  though it is low, and under another
-  owner's reservation only beside all of that owner's waiting jobs of its level or a higher one (3.2).
+  before (preempted or evicted) starts, borrows and may be stopped again on the terms of one never
+  stopped, until it has been stopped `MaxStops` (3) times (`spent`). From then on it is not preempted, by an
+  urgent job either though it is low, so it starts as a non-borrower, and past a waiting job only where any
+  one job that could have preempted it fits beside it: the largest charge of the eligible jobs earlier in the
+  pass that could fit with marshal's work gone is taken from the room marshal could free (`roomWithout`),
+  with what the running `spent` jobs hold, and it starts only in what is left (`roomBeside`). Where it fits
+  but is held back by this, no job of a lower level starts in that pass. Under another
+  owner's reservation it starts only beside all of that owner's waiting jobs of its level or a higher one (3.2).
 - **I8 A kill is the whole job.** When marshal ends a job, no process of it remains: guaranteed on
   Linux with cgroups, and on macOS for every process in the job's tree and groups (6.2 says what
   can escape). And it is only the job: no process or group is signalled or measured that is not
@@ -242,8 +242,7 @@ clock, and the e2e ones against a real daemon.
 
 ```
 Job      { id, seq, level, resv, exclusive, held, after, eligibleSince,
-           noBorrow: bool,            // set when preempted or evicted
-           stops,                     // times preempted or evicted, for MaxStops (3.2)
+           stops,                     // times preempted or evicted; spent at MaxStops (3.2)
            cores,                     // learned peak cores, -1 unknown (3.2a)
            state: queued | waiting | running | stopping | ended }
 Running  { job, startedAt, measured, borrower: bool,
@@ -283,19 +282,19 @@ decide(jobs, running, nominated, reading, cfg) -> actions:
   passable = low                                     // the level below which nothing starts (I7)
   for J in eligible jobs, by pass order:             // the reserving owner's first (3.4)
       borrowing = blockedAhead or (reservation and J.owner != its owner)
-      if waitsForOwner(J): continue                  // stopped MaxStops times, under a reservation
-      refused = J.noBorrow and borrowing and aheadMost > 0 and charge(J) > roomBeside(aheadMost)
+      if waitsForOwner(J): continue                  // spent, under a reservation
+      refused = spent(J) and borrowing and aheadMost > 0 and charge(J) > roomBeside(aheadMost)
       if refused or J.level < passable:
           if refused and fits(J): passable = max(passable, J.level)
           if couldFit(J): aheadMost = max(aheadMost, charge(J))
-          continue                                   // anti-churn: see below
+          continue                                   // it is not stopped again: see below
       if cpuHeld(J):                                 // 3.2a: every normal and low job alike
           keep J's nomination if it has one and fits(J, with the stopping jobs gone)
           if couldFit(J): aheadMost = max(aheadMost, charge(J))   // once cores free up it may preempt
           continue                                   // preempts nothing, nominates nothing
       if fits(J, room(excluding J's own nomination)):
           if J.quietGate: awaitQuiet(J); break       // 3.4: it and everything behind it wait
-          start(J, borrower = borrowing and J.stops < MaxStops)   // counted at J.cores until measured
+          start(J, borrower = borrowing and not spent(J))   // counted at J.cores until measured
           continue
       if blockedAhead:                               // only the first blocked job preempts
           if couldFit(J): aheadMost = max(aheadMost, charge(J))
@@ -362,51 +361,56 @@ job sparing a normal borrower for 30 minutes would save about 100 more, and is t
 change moves one run by a hundred minutes and more, so only the direction and rough size are to be trusted.
 
 **Preempt** = SIGTERM to the whole job, SIGKILL after `preempt_grace`, then requeue with its seq
-unchanged, `noBorrow = true`, state `queued`, event `preempted` then `requeued`. Its nomination
+unchanged, one more stop counted, state `queued`, event `preempted` then `requeued`. Its nomination
 holds the room until the waiting job starts, so no borrower refills it during the grace.
 
-**Anti-churn, not a ban (fixed after 0.6.6).** `noBorrow` exists so that a job is not preempted
-again and again for the same waiting work. As first written, a `noBorrow` job never started as a
-borrower. Under a reservation every other owner's job is a borrower, so that rule held each
-preempted job for the whole window: live, a `--for 8h` release reservation left 17 preempted jobs
-queued with `reserved for rel0201` while the owner's jobs all ran and 39G stood free. The rule now
-asks who could actually preempt the job if it started now. That is a waiting job ahead of it
+**A displaced job is on the terms of a new one, up to a bound (owner, 2026-12-31: "a displaced job can use
+spare memory again on the same terms as a new one, up to a limit on how often it can be displaced").** A
+job stopped fewer than `MaxStops` times starts, borrows and is stopped wherever a job never stopped, of its
+level, owner, size and place in the queue, would be. Being stopped changes only which job goes first among
+several that could be stopped: its loss is weighed once more for each stop (`stopLoss`). Holding displaced
+jobs back while any large job waits idles the machine: a set of 2 to 3G jobs sat queued behind a big urgent
+job, in free memory that new jobs were allowed to use.
+
+It is protected from being stopped at once as any borrower is, and no better:
+
+- In one pass, a job the pass started is never a victim.
+- The job it was stopped for has its whole room nominated until it starts, and nothing starts in that
+  room. So a displaced job is stopped twice for the same waiting job only where that job lost its
+  nomination in between: it stopped fitting, by memory outside marshal, and came to fit again.
+- A job that waits blocked did not fit when the borrower started, though the borrower was not there. So it
+  stops the borrower only once something else has changed: a job ended, a reading moved, or its turn to stop jobs came.
+
+At the fastest, with a reading that swings by gigabytes between passes, each stop takes the pass that starts
+the job, the pass that stops it, and its end: three stops in about six passes. The runs lost are then as short
+as that. Three long runs are lost only to three changes far apart, each of which would have stopped a new
+job in its place too.
+
+**The bound: `MaxStops` = 3.** Each stop throws away the run. Under a release reservation the owner
+submits job after job, so a long borrower could otherwise be stopped each time a new one does not fit.
+After three stops, preemptions and evictions together, a job is `spent`: no job preempts it, a low one
+included, so it starts as a non-borrower, and it must be in the way of no job waiting ahead of it. It
+could be in the way of those that could stop a borrower started now: a waiting job ahead of it
 (`preemptible`: every job waiting now became eligible before the start) or, under a reservation, a
-waiting job of the reserving owner of its level or a higher one (`preemptibleUnder`). Each comes earlier in the pass order, and
-one that could not fit even with marshal's work gone preempts nothing (I3).
+waiting job of the reserving owner of its level or a higher one (`preemptibleUnder`). Each comes earlier
+in the pass order, and one that could not fit even with marshal's work gone preempts nothing (I3).
 
-As first fixed, a `noBorrow` job borrowed only while no such job waited at all. Live, a 26G urgent
-job waiting then held back every 2.8–8G job preempted before (`preempted 3 times; waits while
-#22836 (sysl) waits`), though the room left once the 26G job was placed would have held them. So
-the rule now asks whether a waiting job would actually need its room (`sched.reborrows`,
-`sched.roomBeside`). Of the eligible jobs passed over earlier in the pass that could fit with
-marshal's work gone (blocked, held by the CPU check, or itself held back by this rule; not one that
-sits out a reservation) the largest is charged against `room₀` (`roomWithout`, with the same
-quarter-of-measured return), and so is what the running jobs that started again this way
-hold. A `noBorrow` job borrows only where its `charge` fits in what is left; with no such job
-waiting it borrows as before. The live check (`fits`) still applies to it as to any job. So any one
-waiting job fits beside it, and beside every job already started again, once the rest of marshal's
-work is gone. The risk accepted: as marshal's other work ends one job at a time, a waiting job whose
-room is not yet whole may still find that stopping a job borrowing again completes it sooner than
-waiting would, and a job arriving or becoming able to fit after it started may preempt it.
-`MaxStops` bounds both: the alternative idles the room for hours.
+The rule asks whether a waiting job would actually need its room (`sched.mayPass`, `sched.roomBeside`). Of
+the eligible jobs passed over earlier in the pass that could fit with marshal's work gone (blocked, held by
+the CPU check, or itself held back by this rule; not one that sits out a reservation) the largest is
+charged against `room₀` (`roomWithout`, with the same quarter-of-measured return), and so is what the
+running `spent` jobs hold, which no waiting job can have back before they end. A running job stopped fewer
+times is not charged, as one never stopped is not: the waiting job may stop it, or it ran before that job
+came. A `spent` job starts only where its `charge` fits in what is left; with no such job waiting it
+starts wherever it fits. The live check (`fits`) applies to it as to any job. So any one waiting job fits
+beside it, and beside every running job that is not stopped again, once the rest of marshal's work is gone.
 
-**The largest, not the sum (after 0.6.18).** The waiting jobs were first charged all together. With a
-queue of urgent jobs their sum was more than the machine, so no job once preempted could start, while
-new jobs, low ones too, borrowed the room it was refused: on 2026-12-22 two low jobs each started past
-about 19 normal ones that fitted (`marshal audit`: `started while higher job N waited and fitted, which
-the daemon held back as preempted`). The waiting jobs take their turns, so only the largest needs
-its room at once. And where a job is still held back though it fits, no job of a lower level starts in
-that pass (`passable`), so none passes it. Jobs of its own level may: a smaller, newer one can start in
-room the held job was refused. Holding those back too idled the machine (in the replay a normal job's
-mean wait went from 30s to 197s), and letting every job stopped before borrow freely lost more work
-than it had before the change (557 minutes against 406).
-
-**The bound: `MaxStops` = 3.** Each preemption throws away the victim's run. Under a release
-reservation the owner submits job after job, so a long borrower could otherwise be killed each time
-a new one does not fit. After three stops (preemptions and evictions together) a job no longer
-borrows: it starts wherever a job stopped once would (`reborrows`), but as a non-borrower, so no fourth
-stop follows. Three keeps the waste to at most three runs.
+**The largest, not the sum.** The waiting jobs take their turns, so only the largest needs its room at once.
+Charged all together, a queue of urgent jobs is more than the machine, and no `spent` job could start while
+new jobs, low ones too, borrowed the room it was refused. And where a `spent` job is held back though it fits,
+no job of a lower level starts in that pass (`passable`), so none passes it. Jobs of its own level may: a
+smaller, newer one can start in room the held job was refused. Holding those back too idled the machine (in
+a replay a normal job's mean wait went from 30s to 197s).
 
 Under another owner's reservation for the whole machine, one more thing is asked of it, as the owner's
 jobs cannot stop it: **a job stopped three times starts once it fits with the room every waiting job of
@@ -424,7 +428,7 @@ Outside a reservation the job is not kept behind every blocked job, which held a
 hours. The cost: a
 waiting job J cannot take that room, so it may wait for one more of the jobs that were running before it
 to end; `roomBeside` keeps J's room beside all such jobs together. A held job's WHY names
-what it waits on: `preempted once; waits while #20167 (rel0201) waits`, or, under a reservation at the bound,
+what it waits on: `preempted 3 times; waits while #20167 (rel0201) waits`, or, under a reservation at the bound,
 `preempted 3 times; starts once it fits beside rel0201's 2 waiting jobs (31G)` (WHY kind `preempted`).
 While it waits to run again, the WHY of a preempted job ends with the job it was stopped for, unless it
 names it already: `blocked (needs 4.0G, 2.0G free); preempted for #20167`.
@@ -516,7 +520,7 @@ once, eviction in danger (3.5) is the backstop, as for the booking (3.6a).
   is counted whole instead of in part, which adds less than the m₁ ≥ m₂ taken away. So a fit still
   only grows as jobs go, which `minimalVictims` rests on (I6).
 - **Not pooled.** Room nominated for a waiting job is promised to it, and stays whole. So does
-  what `roomBeside` (I7) takes for jobs started again: that room must still be left once they grow.
+  what `roomBeside` (I7) takes for the running jobs not stopped again: that room must still be left once they grow.
 - **The share is a judgement, still to be tuned from the log.** The 2237 jobs of one day were replayed
   through `decide` with shares of 100, 75, 50, 25 and 0 percent. The replay did not reproduce the day:
   with the 0.6.16 rules it gave 446 to 2719 hours of waiting, by its assumptions about CPU and
@@ -650,7 +654,7 @@ danger (3.5) is the backstop, as for the pool.
   stopped `MaxStops` times, plus `preempt_grace`.
 - **Two critical jobs.** First come, first served. The second may borrow room the first cannot use
   yet. If the first then needs that room, the second is preempted and starts again as soon as it
-  fits beside the first, with `noBorrow` set.
+  fits beside the first, or beside what else runs while the first still waits.
 - **Low jobs.** Low jobs borrow like any level. They are first among preemption victims, and an urgent or
   critical job that does not fit stops those it needs to, though they started normally and before it was
   submitted (I6). Each is stopped at most `MaxStops` times (I7), and only where the job then fits. They
@@ -666,7 +670,7 @@ danger (3.5) is the backstop, as for the pool.
   `MaxStops` times already (3.2, I7). Jobs already running when the window opens are not borrowers and finish normally, but that an
   urgent or critical job of the owner stops low ones as it does outside a window. Another owner's job stops
   none of the owner's jobs but a borrower that started past it.
-  A job the owner's work preempted borrows again once it fits beside the owner's waiting jobs. Precedent: Slurm reservations, made preemptible rather than
+  A job the owner's work preempted borrows again wherever a new one would, until stopped `MaxStops` times. Precedent: Slurm reservations, made preemptible rather than
   exclusive. **No job that started normally is killed to make room, but a low one for an urgent or
   critical job** (open point 6): work that has taken time on the machine is worth keeping, and `--low`
   is how a job says it may be stopped.
@@ -699,7 +703,7 @@ danger (3.5) is the backstop, as for the pool.
   owner's waiting jobs of those levels is not lent to it. Another owner's urgent job stops a low
   job of the owner only where it then fits beside the room the share gets back (`victimsOn`). One larger
   than the whole rest (`pastRest`) can
-  start only so, and holds back nothing while it waits, but that a job of a lower level stopped before leaves it
+  start only so, and holds back nothing while it waits, but that a job of a lower level stopped `MaxStops` times leaves it
   the room it needs beside the share (`lentNeed`, I7). That is judged with every job outside the share
   gone, by the budget less the share and by the machine's memory (`besideShare`):
 
@@ -831,7 +835,7 @@ way for a pod over its request. What happens next depends on the platform:
 - **macOS** has only the second layer. Jetsam may kill a process outside marshal before marshal's
   next 2s sample, and nothing stops a job between samples.
 
-An evicted job is requeued in its place, with `noBorrow` and its reservation raised to
+An evicted job is requeued in its place, with the stop counted and its reservation raised to
 `peak × 1.25` where that is more, up to `MaxStops` (3) evictions; the next ends it for good (outcome
 `evicted`). It was evicted to protect the machine, not for a fault of its own, so one eviction is
 not the end of it. A job that sized itself in its run (3.6, 3.6a) is `Fixed` from then on (`resvFrom`
@@ -1534,11 +1538,10 @@ Job types are dropped. Kinds are kept, as fine-grained free-form categories that
 **Approved by the owner 2026-12-12 ("yes, go ahead"): every recommendation below is accepted, with
 `--landing` refused rather than aliased (section 8) and the two `tui` items in the plan (section 11).**
 
-1. **Do requeued jobs keep their place?** Recommend **yes**: same seq, with `noBorrow`. A
-   preempted job did nothing wrong. Sending it to the back would punish it twice. It starts as a
-   borrower only where the largest job waiting ahead fits beside it, and never after `MaxStops` stops (3.2).
-   That keeps it from being preempted again for work already waiting. It is not barred for a whole
-   reservation.
+1. **Do requeued jobs keep their place?** Recommend **yes**: same seq. A
+   preempted job did nothing wrong. Sending it to the back would punish it twice. It may borrow again on
+   the terms of a new job, and be stopped again, up to `MaxStops` stops in all (owner, 2026-12-31). After
+   them it starts only where the largest job waiting ahead fits beside it, and is not stopped again (3.2).
 2. **Default reservation for a never-seen command.** Recommend **8G** (`default_mem`, about a
    seventh of 56G). It is roomy enough for most builds. A larger unknown job is caught by the live
    charge (3.5) and corrected on its first run, and `--mem` states a known need.
@@ -1584,7 +1587,7 @@ in parallel.
    double-forking `setsid` child is killed; a job over its `memory.max` ends `oom`; the subtree
    limit holds with two jobs; detection falls back cleanly when not delegated.
 4. **Scheduler core.** The pure `decide` of section 3: order, fit, live check, borrowing,
-   preemption with minimal victims and nomination, `noBorrow`, exclusive, eviction order. Tests: one
+   preemption with minimal victims and nomination, the bound on stops, exclusive, eviction order. Tests: one
    per invariant I1–I7 and per case in 3.4; a randomized property test over event sequences checking
    I1, I3, I4, I6 and I7; the 0.5 incident replayed (an urgent 20G gate and three small normal
    jobs) where the gate starts as soon as memory allows.
